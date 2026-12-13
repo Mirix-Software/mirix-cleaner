@@ -1,0 +1,538 @@
+import SwiftUI
+import AppKit
+
+/// Native AppKit cursor-rect overlay that switches to a pointing hand without ever stealing mouse events or getting stuck.
+private final class HandCursorNSView: NSView {
+    var enabled: Bool = true {
+        didSet {
+            if oldValue != enabled {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+
+    override var mouseDownCanMoveWindow: Bool {
+        !enabled
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if enabled {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+private struct HandCursorRepresentable: NSViewRepresentable {
+    let enabled: Bool
+
+    func makeNSView(context: Context) -> HandCursorNSView {
+        let v = HandCursorNSView()
+        v.enabled = enabled
+        return v
+    }
+
+    func updateNSView(_ nsView: HandCursorNSView, context: Context) {
+        nsView.enabled = enabled
+    }
+}
+
+extension View {
+    /// Reliable macOS pointing-hand cursor that works everywhere including inside hidden titlebar / nav pills.
+    func handCursor(_ enabled: Bool = true) -> some View {
+        self
+            .background(HandCursorRepresentable(enabled: enabled))
+            .onContinuousHover { phase in
+                guard enabled else { return }
+                switch phase {
+                case .active:
+                    NSCursor.pointingHand.set()
+                case .ended:
+                    NSCursor.arrow.set()
+                }
+            }
+    }
+}
+
+enum ResourceLoader {
+    static func image(named name: String, ext: String = "png", subdirectory: String? = nil) -> NSImage? {
+        var bundles: [Bundle] = [Bundle.main]
+        #if SWIFT_PACKAGE
+        bundles.append(Bundle.module)
+        #endif
+        for bundle in bundles {
+            if let sub = subdirectory,
+               let url = bundle.url(forResource: name, withExtension: ext, subdirectory: sub),
+               let img = NSImage(contentsOf: url) {
+                return img
+            }
+            if let url = bundle.url(forResource: name, withExtension: ext),
+               let img = NSImage(contentsOf: url) {
+                return img
+            }
+        }
+        return nil
+    }
+}
+
+struct MirixEmblemView: View {
+    var size: CGFloat = 28
+
+    var body: some View {
+        Group {
+            if let img = ResourceLoader.image(named: "MirixEmblem", ext: "png") {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                ZStack {
+                    Circle().fill(Color.white)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: size * 0.52, weight: .bold))
+                        .foregroundStyle(Color(hex: 0x15161A))
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+    }
+}
+
+struct PrimaryPillButton: View {
+    let title: String
+    var minWidth: CGFloat = 216
+    var height: CGFloat = 46
+    var isDisabled: Bool = false
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(Color(hex: 0x141518))
+                .frame(minWidth: minWidth, minHeight: height)
+                .padding(.horizontal, 26)
+                .background(
+                    Capsule()
+                        .fill(Color.white.opacity(isDisabled ? 0.45 : (isHovering ? 0.94 : 1.0)))
+                        .shadow(color: Color.white.opacity(isHovering ? 0.22 : 0.12), radius: isHovering ? 18 : 12, x: 0, y: 2)
+                )
+                .scaleEffect(isHovering && !isDisabled ? 1.015 : 1.0)
+                .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isHovering)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .handCursor(!isDisabled)
+        .onHover { isHovering = $0 }
+    }
+}
+
+struct SoftCheckbox: View {
+    let isChecked: Bool
+    var isPartial: Bool = false
+    var tint: Color = Color(hex: 0x8BAFE8)
+    var size: CGFloat = 17
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .fill(isChecked || isPartial ? tint : Color.clear)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                            .strokeBorder(
+                                isChecked || isPartial ? tint : Color.white.opacity(0.28),
+                                lineWidth: 1.25
+                            )
+                    )
+                if isChecked {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: size * 0.58, weight: .bold))
+                        .foregroundStyle(Color(hex: 0x15161A))
+                } else if isPartial {
+                    Rectangle()
+                        .fill(Color(hex: 0x15161A))
+                        .frame(width: size * 0.52, height: 2)
+                        .clipShape(Capsule())
+                }
+            }
+            .frame(width: size, height: size)
+            .contentShape(Rectangle().inset(by: -6))
+        }
+        .buttonStyle(.plain)
+        .handCursor()
+        .animation(.easeOut(duration: 0.14), value: isChecked)
+    }
+}
+
+struct DismissCircleButton: View {
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(Color.white.opacity(isHovering ? 0.24 : 0.14))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.85))
+            }
+            .frame(width: 24, height: 24)
+        }
+        .buttonStyle(.plain)
+        .handCursor()
+        .onHover { isHovering = $0 }
+    }
+}
+
+struct BentoCard<Content: View>: View {
+    var fill: Color = Color(hex: 0x221E14).opacity(0.55)
+    var border: Color = Color.white.opacity(0.08)
+    var cornerRadius: CGFloat = 14
+    var padding: CGFloat = 14
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .padding(padding)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(fill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(border, lineWidth: 1)
+                    )
+            )
+    }
+}
+
+struct BadgePill: View {
+    let text: String
+    var background: Color = Color.white.opacity(0.08)
+    var foreground: Color = Color.white.opacity(0.72)
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(background)
+            )
+    }
+}
+
+struct SparklineView: View {
+    let values: [Double]
+    var color: Color
+    var fillGradient: Bool = false
+    var minMaxFixed: ClosedRange<Double>? = nil
+    var minFloor: Double = 1.0
+    var autoBaselinePad: Bool = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let pts = normalizedPoints(width: w, height: h)
+            ZStack {
+                if fillGradient && pts.count >= 2 {
+                    polylinePath(points: pts, closedToBottom: h)
+                        .fill(
+                            LinearGradient(
+                                colors: [color.opacity(0.36), color.opacity(0.03), color.opacity(0.0)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                }
+
+                polylinePath(points: pts, closedToBottom: nil)
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
+            }
+        }
+    }
+
+    private func polylinePath(points: [CGPoint], closedToBottom: CGFloat?) -> Path {
+        Path { path in
+            guard let first = points.first else { return }
+            if let bottom = closedToBottom {
+                path.move(to: CGPoint(x: first.x, y: bottom))
+                path.addLine(to: first)
+            } else {
+                path.move(to: first)
+            }
+            for pt in points.dropFirst() {
+                path.addLine(to: pt)
+            }
+            if let bottom = closedToBottom, let last = points.last {
+                path.addLine(to: CGPoint(x: last.x, y: bottom))
+                path.closeSubpath()
+            }
+        }
+    }
+
+    private func normalizedPoints(width: CGFloat, height: CGFloat) -> [CGPoint] {
+        let data = values.isEmpty ? [0.0, 0.0] : (values.count == 1 ? [values[0], values[0]] : values)
+        let lo: Double
+        let hi: Double
+        if let fixed = minMaxFixed {
+            lo = fixed.lowerBound
+            hi = fixed.upperBound
+        } else if autoBaselinePad {
+            let dMin = data.min() ?? 0
+            let dMax = data.max() ?? minFloor
+            let rawSpread = dMax - dMin
+            if rawSpread < 0.5 {
+                let pad = max(dMax * 0.45, minFloor * 0.5)
+                lo = max(0, dMin - pad)
+                hi = dMax + pad
+            } else {
+                let spread = max(rawSpread, minFloor * 0.35)
+                lo = max(0, dMin - spread * 0.55)
+                hi = dMax + spread * 0.30
+            }
+        } else {
+            lo = 0.0
+            hi = max(data.max() ?? minFloor, minFloor)
+        }
+        let span = max(hi - lo, 0.001)
+        let step = width / CGFloat(max(data.count - 1, 1))
+        let topPad: CGFloat = 3
+        let botPad: CGFloat = 3
+        let usableH = max(height - topPad - botPad, 2)
+        return data.enumerated().map { idx, val in
+            let clamped = min(max(val, lo), hi)
+            let norm = (clamped - lo) / span
+            let y = topPad + usableH * (1.0 - CGFloat(norm))
+            return CGPoint(x: CGFloat(idx) * step, y: y)
+        }
+    }
+}
+
+/// Crisp dual-fan graphics card glyph matching Mole's GPU card header icon.
+struct GPUCardIcon: View {
+    var color: Color = AppTheme.amber
+    var size: CGFloat = 12
+
+    var body: some View {
+        Canvas { ctx, sz in
+            let w = sz.width
+            let h = sz.height
+            let rect = CGRect(x: 0.75, y: h * 0.14, width: w - 1.5, height: h * 0.72)
+            let outline = Path(roundedRect: rect, cornerRadius: 2.0)
+            ctx.stroke(outline, with: .color(color), lineWidth: 1.1)
+
+            let r = min(w, h) * 0.19
+            let cy = rect.midY
+            let c1 = CGRect(x: rect.minX + rect.width * 0.30 - r, y: cy - r, width: r * 2, height: r * 2)
+            let c2 = CGRect(x: rect.minX + rect.width * 0.70 - r, y: cy - r, width: r * 2, height: r * 2)
+            ctx.stroke(Path(ellipseIn: c1), with: .color(color), lineWidth: 1.0)
+            ctx.stroke(Path(ellipseIn: c2), with: .color(color), lineWidth: 1.0)
+        }
+        .frame(width: size * 1.15, height: size)
+    }
+}
+
+/// Dual overlaid sparkline for Network Download (cyan) + Upload (emerald), matching Mole's Network chart.
+struct DualSparklineView: View {
+    let primaryValues: [Double]
+    let secondaryValues: [Double]
+    var primaryColor: Color = AppTheme.cyan
+    var secondaryColor: Color = Color(hex: 0x5BE2A2)
+    var minFloor: Double = 25.0
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            let pData = padded(primaryValues)
+            let sData = padded(secondaryValues)
+            let peak = max(pData.max() ?? 0, sData.max() ?? 0, minFloor)
+            let pPts = mapPoints(pData, width: w, height: h, hi: peak)
+            let sPts = mapPoints(sData, width: w, height: h, hi: peak)
+
+            ZStack {
+                if sPts.count >= 2 {
+                    smoothPath(points: sPts, closedToBottom: h)
+                        .fill(
+                            LinearGradient(
+                                colors: [secondaryColor.opacity(0.24), secondaryColor.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    smoothPath(points: sPts, closedToBottom: nil)
+                        .stroke(secondaryColor.opacity(0.88), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                }
+                if pPts.count >= 2 {
+                    smoothPath(points: pPts, closedToBottom: h)
+                        .fill(
+                            LinearGradient(
+                                colors: [primaryColor.opacity(0.28), primaryColor.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    smoothPath(points: pPts, closedToBottom: nil)
+                        .stroke(primaryColor, style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+                }
+            }
+        }
+    }
+
+    private func padded(_ values: [Double]) -> [Double] {
+        if values.isEmpty { return [0, 0] }
+        if values.count == 1 { return [values[0], values[0]] }
+        return values
+    }
+
+    private func mapPoints(_ data: [Double], width: CGFloat, height: CGFloat, hi: Double) -> [CGPoint] {
+        let span = max(hi, 0.001)
+        let step = width / CGFloat(max(data.count - 1, 1))
+        let topPad: CGFloat = 3
+        let botPad: CGFloat = 2
+        let usableH = max(height - topPad - botPad, 2)
+        return data.enumerated().map { idx, val in
+            let norm = min(1.0, max(0.0, val / span))
+            let y = topPad + usableH * (1.0 - CGFloat(norm))
+            return CGPoint(x: CGFloat(idx) * step, y: y)
+        }
+    }
+
+    private func smoothPath(points: [CGPoint], closedToBottom: CGFloat?) -> Path {
+        Path { path in
+            guard let first = points.first else { return }
+            if let bottom = closedToBottom {
+                path.move(to: CGPoint(x: first.x, y: bottom))
+                path.addLine(to: first)
+            } else {
+                path.move(to: first)
+            }
+            for i in 1..<points.count {
+                let prev = points[i - 1]
+                let cur = points[i]
+                let midX = (prev.x + cur.x) * 0.5
+                path.addCurve(
+                    to: cur,
+                    control1: CGPoint(x: midX, y: prev.y),
+                    control2: CGPoint(x: midX, y: cur.y)
+                )
+            }
+            if let bottom = closedToBottom, let last = points.last {
+                path.addLine(to: CGPoint(x: last.x, y: bottom))
+                path.closeSubpath()
+            }
+        }
+    }
+}
+
+/// Reusable warm-dark detail popover matching Mole's clickable card badge popovers.
+struct MetricPopoverRow: Identifiable, Sendable {
+    let id = UUID()
+    let label: String
+    let value: String
+    var secondaryText: String? = nil
+    var copyableValue: String? = nil
+}
+
+struct MetricDetailPopoverView: View {
+    let rows: [MetricPopoverRow]
+    @State private var copiedID: UUID? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            ForEach(rows) { row in
+                HStack(spacing: 18) {
+                    Text(row.label)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.white.opacity(0.66))
+                        .frame(minWidth: 92, alignment: .leading)
+
+                    HStack(spacing: 6) {
+                        Text(row.value)
+                            .font(.system(size: 13, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.white.opacity(0.95))
+
+                        if let sec = row.secondaryText, !sec.isEmpty {
+                            Text(sec)
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.white.opacity(0.54))
+                        }
+
+                        if let copyVal = row.copyableValue, !copyVal.isEmpty, copyVal != "—" {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(copyVal, forType: .string)
+                                copiedID = row.id
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                                    if copiedID == row.id { copiedID = nil }
+                                }
+                            } label: {
+                                Image(systemName: copiedID == row.id ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(copiedID == row.id ? Color(hex: 0x5BE2A2) : Color.white.opacity(0.45))
+                            }
+                            .buttonStyle(.plain)
+                            .handCursor()
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .frame(minWidth: 256)
+        .background(Color(hex: 0x262015))
+    }
+}
+
+struct ClickableBadgePill: View {
+    let text: String
+    let rows: [MetricPopoverRow]
+
+    @State private var showPopover = false
+    @State private var isHovering = false
+
+    var body: some View {
+        Button {
+            showPopover.toggle()
+        } label: {
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Color.white.opacity(isHovering ? 0.94 : 0.74))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(isHovering ? 0.14 : 0.08))
+                )
+        }
+        .buttonStyle(.plain)
+        .handCursor()
+        .onHover { isHovering = $0 }
+        .popover(isPresented: $showPopover, arrowEdge: .bottom) {
+            MetricDetailPopoverView(rows: rows)
+        }
+    }
+}

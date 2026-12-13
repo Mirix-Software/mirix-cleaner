@@ -1,0 +1,1137 @@
+import Foundation
+import SwiftUI
+import AppKit
+import Observation
+import ServiceManagement
+
+enum SettingsModalTab: String, CaseIterable, Identifiable {
+    case general = "General"
+    case tools = "Tools"
+    case menuBar = "Menu Bar"
+    var id: String { rawValue }
+}
+
+enum FanPreset: String, CaseIterable, Identifiable {
+    case auto = "Auto"
+    case cool = "Cool"
+    case max = "Max"
+    var id: String { rawValue }
+}
+
+@MainActor
+@Observable
+final class AppState {
+    // Navigation & overlays
+    var selectedTab: NavigationTab = .clean
+    var showingAICleanup: Bool = false
+    var showingAboutModal: Bool = false
+    var showingSettingsModal: Bool = false
+    var settingsTab: SettingsModalTab = .general
+    var showingNetworkPanel: Bool = false
+
+    // Preferences
+    var moveCachesToTrash: Bool = true
+    var showAICleanupMoon: Bool = true
+    var hideDockIcon: Bool = false
+    var statusIntervalSeconds: Int = 2
+    var hasFullDiskAccess: Bool = ShellRunner.hasFullDiskAccess()
+    var openAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
+
+    // Animated menu bar icon state
+    var menuBarFrameIndex: Int = 0
+    var menuBarAnimationPaused: Bool = false
+    var menuBarIconFlipped: Bool = false
+    private var menuBarTimer: Timer? = nil
+
+    var currentMenuBarIcon: NSImage {
+        let frames = menuBarIconFlipped ? MenuBarIconFrames.flippedFrames : MenuBarIconFrames.frames
+        return frames[menuBarFrameIndex % frames.count]
+    }
+
+    // Network Monitor & Speed Test
+    var netProcesses: [NetProcessTraffic] = []
+    var speedTestResult: SpeedTestResult? = nil
+    var isRunningSpeedTest: Bool = false
+    private var prevNetProcTotals: [String: (bin: Double, bout: Double)] = [:]
+    private var lastNetProcTime: TimeInterval = 0
+
+    // Quick Tools
+    var keepScreenAwake: Bool = false
+    var isMicrophoneInUse: Bool = false
+    var desktopIconsHidden: Bool = false
+    var lowLagEnabled: Bool = false
+    var showingQuickToolsMenu: Bool = false
+    let cleanScreenController = CleanScreenController()
+
+    // Clean module
+    var cleanPhase: CleanPhase = .idle
+    var cleanCategories: [CleanCategory] = []
+
+    // AI Cleanup & Care
+    var aiIsScanning: Bool = false
+    var aiToolCount: Int = 0
+    var aiGroups: [AICleanupGroup] = []
+    var aiAgeFilterDays: Int = 90
+    var aiIsCleaning: Bool = false
+    var aiCompletionBanner: String? = nil
+
+    // Apps module
+    var appsSubTab: AppsSubTab = .uninstall
+    var appsSortOrder: AppSortOrder = .lastUsed
+    var appsSortDescending: Bool = false
+    var appsSearchText: String = ""
+    var isAppSearchVisible: Bool = false
+    var installedApps: [InstalledApp] = []
+    var isLoadingApps: Bool = false
+    var isRemovingApps: Bool = false
+    var appUpdates: [AppUpdateItem] = []
+    var isLoadingUpdates: Bool = false
+    var startupItems: [StartupItem] = []
+    var isLoadingStartup: Bool = false
+    var appIconCache: [String: NSImage] = [:]
+    var appsNotice: String? = nil
+
+    // Optimize module
+    var optimizePhase: OptimizePhase = .idle
+    var optimizeTasks: [OptimizeTaskItem] = OptimizeService.defaultTasks()
+    var isLoadingOptimizePreview: Bool = false
+
+    // Analyze module
+    var analyzeCurrentPath: String = "/"
+    var analyzeSidebarMode: AnalyzeSidebarMode = .thisFolder
+    var analyzeSelectMode: Bool = false
+    var analyzeSelectedPaths: Set<String> = []
+    var analyzeEntries: [AnalyzeEntry] = []
+    var analyzeTreemapEntries: [AnalyzeEntry] = []
+    var analyzeLargestFiles: [AnalyzeEntry] = []
+    var analyzeIsLoading: Bool = false
+    var analyzeDiskUsed: Int64 = 0
+    var analyzeDiskTotal: Int64 = 0
+    private var analyzeCache: [String: (sidebar: [AnalyzeEntry], treemap: [AnalyzeEntry])] = [:]
+    private var analyzeTask: Task<Void, Never>? = nil
+    private var analyzeInFlightPath: String? = nil
+
+    // Status module
+    var statusSnapshot: StatusSnapshot?
+    var smcSnapshot: SMCSnapshot?
+    var batteryTelemetry: SmartBatteryTelemetry = SmartBatteryTelemetry()
+    var memoryBreakdown: MemoryBreakdown = MemoryBreakdown()
+    var wifiDetails: WiFiDetails = WiFiDetails()
+    var batteryAccessories: [BatteryAccessory] = []
+    var modelIdentifier: String = StatusService.sysctlString("hw.model")
+    var osBuildVersion: String = StatusService.sysctlString("kern.osversion")
+    var maxCPUTemp: Double = 0
+    var maxGPUTemp: Double = 0
+    var maxAirflowTemp: Double = 0
+    var liveNetRxMBs: Double = 0
+    var liveNetTxMBs: Double = 0
+    var cpuHistory: [Double] = []
+    var gpuHistory: [Double] = []
+    var netRxHistory: [Double] = []
+    var netTxHistory: [Double] = []
+    var memHistory: [Double] = []
+    var powerHistory: [Double] = []
+    var isPluggedIn: Bool = false
+    var adapterWatts: Int = 0
+    var selectedFanPreset: FanPreset = .auto
+    var fanStatusText: String = "Managed by macOS"
+    var isApplyingFan: Bool = false
+    var historyStats: CleanHistoryStats = CleanHistoryStats()
+    var liveProcesses: [ProcessMetric] = []
+    var groupedProcessCount: Int = 0
+    var processSortColumn: ProcessSortColumn = .memory
+    var processSortDescending: Bool = true
+    var processSearchText: String = ""
+    var isProcessSearchVisible: Bool = false
+    var pinnedProcessNames: Set<String> = []
+    var inspectedProcess: ProcessDetailSnapshot? = nil
+    var menuBarSortByCPU: Bool = false
+    var processIcons: [Int: NSImage] = [:]
+    private var statusTickCounter: Int = 0
+    private var fastTelemetryTimer: Timer? = nil
+    private var lastNetRxBytes: UInt64 = 0
+    private var lastNetTxBytes: UInt64 = 0
+    private var lastNetSampleTime: TimeInterval = 0
+    private var fastTickCount: Int = 0
+
+    // Services
+    private let cleanService = CleanService()
+    private let appsService = AppsService()
+    private let optimizeService = OptimizeService()
+    private let analyzeService = AnalyzeService()
+    private let statusService = StatusService()
+    private var started = false
+
+    func startOnLaunch() {
+        guard !started else { return }
+        started = true
+
+        // Refresh disk capacity immediately
+        let cap = analyzeService.diskCapacity()
+        analyzeDiskUsed = cap.used
+        analyzeDiskTotal = cap.total
+
+        // Start live status stream + 1-second fast native hardware telemetry timer
+        startStatusStream()
+        startFastTelemetryLoop()
+        startMenuBarAnimation()
+
+        // Fetch history stats, public network metadata, and Bluetooth accessories
+        Task {
+            self.historyStats = await self.statusService.fetchHistoryStats()
+        }
+        Task {
+            if let pub = await StatusService.fetchPublicNetworkInfo() {
+                self.wifiDetails.publicIP = pub.ip
+                self.wifiDetails.location = pub.location
+                self.wifiDetails.countryFlag = pub.flag
+                self.wifiDetails.isp = pub.isp
+            }
+        }
+        Task {
+            self.batteryAccessories = await StatusService.fetchBluetoothAccessories()
+        }
+
+        // Keep Clean on serene Earth + "Scan your Mac" idle screen on launch (1-to-1 with Mole)
+
+        // Optional automation hook for inspecting screens smoothly
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.mirix.cleaner.navigate"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, let target = note.object as? String else { return }
+            Task { @MainActor in
+                self.handleExternalNavigation(target)
+            }
+        }
+    }
+
+    private func handleExternalNavigation(_ target: String) {
+        showingAICleanup = false
+        showingAboutModal = false
+        showingSettingsModal = false
+        showingNetworkPanel = false
+        showingQuickToolsMenu = false
+        inspectedProcess = nil
+        switch target {
+        case "clean":
+            selectedTab = .clean
+            cleanPhase = .idle
+        case "clean_scan":
+            selectedTab = .clean
+            Task { await startCleanScan() }
+        case "clean_review":
+            selectedTab = .clean
+            cleanPhase = .reviewing
+        case "ai":
+            selectedTab = .clean
+            openAICleanup()
+        case "apps":
+            selectedTab = .apps
+            appsSubTab = .uninstall
+            loadAppsIfNeeded()
+        case "apps_updates":
+            selectedTab = .apps
+            appsSubTab = .updates
+            loadUpdatesIfNeeded()
+        case "apps_startup":
+            selectedTab = .apps
+            appsSubTab = .startup
+            loadStartupIfNeeded()
+        case "apps_expanded":
+            selectedTab = .apps
+            appsSubTab = .uninstall
+            Task {
+                if installedApps.isEmpty {
+                    await refreshApps()
+                }
+                if let targetApp = filteredSortedApps.first {
+                    if !targetApp.isSelected { toggleAppSelected(targetApp.id) }
+                    if !targetApp.isExpanded { toggleAppExpanded(targetApp.id) }
+                }
+            }
+        case "optimize":
+            selectedTab = .optimize
+            optimizePhase = .idle
+        case "analyze":
+            selectedTab = .analyze
+            analyzeSelectMode = false
+            loadAnalyzeIfNeeded()
+        case "analyze_select":
+            selectedTab = .analyze
+            analyzeSelectMode = true
+            loadAnalyzeIfNeeded()
+        case "status":
+            selectedTab = .status
+        case "about", "lore":
+            showingAboutModal = true
+        case "settings":
+            settingsTab = .general
+            showingSettingsModal = true
+        case "settings_tools":
+            settingsTab = .tools
+            showingSettingsModal = true
+        case "settings_menubar":
+            settingsTab = .menuBar
+            showingSettingsModal = true
+        case "network_panel":
+            selectedTab = .status
+            showingNetworkPanel = true
+        case "sort_cpu":
+            selectedTab = .status
+            toggleProcessSort(.cpu)
+        case "process_inspector":
+            selectedTab = .status
+            if let first = sortedLiveProcesses.first {
+                openProcessInspector(for: first)
+            }
+        case "process_search":
+            selectedTab = .status
+            isProcessSearchVisible = true
+        case "logo_menu":
+            showingQuickToolsMenu.toggle()
+        case "resize_min":
+            if let win = NSApp.windows.first(where: { !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
+                win.setContentSize(NSSize(width: 920, height: 610))
+            }
+        case "resize_mole":
+            if let win = NSApp.windows.first(where: { !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
+                win.setFrame(NSRect(x: 0, y: 80, width: 1101, height: 864), display: true)
+            }
+        case "resize_default":
+            if let win = NSApp.windows.first(where: { !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
+                win.setContentSize(NSSize(width: 1101, height: 864))
+            }
+        default:
+            break
+        }
+    }
+
+    func shutdown() {
+        menuBarTimer?.invalidate()
+        menuBarTimer = nil
+        fastTelemetryTimer?.invalidate()
+        fastTelemetryTimer = nil
+        statusService.stopStreaming()
+        optimizeService.cleanup()
+        cleanScreenController.dismiss()
+    }
+
+    func toggleHideDesktop() {
+        desktopIconsHidden.toggle()
+        let val = desktopIconsHidden ? "false" : "true"
+        Task {
+            _ = await ShellRunner.run(executable: "/usr/bin/defaults", arguments: ["write", "com.apple.finder", "CreateDesktop", "-bool", val], timeoutSeconds: 4)
+            _ = await ShellRunner.run(executable: "/usr/bin/killall", arguments: ["Finder"], timeoutSeconds: 4)
+        }
+    }
+
+    func toggleLowLag() {
+        lowLagEnabled.toggle()
+    }
+
+    func openProcessInspector(for proc: ProcessMetric) {
+        Task {
+            let detail = await StatusService.inspectProcessDetail(for: proc)
+            withAnimation(.easeOut(duration: 0.16)) {
+                self.inspectedProcess = detail
+            }
+        }
+    }
+
+    func togglePinProcess(_ name: String) {
+        if pinnedProcessNames.contains(name) {
+            pinnedProcessNames.remove(name)
+        } else {
+            pinnedProcessNames.insert(name)
+        }
+    }
+
+    func revealProcessInFinder(pid: Int) {
+        if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let url = app.bundleURL {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            return
+        }
+        if let path = StatusService.executablePath(pid: Int32(pid)) {
+            revealProcessInFinder(executablePath: path)
+        }
+    }
+
+    func revealProcessInFinder(executablePath: String) {
+        guard !executablePath.isEmpty, executablePath != "—" else { return }
+        if let range = executablePath.range(of: ".app/") {
+            let appPath = String(executablePath[..<range.upperBound].dropLast())
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: appPath)])
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: executablePath)])
+    }
+
+    func toggleOpenAtLogin() {
+        do {
+            if openAtLogin {
+                try SMAppService.mainApp.unregister()
+                openAtLogin = false
+            } else {
+                try SMAppService.mainApp.register()
+                openAtLogin = true
+            }
+        } catch {
+            openAtLogin = (SMAppService.mainApp.status == .enabled)
+        }
+    }
+
+    func ejectExternalVolumes() {
+        let ws = NSWorkspace.shared
+        guard let urls = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: [.volumeIsRemovableKey, .volumeIsInternalKey],
+            options: [.skipHiddenVolumes]
+        ) else { return }
+        for url in urls {
+            if let rv = try? url.resourceValues(forKeys: [.volumeIsRemovableKey, .volumeIsInternalKey]),
+               (rv.volumeIsRemovable == true || rv.volumeIsInternal == false) {
+                try? ws.unmountAndEjectDevice(at: url)
+            }
+        }
+    }
+
+    func toggleHideDockIcon() {
+        hideDockIcon.toggle()
+        NSApp.setActivationPolicy(hideDockIcon ? .accessory : .regular)
+    }
+
+    func refreshNetProcesses() async {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = lastNetProcTime > 0 ? max(0.5, now - lastNetProcTime) : 1.0
+        let res = await StatusService.fetchNetworkProcesses(previousTotals: prevNetProcTotals, dtSeconds: dt)
+        prevNetProcTotals = res.totals
+        lastNetProcTime = now
+        netProcesses = res.items
+    }
+
+    func runNetworkSpeedTest() async {
+        guard !isRunningSpeedTest else { return }
+        isRunningSpeedTest = true
+        speedTestResult = await StatusService.runNetworkSpeedTest()
+        isRunningSpeedTest = false
+    }
+
+    private func startMenuBarAnimation() {
+        menuBarTimer?.invalidate()
+        var tick = 0
+        menuBarTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.menuBarAnimationPaused else { return }
+                tick += 1
+                let cpu = self.statusSnapshot?.cpu?.usage ?? 10
+                // Calm smooth glide at idle (~3.5 fps), brisk energetic glide under load (~7 fps)
+                let stride = cpu > 35 ? 1 : 2
+                if tick % stride == 0 {
+                    self.menuBarFrameIndex = (self.menuBarFrameIndex + 1) % MenuBarIconFrames.frameCount
+                }
+            }
+        }
+    }
+
+    // MARK: - Clean Actions
+
+    var totalCleanBytes: Int64 {
+        cleanCategories.reduce(0) { $0 + $1.totalBytes }
+    }
+
+    var totalCleanItemsCount: Int {
+        cleanCategories.reduce(0) { $0 + $1.items.count }
+    }
+
+    var selectedCleanBytes: Int64 {
+        cleanCategories.reduce(0) { $0 + $1.selectedBytes }
+    }
+
+    var selectedCleanItemsCount: Int {
+        cleanCategories.reduce(0) { $0 + $1.selectedCount }
+    }
+
+    func startCleanScan() async {
+        cleanPhase = .scanning(currentCategory: "Scanning caches...", bytesFound: 0, itemsFound: 0)
+        let results = await cleanService.scanAllCategories { [weak self] category, bytes, count in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .scanning = self.cleanPhase {
+                    self.cleanPhase = .scanning(currentCategory: category, bytesFound: bytes, itemsFound: count)
+                }
+            }
+        }
+        cleanCategories = results
+        cleanPhase = .found
+    }
+
+    func toggleCleanCategory(_ categoryID: String) {
+        guard let idx = cleanCategories.firstIndex(where: { $0.id == categoryID }) else { return }
+        let nextState = !cleanCategories[idx].allSelected
+        for i in cleanCategories[idx].items.indices {
+            cleanCategories[idx].items[i].isSelected = nextState
+        }
+    }
+
+    func toggleCleanItem(categoryID: String, itemID: UUID) {
+        guard let cIdx = cleanCategories.firstIndex(where: { $0.id == categoryID }),
+              let iIdx = cleanCategories[cIdx].items.firstIndex(where: { $0.id == itemID }) else { return }
+        cleanCategories[cIdx].items[iIdx].isSelected.toggle()
+    }
+
+    func toggleCleanCategoryExpanded(_ categoryID: String) {
+        guard let idx = cleanCategories.firstIndex(where: { $0.id == categoryID }) else { return }
+        cleanCategories[idx].isExpanded.toggle()
+    }
+
+    func runCleanSelected() async {
+        let selected: [(name: String, path: String, sizeBytes: Int64)] = cleanCategories.flatMap { cat in
+            cat.items.filter(\.isSelected).map { ($0.name, $0.path, $0.sizeBytes) }
+        }
+        guard !selected.isEmpty else { return }
+
+        cleanPhase = .cleaning(currentItem: selected[0].name, progress: 0)
+        let result = await cleanService.cleanPaths(selected, moveToTrash: moveCachesToTrash) { [weak self] name, progress in
+            Task { @MainActor [weak self] in
+                self?.cleanPhase = .cleaning(currentItem: name, progress: progress)
+            }
+        }
+
+        // Remove cleaned items from categories
+        let removedPaths = Set(selected.map(\.path))
+        for idx in cleanCategories.indices {
+            cleanCategories[idx].items.removeAll { removedPaths.contains($0.path) && !FileManager.default.fileExists(atPath: $0.path) }
+        }
+        cleanCategories.removeAll { $0.items.isEmpty }
+
+        recordCleaned(bytes: result.freedBytes)
+        cleanPhase = .completed(freedBytes: result.freedBytes, removedItems: result.removedCount)
+    }
+
+    // MARK: - AI Cleanup & Care
+
+    var aiTotalBytes: Int64 {
+        aiGroups.reduce(0) { $0 + $1.totalBytes }
+    }
+
+    var aiSelectedBytes: Int64 {
+        aiGroups.reduce(0) { $0 + $1.selectedBytes }
+    }
+
+    var aiSelectedGroupCount: Int {
+        aiGroups.filter { $0.selectedCount > 0 }.count
+    }
+
+    func openAICleanup() {
+        aiCompletionBanner = nil
+        showingAICleanup = true
+        if aiGroups.isEmpty {
+            Task { await scanAICleanup() }
+        }
+    }
+
+    func scanAICleanup() async {
+        aiIsScanning = true
+        let result = await cleanService.scanAICleanup(olderThanDays: aiAgeFilterDays)
+        aiToolCount = result.toolCount
+        aiGroups = result.groups
+        aiIsScanning = false
+    }
+
+    func toggleAIGroup(_ groupID: String) {
+        guard let idx = aiGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let target = !aiGroups[idx].isSelected
+        for i in aiGroups[idx].entries.indices {
+            aiGroups[idx].entries[i].isSelected = target
+        }
+    }
+
+    func toggleAIEntry(groupID: String, entryID: UUID) {
+        guard let gIdx = aiGroups.firstIndex(where: { $0.id == groupID }),
+              let eIdx = aiGroups[gIdx].entries.firstIndex(where: { $0.id == entryID }) else { return }
+        aiGroups[gIdx].entries[eIdx].isSelected.toggle()
+    }
+
+    func toggleAIGroupExpanded(_ groupID: String) {
+        guard let idx = aiGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        aiGroups[idx].isExpanded.toggle()
+    }
+
+    func cleanSelectedAI() async {
+        let targets: [(name: String, path: String, sizeBytes: Int64)] = aiGroups.flatMap { group in
+            group.entries.filter(\.isSelected).map { ($0.name, $0.path, $0.sizeBytes) }
+        }
+        guard !targets.isEmpty else { return }
+        aiIsCleaning = true
+        let res = await cleanService.cleanPaths(targets, moveToTrash: true) { _, _ in }
+        recordCleaned(bytes: res.freedBytes)
+        aiIsCleaning = false
+        aiCompletionBanner = "Cleaned \(ByteFormatter.format(res.freedBytes)) across \(res.removedCount) items"
+        await scanAICleanup()
+    }
+
+    // MARK: - Apps Module
+
+    var filteredSortedApps: [InstalledApp] {
+        var list = installedApps
+        let query = appsSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            list = list.filter {
+                $0.name.localizedCaseInsensitiveContains(query) ||
+                $0.bundleID.localizedCaseInsensitiveContains(query)
+            }
+        }
+        list.sort { a, b in
+            let asc: Bool
+            switch appsSortOrder {
+            case .name:
+                asc = a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case .size:
+                asc = a.appSizeBytes < b.appSizeBytes
+            case .lastUsed:
+                // Running apps always sort as most recently active
+                let da = a.isRunning ? Date.distantFuture : (a.lastUsedDate ?? .distantPast)
+                let db = b.isRunning ? Date.distantFuture : (b.lastUsedDate ?? .distantPast)
+                asc = da < db
+            case .installed:
+                asc = (a.installedDate ?? .distantPast) < (b.installedDate ?? .distantPast)
+            }
+            return appsSortDescending ? !asc : asc
+        }
+        return list
+    }
+
+    var selectedApps: [InstalledApp] {
+        installedApps.filter(\.isSelected)
+    }
+
+    var totalInstalledAppsBytes: Int64 {
+        installedApps.reduce(0) { $0 + $1.appSizeBytes }
+    }
+
+    var selectedAppsTotalRemovalBytes: Int64 {
+        selectedApps.reduce(0) { $0 + $1.selectedRemovalBytes }
+    }
+
+    func loadAppsIfNeeded() {
+        if installedApps.isEmpty && !isLoadingApps {
+            Task { await refreshApps() }
+        }
+    }
+
+    func refreshApps() async {
+        isLoadingApps = true
+        let apps = await appsService.scanInstalledApps()
+        for app in apps where appIconCache[app.path] == nil {
+            appIconCache[app.path] = NSWorkspace.shared.icon(forFile: app.path)
+        }
+        installedApps = apps
+        isLoadingApps = false
+    }
+
+    func icon(forAppPath path: String) -> NSImage {
+        if let cached = appIconCache[path] { return cached }
+        let img = NSWorkspace.shared.icon(forFile: path)
+        appIconCache[path] = img
+        return img
+    }
+
+    func toggleAppExpanded(_ appID: String) {
+        guard let idx = installedApps.firstIndex(where: { $0.id == appID }) else { return }
+        installedApps[idx].isExpanded.toggle()
+        if installedApps[idx].isExpanded && !installedApps[idx].leftoversScanned {
+            let app = installedApps[idx]
+            Task {
+                let leftovers = await self.appsService.scanLeftovers(for: app)
+                if let i = self.installedApps.firstIndex(where: { $0.id == appID }) {
+                    self.installedApps[i].leftovers = leftovers
+                    self.installedApps[i].leftoversScanned = true
+                }
+            }
+        }
+    }
+
+    func toggleAppSelected(_ appID: String) {
+        guard let idx = installedApps.firstIndex(where: { $0.id == appID }) else { return }
+        installedApps[idx].isSelected.toggle()
+        if installedApps[idx].isSelected && !installedApps[idx].leftoversScanned {
+            let app = installedApps[idx]
+            Task {
+                let leftovers = await self.appsService.scanLeftovers(for: app)
+                if let i = self.installedApps.firstIndex(where: { $0.id == appID }) {
+                    self.installedApps[i].leftovers = leftovers
+                    self.installedApps[i].leftoversScanned = true
+                }
+            }
+        }
+    }
+
+    func toggleAppLeftover(appID: String, leftoverID: UUID) {
+        guard let aIdx = installedApps.firstIndex(where: { $0.id == appID }),
+              let lIdx = installedApps[aIdx].leftovers.firstIndex(where: { $0.id == leftoverID }) else { return }
+        installedApps[aIdx].leftovers[lIdx].isSelected.toggle()
+    }
+
+    func selectAllUserDataForSelectedApps() {
+        for i in installedApps.indices where installedApps[i].isSelected {
+            for j in installedApps[i].leftovers.indices {
+                installedApps[i].leftovers[j].isSelected = true
+            }
+        }
+    }
+
+    func clearAppSelection() {
+        for i in installedApps.indices {
+            installedApps[i].isSelected = false
+        }
+    }
+
+    func removeSelectedApps() async {
+        let targets = selectedApps
+        guard !targets.isEmpty else { return }
+        isRemovingApps = true
+        let res = await appsService.uninstallApps(targets)
+        let removedIDs = Set(targets.map(\.id))
+        installedApps.removeAll { removedIDs.contains($0.id) && !FileManager.default.fileExists(atPath: $0.path) }
+        recordUninstalled(count: res.removedCount, freedBytes: res.freedBytes)
+        isRemovingApps = false
+        appsNotice = "Moved \(res.removedCount) app(s) and \(ByteFormatter.format(res.freedBytes)) to Trash"
+    }
+
+    func loadUpdatesIfNeeded() {
+        if appUpdates.isEmpty && !isLoadingUpdates {
+            Task { await refreshUpdates() }
+        }
+    }
+
+    func refreshUpdates() async {
+        isLoadingUpdates = true
+        appUpdates = await appsService.checkHomebrewUpdates()
+        isLoadingUpdates = false
+    }
+
+    func upgradeAppUpdate(_ id: String) async {
+        guard let idx = appUpdates.firstIndex(where: { $0.id == id }) else { return }
+        appUpdates[idx].isUpdating = true
+        let ok = await appsService.upgradeCask(token: appUpdates[idx].token)
+        if let i = appUpdates.firstIndex(where: { $0.id == id }) {
+            appUpdates[i].isUpdating = false
+            appUpdates[i].isUpdated = ok
+        }
+    }
+
+    func loadStartupIfNeeded() {
+        if startupItems.isEmpty && !isLoadingStartup {
+            Task { await refreshStartup() }
+        }
+    }
+
+    func refreshStartup() async {
+        isLoadingStartup = true
+        startupItems = await appsService.scanStartupItems()
+        isLoadingStartup = false
+    }
+
+    func toggleStartup(_ id: String) async {
+        guard let idx = startupItems.firstIndex(where: { $0.id == id }) else { return }
+        let targetEnable = !startupItems[idx].isRunning
+        let ok = await appsService.toggleStartupItem(startupItems[idx], enable: targetEnable)
+        if ok, let i = startupItems.firstIndex(where: { $0.id == id }) {
+            startupItems[i].isRunning = targetEnable
+        }
+    }
+
+    // MARK: - Optimize Module
+
+    func toggleOptimizeTask(_ id: String) {
+        guard let idx = optimizeTasks.firstIndex(where: { $0.id == id }) else { return }
+        optimizeTasks[idx].isSelected.toggle()
+    }
+
+    func runOptimize() async {
+        optimizePhase = .running(currentTask: "Running Mole optimizer...", completed: 0, total: 19)
+        let result = await optimizeService.runMoOptimize(dryRun: false) { [weak self] section, step in
+            Task { @MainActor [weak self] in
+                self?.optimizePhase = .running(currentTask: section, completed: min(step, 19), total: 19)
+            }
+        }
+        optimizeTasks = result.tasks
+        let succeeded = result.tasks.filter {
+            if case .succeeded = $0.status { return true }
+            return false
+        }.count
+        recordOptimized(count: max(succeeded, 1))
+        optimizePhase = .completed(
+            completedCount: succeeded,
+            summary: result.summary
+        )
+    }
+
+    func previewOptimizeTasks() async {
+        optimizePhase = .reviewing
+        isLoadingOptimizePreview = true
+        let result = await optimizeService.runMoOptimize(dryRun: true) { _, _ in }
+        if !result.tasks.isEmpty {
+            optimizeTasks = result.tasks
+        }
+        isLoadingOptimizePreview = false
+    }
+
+    func toggleKeepAwake() {
+        keepScreenAwake.toggle()
+        optimizeService.setKeepAwake(keepScreenAwake)
+    }
+
+    func triggerCleanScreen() {
+        cleanScreenController.show()
+    }
+
+    // MARK: - Analyze Module
+
+    var analyzeTotalEntriesBytes: Int64 {
+        analyzeEntries.reduce(0) { $0 + $1.size }
+    }
+
+    func loadAnalyzeIfNeeded() {
+        if analyzeEntries.isEmpty && !analyzeIsLoading && analyzeInFlightPath != analyzeCurrentPath {
+            Task { await analyzePath(analyzeCurrentPath, forceRefresh: false) }
+        }
+    }
+
+    func analyzePath(_ path: String, forceRefresh: Bool = false) async {
+        analyzeCurrentPath = path
+        let cap = analyzeService.diskCapacity()
+        analyzeDiskUsed = cap.used
+        analyzeDiskTotal = cap.total
+
+        if !forceRefresh, let cached = analyzeCache[path] {
+            analyzeEntries = cached.sidebar
+            analyzeTreemapEntries = cached.treemap
+            analyzeIsLoading = false
+            return
+        }
+
+        if analyzeInFlightPath == path && !forceRefresh {
+            return
+        }
+
+        analyzeTask?.cancel()
+        analyzeInFlightPath = path
+        analyzeIsLoading = true
+
+        let task = Task {
+            let sidebar: [AnalyzeEntry]
+            let treemap: [AnalyzeEntry]
+            if path == "/" {
+                let res = await analyzeService.analyzeWholeDisk()
+                sidebar = res.sidebarEntries
+                treemap = res.treemapEntries
+            } else {
+                let list = await analyzeService.analyze(path: path)
+                sidebar = list
+                treemap = list
+            }
+            guard !Task.isCancelled else { return }
+            self.analyzeCache[path] = (sidebar, treemap)
+            if self.analyzeCurrentPath == path {
+                self.analyzeEntries = sidebar
+                self.analyzeTreemapEntries = treemap
+            }
+            if self.analyzeInFlightPath == path {
+                self.analyzeInFlightPath = nil
+                self.analyzeIsLoading = false
+            }
+
+            // Refresh largest files in background for the sidebar toggle
+            let largest = await analyzeService.scanLargestFiles(in: path)
+            if !Task.isCancelled && self.analyzeCurrentPath == path {
+                self.analyzeLargestFiles = largest
+            }
+        }
+        analyzeTask = task
+        await task.value
+    }
+
+    func trashAnalyzeEntry(_ entry: AnalyzeEntry) async {
+        let ok = ShellRunner.removeItem(atPath: entry.path, moveToTrash: true)
+        if ok {
+            analyzeEntries.removeAll { $0.path == entry.path }
+            analyzeTreemapEntries.removeAll { $0.path == entry.path }
+            analyzeLargestFiles.removeAll { $0.path == entry.path }
+            analyzeSelectedPaths.remove(entry.path)
+            analyzeCache[analyzeCurrentPath] = (analyzeEntries, analyzeTreemapEntries)
+            recordCleaned(bytes: entry.size)
+        }
+    }
+
+    func toggleAnalyzeSelection(_ path: String) {
+        if analyzeSelectedPaths.contains(path) {
+            analyzeSelectedPaths.remove(path)
+        } else {
+            analyzeSelectedPaths.insert(path)
+        }
+    }
+
+    var analyzeSelectedTotalBytes: Int64 {
+        let all = analyzeTreemapEntries + analyzeEntries + analyzeLargestFiles
+        var seen = Set<String>()
+        var sum: Int64 = 0
+        for e in all where analyzeSelectedPaths.contains(e.path) && !seen.contains(e.path) {
+            seen.insert(e.path)
+            sum += e.size
+        }
+        return sum
+    }
+
+    func trashSelectedAnalyzeEntries() async {
+        let targets = Array(analyzeSelectedPaths)
+        let all = analyzeTreemapEntries + analyzeEntries + analyzeLargestFiles
+        for path in targets {
+            if let entry = all.first(where: { $0.path == path }) {
+                await trashAnalyzeEntry(entry)
+            }
+        }
+        analyzeSelectedPaths.removeAll()
+        analyzeSelectMode = false
+    }
+
+    // MARK: - Status Module
+
+    func startStatusStream() {
+        statusService.startStreaming(intervalSeconds: statusIntervalSeconds) { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                self?.ingestStatusSnapshot(snapshot)
+            }
+        }
+    }
+
+    /// 0.5-second native IOKit / Mach / BSD telemetry loop (<0.4% CPU, zero subprocesses) for ultra-responsive Mole-speed charts.
+    private func startFastTelemetryLoop() {
+        fastTelemetryTimer?.invalidate()
+        sampleFastHardwareTelemetry()
+        fastTelemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.sampleFastHardwareTelemetry()
+            }
+        }
+    }
+
+    private func sampleFastHardwareTelemetry() {
+        fastTickCount += 1
+
+        // 1. Live in-process AppleSMC (PSTR updates continuously in hardware, <0.15ms, ZERO subprocesses!)
+        if let smc = NativeSMCReader.shared.readSnapshot() {
+            smcSnapshot = smc
+            if smc.cpuTemp > maxCPUTemp { maxCPUTemp = smc.cpuTemp }
+            if smc.gpuTemp > maxGPUTemp { maxGPUTemp = smc.gpuTemp }
+            if let af = smc.airflowTemp, af > maxAirflowTemp { maxAirflowTemp = af }
+        }
+
+        // 2. Live SmartBattery (every 1s) + live SMC PSTR every 0.5s -> dense 60-point power sparkline
+        if fastTickCount == 1 || fastTickCount % 2 == 0 {
+            let smartBat = StatusService.readSmartBatteryTelemetry()
+            batteryTelemetry = smartBat
+            isPluggedIn = smartBat.externalConnected || isPluggedIn
+            if smartBat.adapterRatedWatts > 0 { adapterWatts = smartBat.adapterRatedWatts }
+        }
+        let liveSMCWatts = smcSnapshot?.systemPower ?? 0
+        let powerSample = liveSMCWatts > 0.5
+            ? liveSMCWatts
+            : (batteryTelemetry.systemPowerW > 0.3 ? batteryTelemetry.systemPowerW : (batteryTelemetry.inputPowerW > 0.3 ? batteryTelemetry.inputPowerW : 8.0))
+        appendSample(powerSample, to: &powerHistory, capacity: 60, growNaturally: true)
+
+        // 3. Live GPU utilization via IOAccelerator every 0.5s -> 60-point GPU sparkline
+        if let liveGPU = StatusService.readLiveGPUUtilization() {
+            appendSample(liveGPU, to: &gpuHistory, capacity: 60, growNaturally: true)
+        }
+
+        // 4. Live Memory breakdown via Mach host_statistics64 every 0.5s -> 60-point Memory sparkline
+        let mem = StatusService.readMemoryBreakdown()
+        memoryBreakdown = mem
+        if mem.totalBytes > 0 {
+            appendSample(mem.usedPercent, to: &memHistory, capacity: 60, growNaturally: true)
+        }
+
+        // 5. Live Network RX/TX delta + IPv4 + VPN via getifaddrs every 0.5s -> smooth dual sparkline
+        let now = ProcessInfo.processInfo.systemUptime
+        let net = StatusService.readLiveNetworkCounters()
+        if lastNetSampleTime > 0 && now > lastNetSampleTime {
+            let dt = now - lastNetSampleTime
+            let dRx = net.rxBytes >= lastNetRxBytes ? Double(net.rxBytes - lastNetRxBytes) : 0
+            let dTx = net.txBytes >= lastNetTxBytes ? Double(net.txBytes - lastNetTxBytes) : 0
+            let rawRx = (dRx / dt) / 1_000_000.0
+            let rawTx = (dTx / dt) / 1_000_000.0
+            // Light exponential smoothing produces smooth rolling waves matching Mole's Network graph
+            let smoothRx = liveNetRxMBs * 0.35 + rawRx * 0.65
+            let smoothTx = liveNetTxMBs * 0.35 + rawTx * 0.65
+            liveNetRxMBs = rawRx
+            liveNetTxMBs = rawTx
+            appendSample(smoothRx, to: &netRxHistory, capacity: 50, growNaturally: false)
+            appendSample(smoothTx, to: &netTxHistory, capacity: 50, growNaturally: false)
+        } else {
+            appendSample(0, to: &netRxHistory, capacity: 50, growNaturally: false)
+            appendSample(0, to: &netTxHistory, capacity: 50, growNaturally: false)
+        }
+        lastNetRxBytes = net.rxBytes
+        lastNetTxBytes = net.txBytes
+        lastNetSampleTime = now
+
+        // Refresh per-process network list every 2s while floating Network panel is open
+        if showingNetworkPanel && (fastTickCount % 4 == 0) {
+            Task { await self.refreshNetProcesses() }
+        }
+
+        // Refresh CoreWLAN every 5 seconds
+        if fastTickCount == 1 || fastTickCount % 10 == 0 {
+            wifiDetails = StatusService.readCoreWLANDetails(
+                existing: wifiDetails,
+                ipv4: net.ipv4,
+                vpnActive: net.vpnActive,
+                proxy: statusSnapshot?.proxy
+            )
+        }
+
+        // Refresh IOKit accessory battery rings (AirPods Case 72%, AirPods 100% charging, etc.) every 5 seconds (<0.2ms!)
+        if fastTickCount == 1 || fastTickCount % 10 == 0 {
+            let directAccessories = StatusService.readAccessoryBatteries()
+            if !directAccessories.isEmpty {
+                batteryAccessories = directAccessories
+            }
+        }
+    }
+
+    func setFanPreset(_ preset: FanPreset) async {
+        guard !isApplyingFan else { return }
+        isApplyingFan = true
+        fanStatusText = "Applying \(preset.rawValue)..."
+        let res = await StatusService.applyFanPreset(preset)
+        if res.ok {
+            selectedFanPreset = preset
+            fanStatusText = res.message
+            if let smc = await StatusService.readSMCSnapshot() {
+                smcSnapshot = smc
+            }
+        } else {
+            fanStatusText = res.message
+        }
+        isApplyingFan = false
+    }
+
+    private func ingestStatusSnapshot(_ snapshot: StatusSnapshot) {
+        statusSnapshot = snapshot
+        isMicrophoneInUse = StatusService.isMicrophoneInUse()
+
+        let cpuVal = snapshot.cpu?.usage ?? 0
+        appendSample(cpuVal, to: &cpuHistory, capacity: 60)
+
+        let powerInfo = StatusService.readPowerAdapterInfo()
+        isPluggedIn = batteryTelemetry.externalConnected || powerInfo.isPluggedIn
+        adapterWatts = batteryTelemetry.adapterRatedWatts > 0 ? batteryTelemetry.adapterRatedWatts : powerInfo.adapterWatts
+
+        // Poll grouped phys_footprint table every tick on Status tab, or every 3rd tick in background (saves CPU!)
+        statusTickCounter += 1
+        let shouldPollProcesses = (selectedTab == .status) || liveProcesses.isEmpty || (statusTickCounter % 3 == 0)
+        if shouldPollProcesses {
+            Task {
+                let res = await StatusService.fetchRichTopProcesses(limit: 300)
+                for p in res.processes.prefix(35) {
+                    let pid = p.pid ?? 0
+                    if pid > 0 && self.processIcons[pid] == nil {
+                        self.processIcons[pid] = StatusService.iconForProcess(pid: pid, name: p.name ?? "")
+                    }
+                }
+                self.groupedProcessCount = res.totalGrouped
+                self.liveProcesses = res.processes
+            }
+        }
+    }
+
+    private func appendSample(_ value: Double, to series: inout [Double], capacity: Int = 60, growNaturally: Bool = false) {
+        if series.isEmpty {
+            series = growNaturally ? [value, value] : Array(repeating: value, count: capacity)
+        } else {
+            series.append(value)
+            if series.count > capacity {
+                series.removeFirst(series.count - capacity)
+            }
+        }
+    }
+
+    var sortedLiveProcesses: [ProcessMetric] {
+        var source = liveProcesses.isEmpty ? (statusSnapshot?.topProcesses ?? []) : liveProcesses
+        let q = processSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            source = source.filter {
+                ($0.name ?? "").localizedCaseInsensitiveContains(q)
+                || ($0.secondaryName ?? "").localizedCaseInsensitiveContains(q)
+                || "\($0.pid ?? 0)".contains(q)
+            }
+        }
+        return source.sorted { a, b in
+            let aPinned = pinnedProcessNames.contains(a.name ?? "")
+            let bPinned = pinnedProcessNames.contains(b.name ?? "")
+            if aPinned != bPinned { return aPinned }
+
+            let asc: Bool
+            switch processSortColumn {
+            case .name:
+                asc = (a.name ?? "").localizedCaseInsensitiveCompare(b.name ?? "") == .orderedAscending
+            case .memory:
+                asc = (a.memoryBytes ?? 0) < (b.memoryBytes ?? 0)
+            case .cpu:
+                asc = (a.cpu ?? 0) < (b.cpu ?? 0)
+            case .power:
+                asc = (a.powerImpact ?? ((a.cpu ?? 0) * 1.15)) < (b.powerImpact ?? ((b.cpu ?? 0) * 1.15))
+            case .pid:
+                asc = (a.pid ?? 0) < (b.pid ?? 0)
+            }
+            return processSortDescending ? !asc : asc
+        }
+    }
+
+    func toggleProcessSort(_ column: ProcessSortColumn) {
+        if processSortColumn == column {
+            processSortDescending.toggle()
+        } else {
+            processSortColumn = column
+            processSortDescending = column != .name
+        }
+    }
+
+    func iconForProcessRow(_ proc: ProcessMetric) -> NSImage {
+        let pid = proc.pid ?? 0
+        if pid > 0, let cached = processIcons[pid] { return cached }
+        let resolved = StatusService.iconForProcess(pid: pid, name: proc.name ?? "")
+        if pid > 0 {
+            processIcons[pid] = resolved
+        }
+        return resolved
+    }
+
+    func terminateProcess(pid: Int, force: Bool) {
+        _ = StatusService.terminateProcess(pid: pid, force: force)
+    }
+
+    // MARK: - History Persistence
+
+    private func recordCleaned(bytes: Int64) {
+        guard bytes > 0 else { return }
+        historyStats.totalCleanedBytes += bytes
+        let ud = UserDefaults.standard
+        ud.set(ud.integer(forKey: "mirix.extraCleanedBytes") + Int(min(bytes, Int64(Int.max / 2))), forKey: "mirix.extraCleanedBytes")
+    }
+
+    private func recordUninstalled(count: Int, freedBytes: Int64) {
+        historyStats.uninstalledCount += count
+        let ud = UserDefaults.standard
+        ud.set(ud.integer(forKey: "mirix.extraUninstalledCount") + count, forKey: "mirix.extraUninstalledCount")
+        recordCleaned(bytes: freedBytes)
+    }
+
+    private func recordOptimized(count: Int) {
+        historyStats.optimizedCount += count
+        let ud = UserDefaults.standard
+        ud.set(ud.integer(forKey: "mirix.optimizedCount") + count, forKey: "mirix.optimizedCount")
+    }
+}

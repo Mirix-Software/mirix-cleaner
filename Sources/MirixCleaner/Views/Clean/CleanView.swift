@@ -1,0 +1,422 @@
+import SwiftUI
+
+struct CleanView: View {
+    @Bindable var state: AppState
+    @State private var moonHover = false
+
+    private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
+
+    var body: some View {
+        ZStack {
+            if case .reviewing = state.cleanPhase {
+                CleanReviewView(state: state)
+                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
+            } else {
+                heroView
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.28), value: isReviewing)
+    }
+
+    private var isReviewing: Bool {
+        if case .reviewing = state.cleanPhase { return true }
+        return false
+    }
+
+    private var heroView: some View {
+        ZStack {
+            // Floating Moon button in top-right (always labeled below Moon, matching Mole 1-to-1)
+            if state.showAICleanupMoon {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            state.openAICleanup()
+                        } label: {
+                            VStack(spacing: 8) {
+                                PlanetSceneView(planet: .moon, isFastSpinning: moonHover)
+                                    .frame(width: 40, height: 40)
+                                    .clipShape(Circle())
+                                    .shadow(color: Color.white.opacity(moonHover ? 0.34 : 0.14), radius: moonHover ? 12 : 6)
+                                    .scaleEffect(moonHover ? 1.09 : 1.0)
+                                Text("AI Tool Cleanup & Care")
+                                    .font(.system(size: 11.5, weight: .regular))
+                                    .foregroundStyle(Color.white.opacity(moonHover ? 0.92 : 0.72))
+                            }
+                            .padding(6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .handCursor()
+                        .onHover { hovering in
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                                moonHover = hovering
+                            }
+                        }
+                    }
+                    .padding(.top, 96)
+                    .padding(.trailing, 148)
+                    Spacer()
+                }
+            }
+
+            // Center Earth Hero
+            VStack(spacing: 0) {
+                Spacer(minLength: 48)
+
+                CelestialPlanetView(
+                    planet: .earth,
+                    size: 236,
+                    isScanning: isBusy
+                )
+                .padding(.bottom, 34)
+
+                statusSection
+                    .frame(minHeight: 132)
+
+                Spacer(minLength: 36)
+            }
+            .padding(.horizontal, 40)
+        }
+    }
+
+    private var isBusy: Bool {
+        switch state.cleanPhase {
+        case .scanning, .cleaning: return true
+        default: return false
+        }
+    }
+
+    @ViewBuilder
+    private var statusSection: some View {
+        switch state.cleanPhase {
+        case .idle:
+            VStack(spacing: 22) {
+                Text(NavigationTab.clean.loreQuote)
+                    .font(AppTheme.serifQuoteFont(size: 15.5))
+                    .foregroundStyle(Color.white.opacity(0.84))
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(5)
+
+                PrimaryPillButton(title: "Scan your Mac") {
+                    Task { await state.startCleanScan() }
+                }
+            }
+
+        case .scanning(let currentCategory, let bytesFound, let itemsFound):
+            VStack(spacing: 14) {
+                Text(bytesFound > 0 ? ByteFormatter.format(bytesFound) : "Scanning...")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.white)
+                    .contentTransition(.numericText())
+
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white.opacity(0.7))
+                    Text("\(currentCategory) · \(itemsFound) items")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                }
+            }
+
+        case .found:
+            VStack(spacing: 10) {
+                Text("\(ByteFormatter.format(state.totalCleanBytes)) found")
+                    .font(.system(size: 30, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.white)
+
+                HStack(spacing: 6) {
+                    Text("\(state.totalCleanItemsCount) items in \(state.cleanCategories.count) categories")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.56))
+                    Text("·")
+                        .foregroundStyle(Color.white.opacity(0.38))
+                    Button("Scan again") {
+                        Task { await state.startCleanScan() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.linkColor)
+                    .handCursor()
+                }
+
+                PrimaryPillButton(title: "Review results") {
+                    withAnimation(.easeInOut(duration: 0.24)) {
+                        state.cleanPhase = .reviewing
+                    }
+                }
+                .padding(.top, 12)
+            }
+
+        case .cleaning(let currentItem, let progress):
+            VStack(spacing: 14) {
+                Text("Cleaning...")
+                    .font(.system(size: 28, weight: .bold))
+                    .foregroundStyle(Color.white)
+
+                Text(currentItem)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Color.white.opacity(0.58))
+                    .lineLimit(1)
+
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .tint(palette.accent)
+                    .frame(width: 240)
+            }
+
+        case .completed(let freedBytes, let removedItems):
+            VStack(spacing: 10) {
+                Text("\(ByteFormatter.format(freedBytes)) cleaned")
+                    .font(.system(size: 30, weight: .bold))
+                    .foregroundStyle(Color.white)
+
+                HStack(spacing: 6) {
+                    Text("\(removedItems) items removed cleanly")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.58))
+                    Text("·")
+                        .foregroundStyle(Color.white.opacity(0.38))
+                    Button("Scan again") {
+                        Task { await state.startCleanScan() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.linkColor)
+                    .handCursor()
+                }
+
+                if !state.cleanCategories.isEmpty {
+                    PrimaryPillButton(title: "Review remaining") {
+                        state.cleanPhase = .reviewing
+                    }
+                    .padding(.top, 10)
+                }
+            }
+
+        case .reviewing:
+            EmptyView()
+        }
+    }
+}
+
+private struct CleanReviewView: View {
+    @Bindable var state: AppState
+    private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Clean Review")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(Color.white)
+                    Text("\(state.cleanCategories.count) categories, \(ByteFormatter.format(state.totalCleanBytes)) in all")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                }
+                Spacer()
+                HStack(spacing: 10) {
+                    Button {
+                        state.openAICleanup()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "moon.stars.fill")
+                                .font(.system(size: 11))
+                            Text("AI Cleanup")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                    }
+                    .buttonStyle(.plain)
+                    .handCursor()
+
+                    DismissCircleButton {
+                        state.cleanPhase = .found
+                    }
+                }
+            }
+            .padding(.horizontal, 36)
+            .padding(.top, 16)
+            .padding(.bottom, 16)
+
+            // Categories List
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(state.cleanCategories) { category in
+                        CleanCategoryCard(
+                            category: category,
+                            palette: palette,
+                            onToggleCategory: { state.toggleCleanCategory(category.id) },
+                            onToggleExpand: { state.toggleCleanCategoryExpanded(category.id) },
+                            onToggleItem: { itemID in state.toggleCleanItem(categoryID: category.id, itemID: itemID) }
+                        )
+                    }
+                }
+                .padding(.horizontal, 36)
+                .padding(.bottom, 16)
+            }
+
+            // Sticky Footer
+            HStack {
+                Text("\(state.selectedCleanItemsCount) selected")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Color.white.opacity(0.58))
+
+                Spacer()
+
+                PrimaryPillButton(
+                    title: "Clean up · \(ByteFormatter.format(state.selectedCleanBytes))",
+                    minWidth: 190,
+                    height: 44,
+                    isDisabled: state.selectedCleanItemsCount == 0
+                ) {
+                    Task { await state.runCleanSelected() }
+                }
+            }
+            .padding(.horizontal, 36)
+            .padding(.vertical, 16)
+            .background(Color.black.opacity(0.14))
+        }
+    }
+}
+
+private struct CleanCategoryCard: View {
+    let category: CleanCategory
+    let palette: PlanetPalette
+    let onToggleCategory: () -> Void
+    let onToggleExpand: () -> Void
+    let onToggleItem: (UUID) -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Section header
+            HStack {
+                HStack(spacing: 8) {
+                    Text(category.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                    Text(ByteFormatter.format(category.totalBytes))
+                        .font(AppTheme.monoFont(size: 11.5))
+                        .foregroundStyle(Color.white.opacity(0.48))
+                }
+                Spacer()
+                Text(category.safetyNote)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.white.opacity(0.44))
+            }
+            .padding(.bottom, 7)
+
+            // Main row card
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    SoftCheckbox(
+                        isChecked: category.allSelected,
+                        isPartial: category.partiallySelected,
+                        tint: palette.checkboxFill,
+                        action: onToggleCategory
+                    )
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(category.title)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                            Text("\(category.selectedCount)/\(category.items.count) selected")
+                                .font(AppTheme.monoFont(size: 11.5))
+                                .foregroundStyle(Color.white.opacity(0.45))
+                        }
+                        Text(category.subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.white.opacity(0.50))
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    Text(ByteFormatter.format(category.selectedBytes > 0 ? category.selectedBytes : category.totalBytes))
+                        .font(AppTheme.monoFont(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.88))
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.45))
+                        .rotationEffect(.degrees(category.isExpanded ? 180 : 0))
+                        .animation(.easeOut(duration: 0.18), value: category.isExpanded)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+                .contentShape(Rectangle())
+                .handCursor()
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        onToggleExpand()
+                    }
+                }
+
+                if category.isExpanded {
+                    Divider().overlay(Color.white.opacity(0.06))
+                    VStack(spacing: 0) {
+                        ForEach(category.items.prefix(40)) { item in
+                            HStack(spacing: 10) {
+                                SoftCheckbox(
+                                    isChecked: item.isSelected,
+                                    tint: palette.checkboxFill,
+                                    size: 15
+                                ) {
+                                    onToggleItem(item.id)
+                                }
+
+                                Text(item.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.86))
+                                    .frame(width: 170, alignment: .leading)
+                                    .lineLimit(1)
+
+                                Text(item.detail)
+                                    .font(AppTheme.monoFont(size: 11))
+                                    .foregroundStyle(Color.white.opacity(0.42))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+
+                                Spacer()
+
+                                Text(ByteFormatter.format(item.sizeBytes))
+                                    .font(AppTheme.monoFont(size: 11.5))
+                                    .foregroundStyle(Color.white.opacity(0.72))
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 7)
+                            .contextMenu {
+                                Button("Reveal in Finder") {
+                                    ShellRunner.revealInFinder(path: item.path)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isHovering ? palette.cardHoverFill : palette.cardFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(palette.cardBorder, lineWidth: 1)
+                    )
+            )
+            .onHover { isHovering = $0 }
+        }
+        .padding(.bottom, 6)
+    }
+}

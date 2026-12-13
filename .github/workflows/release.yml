@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build & Publish macOS Release (arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW="${{ inputs.version }}"
+          else
+            RAW="${GITHUB_REF_NAME}"
+          fi
+          VER="${RAW#v}"
+          TAG="v${VER}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install open-source Mole CLI
+        run: brew install mole
+
+      - name: Stage bundled Mole CLI
+        run: ./Scripts/fetch_mole.sh
+
+      - name: Record bundled Mole version
+        id: mole
+        run: |
+          MOLE_VER="$("Vendor/mole/mole" --version 2>/dev/null | head -n 1 || echo "latest")"
+          echo "version=${MOLE_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package DMG + ZIP + checksums
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_BUILD_NUMBER: ${{ github.run_number }}
+        run: ./Scripts/package_release.sh
+
+      - name: Verify packaged app
+        run: |
+          APP="dist/Mirix Cleaner.app"
+          test -x "$APP/Contents/MacOS/MirixCleaner"
+          test -x "$APP/Contents/MacOS/mirix-smc"
+          test -x "$APP/Contents/Resources/mole/mole"
+          codesign --verify --deep --strict "$APP"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Mirix Cleaner ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## Mirix Cleaner ${{ steps.meta.outputs.tag }}
+
+            Native SwiftUI macOS GUI powered by the open-source [Mole CLI](https://github.com/tw93/Mole) (bundled inside the app: `${{ steps.mole.outputs.version }}`).
+
+            ### Requirements
+            - macOS 14.0 (Sonoma) or newer
+            - Apple Silicon (`arm64`)
+
+            ### Installation
+            1. Download `Mirix-Cleaner-${{ steps.meta.outputs.version }}-arm64.dmg` (or `.zip`) below.
+            2. Drag **Mirix Cleaner.app** into `/Applications`.
+            3. Because this release is ad-hoc signed (no paid Apple Developer notarization), remove the quarantine flag once if macOS blocks first launch:
+               ```bash
+               xattr -cr "/Applications/Mirix Cleaner.app"
+               ```
+          files: |
+            dist/Mirix-Cleaner-${{ steps.meta.outputs.version }}-arm64.dmg
+            dist/Mirix-Cleaner-${{ steps.meta.outputs.version }}-arm64.zip
+            dist/SHA256SUMS.txt

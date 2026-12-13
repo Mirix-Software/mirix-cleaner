@@ -1,0 +1,18 @@
+# Build outputs & packaged artifacts
+.build/
+dist/
+*.dmg
+*.zip
+*.app/
+
+# Bundled third-party CLI fetched via Scripts/fetch_mole.sh
+Vendor/mole/
+
+# macOS & IDE files
+.DS_Store
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+.env
+.env.*
