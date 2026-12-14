@@ -1,0 +1,6 @@
+# Every pull request touching any file in this repository requires review
+# and approval from @aerosstube.
+* @aerosstube
+/.github/ @aerosstube
+/Scripts/ @aerosstube
+/Sources/ @aerosstube
