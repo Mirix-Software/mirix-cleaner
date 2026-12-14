@@ -1,0 +1,16 @@
+---
+description: Core Mirix Cleaner architecture, build scripts, and safety invariants for Cursor agents
+globs:
+alwaysApply: true
+---
+
+# Mirix Cleaner Cursor Rules
+
+Read `@AGENTS.md` for full repository architecture, module map, runtime flows, and build commands.
+
+## Hard Safety & Build Rules
+- Build through `./Scripts/build_app.sh` and verify `codesign --verify --deep --strict "dist/Mirix Cleaner.app"`.
+- Never commit binaries in `Vendor/mole/` or `dist/`, secrets, `.env`, or `.DS_Store`.
+- Keep zero subprocesses inside the 0.5s telemetry loop (`sampleFastHardwareTelemetry`) and avoid interactive `mo purge`.
+- Preserve HTTPS + GitHub domain allowlist, symlink rejection, bundle identifier validation, and atomic rollback in `AppUpdateService.swift`.
+- Follow Conventional Commits (`<type>(<optional-scope>): <description>`) for commits and PR titles, and `<type>/<short-kebab-description>` for branch names.
