@@ -9,10 +9,10 @@ final class AnalyzeService: @unchecked Sendable {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         // Scan Home + key system roots in parallel without double-scanning /Users or walking /System
         async let homeEntriesTask = analyze(path: home)
-        async let appsSizeTask = Task.detached(priority: .userInitiated) { ShellRunner.deepSize(atPath: "/Applications") }.value
-        async let libSizeTask = Task.detached(priority: .userInitiated) { ShellRunner.deepSize(atPath: "/Library") }.value
-        async let brewSizeTask = Task.detached(priority: .userInitiated) { ShellRunner.deepSize(atPath: "/opt/homebrew") }.value
-        async let tmpSizeTask = Task.detached(priority: .userInitiated) { ShellRunner.deepSize(atPath: "/tmp") }.value
+        async let appsSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/Applications") }.value
+        async let libSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/Library") }.value
+        async let brewSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/opt/homebrew") }.value
+        async let tmpSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/tmp") }.value
 
         let homeEntries = await homeEntriesTask
         let appsSize = await appsSizeTask

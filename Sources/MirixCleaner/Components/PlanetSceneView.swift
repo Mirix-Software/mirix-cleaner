@@ -3,9 +3,174 @@ import SceneKit
 import AppKit
 import simd
 
-/// Custom SCNView enabling smooth 3D quaternion trackball rotation with physical momentum/inertia,
-/// circular hit-testing, open/closed hand cursor feedback, and automatic 60fps <-> 30fps power scaling.
+/// Thread-safe SceneKit render-loop motion controller driven directly by Metal/CVDisplayLink VSync.
+/// Smoothly ramps angular speed between calm idle and fast scan rotation, and runs flick inertia
+/// on the display refresh cadence (up to 120 Hz ProMotion) without main-thread Timer jitter.
+private final class PlanetMotionController: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var dragNode: SCNNode?
+    private weak var planetNode: SCNNode?
+    private weak var cloudNode: SCNNode?
+
+    private var baseVelocity: Float = Float(2.0 * Double.pi / 48.0)
+    private var fastVelocity: Float = Float(2.0 * Double.pi / 6.0)
+    private var currentVelocity: Float = Float(2.0 * Double.pi / 48.0)
+    private var isFastSpinning: Bool = false
+    private var isDragging: Bool = false
+    private var inertiaYaw: Float = 0
+    private var inertiaPitch: Float = 0
+    private var lastRenderTime: TimeInterval = 0
+    private var onInertiaSettled: (@Sendable () -> Void)?
+
+    var hasActiveInertia: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hypotf(inertiaYaw, inertiaPitch) > 0.02
+    }
+
+    func setOnInertiaSettled(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        onInertiaSettled = handler
+        lock.unlock()
+    }
+
+    func configure(
+        baseDuration: Double,
+        fast: Bool,
+        dragNode: SCNNode,
+        planetNode: SCNNode,
+        cloudNode: SCNNode?
+    ) {
+        let safeBase = max(baseDuration, 4.0)
+        let baseVel = Float((2.0 * Double.pi) / safeBase)
+        let fastVel = Float((2.0 * Double.pi) / max(4.5, safeBase * 0.16))
+
+        lock.lock()
+        self.dragNode = dragNode
+        self.planetNode = planetNode
+        self.cloudNode = cloudNode
+        self.baseVelocity = baseVel
+        self.fastVelocity = fastVel
+        self.isFastSpinning = fast
+        self.currentVelocity = fast ? fastVel : baseVel
+        self.inertiaYaw = 0
+        self.inertiaPitch = 0
+        self.lastRenderTime = 0
+        lock.unlock()
+    }
+
+    func setFastSpinning(_ fast: Bool) {
+        lock.lock()
+        isFastSpinning = fast
+        lock.unlock()
+    }
+
+    func beginDrag() {
+        lock.lock()
+        isDragging = true
+        inertiaYaw = 0
+        inertiaPitch = 0
+        lock.unlock()
+    }
+
+    func endDrag(yawVelocity: Float, pitchVelocity: Float) {
+        lock.lock()
+        isDragging = false
+        inertiaYaw = yawVelocity
+        inertiaPitch = pitchVelocity
+        lastRenderTime = 0
+        lock.unlock()
+    }
+
+    func cancelInteraction() {
+        lock.lock()
+        isDragging = false
+        inertiaYaw = 0
+        inertiaPitch = 0
+        lock.unlock()
+    }
+
+    func resetClock() {
+        lock.lock()
+        lastRenderTime = 0
+        lock.unlock()
+    }
+
+    func renderer(_ renderer: any SCNSceneRenderer, updateAtTime time: TimeInterval) {
+        lock.lock()
+        if isDragging {
+            lastRenderTime = time
+            lock.unlock()
+            return
+        }
+
+        let dt: Float
+        if lastRenderTime > 0 && time > lastRenderTime {
+            dt = Float(min(max(time - lastRenderTime, 1.0 / 240.0), 0.05))
+        } else {
+            dt = 1.0 / 60.0
+        }
+        lastRenderTime = time
+
+        // Smooth exponential speed ramp between idle and fast scan rotation (no jarring action resets)
+        let targetVelocity = isFastSpinning ? fastVelocity : baseVelocity
+        let blend = min(1.0, 1.0 - expf(-6.5 * dt))
+        currentVelocity += (targetVelocity - currentVelocity) * blend
+
+        let spinDelta = currentVelocity * dt
+        let cloudDelta = spinDelta / 0.82
+
+        var dYaw: Float = 0
+        var dPitch: Float = 0
+        var settledNow = false
+        if hypotf(inertiaYaw, inertiaPitch) > 0.02 {
+            dYaw = inertiaYaw * dt
+            dPitch = inertiaPitch * dt
+            let decay = powf(0.025, dt)
+            inertiaYaw *= decay
+            inertiaPitch *= decay
+            if hypotf(inertiaYaw, inertiaPitch) <= 0.02 {
+                inertiaYaw = 0
+                inertiaPitch = 0
+                settledNow = true
+            }
+        }
+
+        let pNode = planetNode
+        let cNode = cloudNode
+        let dNode = dragNode
+        let settledHandler = settledNow ? onInertiaSettled : nil
+        lock.unlock()
+
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        if let pNode {
+            let qSpin = simd_quatf(angle: spinDelta, axis: SIMD3<Float>(0, 1, 0))
+            pNode.simdOrientation = simd_normalize(qSpin * pNode.simdOrientation)
+        }
+        if let cNode {
+            let qCloud = simd_quatf(angle: cloudDelta, axis: SIMD3<Float>(0, 1, 0))
+            cNode.simdOrientation = simd_normalize(qCloud * cNode.simdOrientation)
+        }
+        if (dYaw != 0 || dPitch != 0), let dNode {
+            let qYaw = simd_quatf(angle: dYaw, axis: SIMD3<Float>(0, 1, 0))
+            let qPitch = simd_quatf(angle: dPitch, axis: SIMD3<Float>(1, 0, 0))
+            dNode.simdOrientation = simd_normalize(qYaw * qPitch * dNode.simdOrientation)
+        }
+        SCNTransaction.commit()
+
+        if let settledHandler {
+            DispatchQueue.main.async(execute: settledHandler)
+        }
+    }
+}
+
+/// Custom SCNView enabling silky 3D quaternion trackball rotation with display-synced inertia,
+/// circular hit-testing, open/closed hand cursor feedback, ProMotion refresh scaling (up to 120 FPS
+/// during scan/drag/inertia, 60 FPS calm visible), and automatic pause when window is occluded.
 private final class InteractivePlanetSCNView: SCNView {
+    let motionController = PlanetMotionController()
+
     var interactiveDrag: Bool = true {
         didSet {
             if oldValue != interactiveDrag {
@@ -18,9 +183,16 @@ private final class InteractivePlanetSCNView: SCNView {
         }
     }
 
+    var isFastSpinning: Bool = false {
+        didSet {
+            if oldValue != isFastSpinning {
+                motionController.setFastSpinning(isFastSpinning)
+                updateRenderCadence()
+            }
+        }
+    }
+
     weak var dragNode: SCNNode?
-    weak var planetNode: SCNNode?
-    weak var cloudNode: SCNNode?
 
     private var isDragging = false
     private var isHoveringPlanet = false
@@ -28,13 +200,48 @@ private final class InteractivePlanetSCNView: SCNView {
     private var lastTime: TimeInterval = 0
     private var velocityYaw: Float = 0
     private var velocityPitch: Float = 0
-    private var inertiaTimer: Timer?
-    private var lastInertiaTick: TimeInterval = 0
     private var trackingArea: NSTrackingArea?
-    private var resignObservers: [NSObjectProtocol] = []
+    private var windowObservers: [NSObjectProtocol] = []
 
     override var mouseDownCanMoveWindow: Bool {
         !interactiveDrag
+    }
+
+    func attachMotionDelegate() {
+        delegate = motionController
+        motionController.setOnInertiaSettled { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.updateRenderCadence()
+            }
+        }
+    }
+
+    func updateRenderCadence() {
+        let isVisible = (window != nil)
+            && (window?.occlusionState.contains(.visible) == true)
+            && !isHiddenOrHasHiddenAncestor
+
+        if !isVisible {
+            isPlaying = false
+            rendersContinuously = false
+            motionController.resetClock()
+            return
+        }
+
+        let displayHz = max(60, min(120, window?.screen?.maximumFramesPerSecond ?? 60))
+        let highMotion = isFastSpinning || isDragging || motionController.hasActiveInertia
+        let targetFPS = highMotion ? displayHz : 60
+
+        if preferredFramesPerSecond != targetFPS {
+            preferredFramesPerSecond = targetFPS
+        }
+        if !rendersContinuously {
+            rendersContinuously = true
+        }
+        if !isPlaying {
+            motionController.resetClock()
+            isPlaying = true
+        }
     }
 
     private func isInsidePlanet(_ localPoint: NSPoint) -> Bool {
@@ -56,33 +263,55 @@ private final class InteractivePlanetSCNView: SCNView {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        removeResignObservers()
+        removeWindowObservers()
         if newWindow == nil {
             cancelInteraction()
+            isPlaying = false
+            rendersContinuously = false
         }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        removeResignObservers()
-        guard let window else { return }
+        removeWindowObservers()
+        guard let window else {
+            isPlaying = false
+            rendersContinuously = false
+            return
+        }
         let nc = NotificationCenter.default
-        resignObservers = [
+        windowObservers = [
+            nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                self?.updateRenderCadence()
+            },
             nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
                 self?.cancelInteraction()
             },
             nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.cancelInteraction()
+            },
+            nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
+                self?.updateRenderCadence()
+            },
+            nc.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: window, queue: .main) { [weak self] _ in
+                self?.updateRenderCadence()
+            },
+            nc.addObserver(forName: NSWindow.didChangeScreenNotification, object: window, queue: .main) { [weak self] _ in
+                self?.updateRenderCadence()
             }
         ]
+        updateRenderCadence()
+        DispatchQueue.main.async { [weak self] in
+            self?.updateRenderCadence()
+        }
     }
 
-    private func removeResignObservers() {
+    private func removeWindowObservers() {
         let nc = NotificationCenter.default
-        for token in resignObservers {
+        for token in windowObservers {
             nc.removeObserver(token)
         }
-        resignObservers.removeAll()
+        windowObservers.removeAll()
     }
 
     override func updateTrackingAreas() {
@@ -158,16 +387,14 @@ private final class InteractivePlanetSCNView: SCNView {
             super.mouseDown(with: event)
             return
         }
-        stopInertia()
         isDragging = true
         isHoveringPlanet = true
         lastPoint = convert(event.locationInWindow, from: nil)
         lastTime = event.timestamp
         velocityYaw = 0
         velocityPitch = 0
-        preferredFramesPerSecond = 60
-        planetNode?.isPaused = true
-        cloudNode?.isPaused = true
+        motionController.beginDrag()
+        updateRenderCadence()
         NSCursor.closedHand.set()
     }
 
@@ -198,8 +425,6 @@ private final class InteractivePlanetSCNView: SCNView {
     override func mouseUp(with event: NSEvent) {
         guard isDragging else { return }
         isDragging = false
-        planetNode?.isPaused = false
-        cloudNode?.isPaused = false
 
         if interactiveDrag && isTopmostTarget(at: event.locationInWindow) && isInsidePlanet(convert(event.locationInWindow, from: nil)) {
             isHoveringPlanet = true
@@ -209,25 +434,15 @@ private final class InteractivePlanetSCNView: SCNView {
             NSCursor.arrow.set()
         }
 
-        guard interactiveDrag else {
-            velocityYaw = 0
-            velocityPitch = 0
-            preferredFramesPerSecond = 30
-            return
-        }
-
-        // If cursor paused right before release, damp residual velocity
+        // If cursor paused right before release or drag disabled, damp residual velocity
         let releaseDelay = event.timestamp - lastTime
-        if releaseDelay > 0.085 {
+        if !interactiveDrag || releaseDelay > 0.085 || hypot(velocityYaw, velocityPitch) <= 0.12 {
             velocityYaw = 0
             velocityPitch = 0
         }
 
-        if hypot(velocityYaw, velocityPitch) > 0.12 {
-            startInertia()
-        } else {
-            preferredFramesPerSecond = 30
-        }
+        motionController.endDrag(yawVelocity: velocityYaw, pitchVelocity: velocityPitch)
+        updateRenderCadence()
     }
 
     private func applyIncrementalRotation(yaw: Float, pitch: Float) {
@@ -240,63 +455,37 @@ private final class InteractivePlanetSCNView: SCNView {
         SCNTransaction.commit()
     }
 
-    private func startInertia() {
-        stopInertia()
-        lastInertiaTick = CACurrentMediaTime()
-        preferredFramesPerSecond = 60
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-            let now = CACurrentMediaTime()
-            let dt = Float(min(max(now - self.lastInertiaTick, 0.001), 0.05))
-            self.lastInertiaTick = now
-
-            self.applyIncrementalRotation(yaw: self.velocityYaw * dt, pitch: self.velocityPitch * dt)
-
-            // Weighted exponential damping matching Mole's smooth glide
-            let decay = powf(0.025, dt)
-            self.velocityYaw *= decay
-            self.velocityPitch *= decay
-
-            if hypot(self.velocityYaw, self.velocityPitch) < 0.02 {
-                self.stopInertia()
-                self.preferredFramesPerSecond = 30
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        inertiaTimer = timer
-    }
-
-    func stopInertia() {
-        inertiaTimer?.invalidate()
-        inertiaTimer = nil
-    }
-
     func cancelInteraction() {
         let ownedCursor = isDragging || isHoveringPlanet
-        stopInertia()
         isDragging = false
         isHoveringPlanet = false
         velocityYaw = 0
         velocityPitch = 0
-        planetNode?.isPaused = false
-        cloudNode?.isPaused = false
-        preferredFramesPerSecond = 30
+        motionController.cancelInteraction()
+        updateRenderCadence()
         if ownedCursor {
             NSCursor.arrow.set()
         }
     }
 
+    func teardown() {
+        removeWindowObservers()
+        motionController.setOnInertiaSettled(nil)
+        motionController.cancelInteraction()
+        isPlaying = false
+        rendersContinuously = false
+        delegate = nil
+        scene = nil
+    }
+
     deinit {
-        removeResignObservers()
-        inertiaTimer?.invalidate()
+        removeWindowObservers()
+        motionController.setOnInertiaSettled(nil)
     }
 }
 
 /// Hardware-accelerated 3D rotating planet rendered in SceneKit with real equirectangular maps,
-/// atmospheric lighting, Earth cloud layer, Sun solar glow, and interactive 3D trackball spin.
+/// atmospheric lighting, Earth cloud layer, Sun solar glow, and silky ProMotion 3D trackball spin.
 struct PlanetSceneView: NSViewRepresentable {
     let planet: PlanetKind
     var isFastSpinning: Bool = false
@@ -317,39 +506,43 @@ struct PlanetSceneView: NSViewRepresentable {
     func makeNSView(context: Context) -> SCNView {
         let view = InteractivePlanetSCNView(frame: .zero)
         view.interactiveDrag = interactiveDrag
+        view.isFastSpinning = isFastSpinning
         view.backgroundColor = .clear
         view.wantsLayer = true
         view.layer?.isOpaque = false
         view.layer?.backgroundColor = NSColor.clear.cgColor
-        view.antialiasingMode = .multisampling4X
+        view.antialiasingMode = .multisampling2X
         view.autoenablesDefaultLighting = false
         view.allowsCameraControl = false
-        view.rendersContinuously = false
-        view.preferredFramesPerSecond = 30
+        view.rendersContinuously = true
+        view.preferredFramesPerSecond = isFastSpinning ? 120 : 60
+        view.attachMotionDelegate()
 
         buildScene(for: planet, in: view, coordinator: context.coordinator)
+        view.isPlaying = true
         return view
     }
 
     func updateNSView(_ nsView: SCNView, context: Context) {
-        if let interactiveView = nsView as? InteractivePlanetSCNView {
-            interactiveView.interactiveDrag = interactiveDrag
-            if context.coordinator.currentPlanet != planet {
-                interactiveView.cancelInteraction()
-                buildScene(for: planet, in: interactiveView, coordinator: context.coordinator)
-            }
+        guard let interactiveView = nsView as? InteractivePlanetSCNView else { return }
+        interactiveView.interactiveDrag = interactiveDrag
+        if context.coordinator.currentPlanet != planet {
+            interactiveView.cancelInteraction()
+            buildScene(for: planet, in: interactiveView, coordinator: context.coordinator)
         }
         if context.coordinator.isFast != isFastSpinning {
             context.coordinator.isFast = isFastSpinning
-            updateRotationSpeed(planet: planet, fast: isFastSpinning, coordinator: context.coordinator)
+            interactiveView.isFastSpinning = isFastSpinning
         }
     }
 
     static func dismantleNSView(_ nsView: SCNView, coordinator: Coordinator) {
         if let interactiveView = nsView as? InteractivePlanetSCNView {
-            interactiveView.cancelInteraction()
+            interactiveView.teardown()
+        } else {
+            nsView.delegate = nil
+            nsView.scene = nil
         }
-        nsView.scene = nil
     }
 
     private func buildScene(for planet: PlanetKind, in view: InteractivePlanetSCNView, coordinator: Coordinator) {
@@ -379,9 +572,9 @@ struct PlanetSceneView: NSViewRepresentable {
         )
         dragNode.addChildNode(tiltNode)
 
-        // Primary planet sphere
+        // Primary planet sphere (72 segments matches 96 visually at 2x Retina while cutting vertex cost ~44%)
         let sphere = SCNSphere(radius: 1.0)
-        sphere.segmentCount = 96
+        sphere.segmentCount = 72
 
         let material = SCNMaterial()
         material.lightingModel = planet == .sun ? .constant : .blinn
@@ -421,7 +614,7 @@ struct PlanetSceneView: NSViewRepresentable {
         let planetNode = SCNNode(geometry: sphere)
         // Start Earth facing Americas/Atlantic with vivid blue ocean & green continents
         if planet == .earth {
-            planetNode.eulerAngles.y = -0.55
+            planetNode.simdOrientation = simd_quatf(angle: -0.55, axis: SIMD3<Float>(0, 1, 0))
         }
         tiltNode.addChildNode(planetNode)
 
@@ -429,7 +622,7 @@ struct PlanetSceneView: NSViewRepresentable {
         var cloudNode: SCNNode?
         if planet == .earth, let cloudsImg = loadCloudAlphaTexture() {
             let cloudSphere = SCNSphere(radius: 1.004)
-            cloudSphere.segmentCount = 96
+            cloudSphere.segmentCount = 72
             let cloudMat = SCNMaterial()
             cloudMat.diffuse.contents = cloudsImg
             cloudMat.blendMode = .alpha
@@ -479,27 +672,16 @@ struct PlanetSceneView: NSViewRepresentable {
         coordinator.isFast = isFastSpinning
 
         view.dragNode = dragNode
-        view.planetNode = planetNode
-        view.cloudNode = cloudNode
-
-        updateRotationSpeed(planet: planet, fast: isFastSpinning, coordinator: coordinator)
+        view.motionController.configure(
+            baseDuration: planet.rotationDuration,
+            fast: isFastSpinning,
+            dragNode: dragNode,
+            planetNode: planetNode,
+            cloudNode: cloudNode
+        )
+        view.isFastSpinning = isFastSpinning
         view.scene = scene
-    }
-
-    private func updateRotationSpeed(planet: PlanetKind, fast: Bool, coordinator: Coordinator) {
-        let baseDuration = planet.rotationDuration
-        let duration = fast ? max(4.5, baseDuration * 0.16) : baseDuration
-
-        if let pNode = coordinator.planetNode {
-            pNode.removeAction(forKey: "spin")
-            let spin = SCNAction.repeatForever(SCNAction.rotateBy(x: 0, y: .pi * 2, z: 0, duration: duration))
-            pNode.runAction(spin, forKey: "spin")
-        }
-        if let cNode = coordinator.cloudNode {
-            cNode.removeAction(forKey: "spin")
-            let spin = SCNAction.repeatForever(SCNAction.rotateBy(x: 0, y: .pi * 2, z: 0, duration: duration * 0.82))
-            cNode.runAction(spin, forKey: "spin")
-        }
+        view.updateRenderCadence()
     }
 
     private static func loadTexture(named name: String) -> NSImage? {
@@ -598,7 +780,8 @@ struct PlanetSceneView: NSViewRepresentable {
     }
 }
 
-/// Decorative planet wrapper with subtle atmospheric aura & optional scanning pulse ring.
+/// Decorative planet wrapper with subtle atmospheric aura, zero-copy static backdrop shadow,
+/// and optional scanning pulse ring (keeps SCNView free of per-frame offscreen shadow/mask passes).
 struct CelestialPlanetView: View {
     let planet: PlanetKind
     var size: CGFloat = 210
@@ -610,6 +793,14 @@ struct CelestialPlanetView: View {
 
     var body: some View {
         ZStack {
+            // Static soft drop shadow behind the sphere (avoids CoreAnimation offscreen blur on live Metal SCNView)
+            Circle()
+                .fill(planet == .sun ? auraColor.opacity(0.32) : Color.black.opacity(0.32))
+                .frame(width: size * 0.82, height: size * 0.82)
+                .blur(radius: planet == .sun ? 16 : 12)
+                .offset(y: 2)
+                .allowsHitTesting(false)
+
             // Very subtle ambient aura (only prominent on Sun or while scanning)
             if planet == .sun || isScanning {
                 Circle()
@@ -645,8 +836,6 @@ struct CelestialPlanetView: View {
 
             PlanetSceneView(planet: planet, isFastSpinning: isScanning, interactiveDrag: interactiveDrag)
                 .frame(width: size, height: size)
-                .clipShape(Circle())
-                .shadow(color: planet == .sun ? auraColor.opacity(0.42) : Color.black.opacity(0.28), radius: planet == .sun ? 16 : 12, y: 2)
         }
         .frame(width: size, height: size)
     }

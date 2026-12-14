@@ -35,12 +35,16 @@ struct CleanView: View {
                             state.openAICleanup()
                         } label: {
                             VStack(spacing: 8) {
-                                PlanetSceneView(planet: .moon, isFastSpinning: moonHover, interactiveDrag: false)
-                                    .frame(width: 40, height: 40)
-                                    .clipShape(Circle())
-                                    .allowsHitTesting(false)
-                                    .shadow(color: Color.white.opacity(moonHover ? 0.34 : 0.14), radius: moonHover ? 12 : 6)
-                                    .scaleEffect(moonHover ? 1.09 : 1.0)
+                                ZStack {
+                                    Circle()
+                                        .fill(Color.white.opacity(moonHover ? 0.26 : 0.12))
+                                        .frame(width: 32, height: 32)
+                                        .blur(radius: moonHover ? 10 : 5)
+                                    PlanetSceneView(planet: .moon, isFastSpinning: moonHover, interactiveDrag: false)
+                                        .frame(width: 40, height: 40)
+                                        .allowsHitTesting(false)
+                                }
+                                .scaleEffect(moonHover ? 1.09 : 1.0)
                                 Text("AI Tool Cleanup & Care")
                                     .font(.system(size: 11.5, weight: .regular))
                                     .foregroundStyle(Color.white.opacity(moonHover ? 0.92 : 0.72))

@@ -41,7 +41,6 @@ struct AboutModalView: View {
                             HStack(spacing: 18) {
                                 PlanetSceneView(planet: tab.planet, isFastSpinning: false, interactiveDrag: false)
                                     .frame(width: 48, height: 48)
-                                    .clipShape(Circle())
                                     .allowsHitTesting(false)
 
                                 VStack(alignment: .leading, spacing: 3) {
