@@ -44,7 +44,7 @@ jobs:
       - name: Record bundled Mole version
         id: mole
         run: |
-          MOLE_VER="$("Vendor/mole/mole" --version 2>/dev/null | head -n 1 || echo "latest")"
+          MOLE_VER="$("Vendor/mole/mole" --version 2>/dev/null | awk 'NF {print; exit}' || echo "latest")"
           echo "version=${MOLE_VER}" >> "$GITHUB_OUTPUT"
 
       - name: Build and package DMG + ZIP + checksums

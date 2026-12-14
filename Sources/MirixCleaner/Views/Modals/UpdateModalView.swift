@@ -252,6 +252,8 @@ struct UpdateModalView: View {
         Button(title, action: action)
             .buttonStyle(.plain)
             .font(.system(size: 12.5, weight: .medium))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(Color.white.opacity(0.82))
             .padding(.horizontal, 14)
             .padding(.vertical, 8)

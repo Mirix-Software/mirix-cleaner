@@ -200,6 +200,7 @@ struct BentoCard<Content: View>: View {
     var border: Color = Color.white.opacity(0.08)
     var cornerRadius: CGFloat = 14
     var padding: CGFloat = 14
+    var borderWidth: CGFloat = 1
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -210,7 +211,7 @@ struct BentoCard<Content: View>: View {
                     .fill(fill)
                     .overlay(
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .strokeBorder(border, lineWidth: 1)
+                            .strokeBorder(border, lineWidth: borderWidth)
                     )
             )
     }
@@ -346,6 +347,29 @@ struct GPUCardIcon: View {
             ctx.stroke(Path(ellipseIn: c2), with: .color(color), lineWidth: 1.0)
         }
         .frame(width: size * 1.15, height: size)
+    }
+}
+
+/// Screen cleaner squeegee/wiper glyph matching Mole's bottom tools Screen icon.
+struct ScreenWiperIcon: View {
+    var color: Color = Color.white.opacity(0.76)
+    var size: CGFloat = 12
+
+    var body: some View {
+        Canvas { ctx, sz in
+            let w = sz.width
+            let h = sz.height
+            let headRect = CGRect(x: 0.75, y: 0.75, width: w - 1.5, height: h * 0.42)
+            ctx.stroke(Path(roundedRect: headRect, cornerRadius: 1.5), with: .color(color), lineWidth: 1.1)
+            let midLine = Path { p in
+                p.move(to: CGPoint(x: 1.2, y: headRect.maxY - 1.5))
+                p.addLine(to: CGPoint(x: w - 1.2, y: headRect.maxY - 1.5))
+            }
+            ctx.stroke(midLine, with: .color(color.opacity(0.7)), lineWidth: 0.8)
+            let handleRect = CGRect(x: w * 0.38, y: headRect.maxY, width: w * 0.24, height: h - headRect.maxY - 0.75)
+            ctx.stroke(Path(roundedRect: handleRect, cornerRadius: 1.1), with: .color(color), lineWidth: 1.1)
+        }
+        .frame(width: size, height: size)
     }
 }
 
@@ -508,6 +532,7 @@ struct MetricDetailPopoverView: View {
 struct ClickableBadgePill: View {
     let text: String
     let rows: [MetricPopoverRow]
+    var compact: Bool = false
 
     @State private var showPopover = false
     @State private var isHovering = false
@@ -517,16 +542,16 @@ struct ClickableBadgePill: View {
             showPopover.toggle()
         } label: {
             Text(text)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: compact ? 9.8 : 11, weight: .medium))
                 .monospacedDigit()
-                .foregroundStyle(Color.white.opacity(isHovering ? 0.94 : 0.74))
+                .foregroundStyle(Color.white.opacity(isHovering ? 0.94 : 0.76))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
+                .padding(.horizontal, compact ? 5 : 8)
+                .padding(.vertical, compact ? 2 : 3.5)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(isHovering ? 0.14 : 0.08))
+                    RoundedRectangle(cornerRadius: compact ? 4.5 : 6, style: .continuous)
+                        .fill(Color.white.opacity(isHovering ? 0.14 : (compact ? 0.068 : 0.08)))
                 )
         }
         .buttonStyle(.plain)

@@ -61,10 +61,7 @@ struct StatusView: View {
         let label = score >= 90 ? "Excellent" : (score >= 75 ? "Good" : "Fair")
         let fullChip = s?.hardware?.cpuModel ?? "Apple Silicon"
         let chip = fullChip.replacingOccurrences(of: "Apple ", with: "")
-        let ram = (s?.hardware?.totalRAM ?? "36 GB").replacingOccurrences(of: ".0 ", with: " ")
-        let osRaw = (s?.hardware?.osVersion ?? "macOS").replacingOccurrences(of: "macOS ", with: "")
-        let osWithBuild = state.osBuildVersion.isEmpty ? osRaw : "\(osRaw) (\(state.osBuildVersion))"
-        let uptimeNice = formatUptimeLong(seconds: s?.uptimeSeconds, fallback: s?.uptime ?? "—")
+        let uptimeNice = state.formatStatusUptimeLong(seconds: s?.uptimeSeconds, fallback: s?.uptime ?? "—")
         let penalty = max(0, 100 - score)
         let subMessage: String = {
             if penalty > 0, (s?.uptimeSeconds ?? 0) > 86400 * 7 {
@@ -72,17 +69,6 @@ struct StatusView: View {
             }
             return s?.healthScoreMsg ?? "System running smoothly"
         }()
-
-        let hardwareRows: [MetricPopoverRow] = [
-            MetricPopoverRow(label: "Chip", value: fullChip),
-            MetricPopoverRow(label: "CPU Cores", value: "\(s?.cpu?.coreCount ?? 0)"),
-            MetricPopoverRow(label: "GPU Cores", value: "\(s?.gpu?.first?.coreCount ?? 0)"),
-            MetricPopoverRow(label: "Memory", value: ram),
-            MetricPopoverRow(label: "Neural Engine Power", value: "0.00 W"),
-            MetricPopoverRow(label: "macOS", value: osWithBuild),
-            MetricPopoverRow(label: "Model Identifier", value: state.modelIdentifier.isEmpty ? (s?.hardware?.model ?? "Mac") : state.modelIdentifier),
-            MetricPopoverRow(label: "Uptime", value: uptimeNice)
-        ]
 
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
@@ -95,7 +81,7 @@ struct StatusView: View {
                         .tracking(0.8)
                         .foregroundStyle(Color(hex: 0x5BC489))
                     Spacer()
-                    ClickableBadgePill(text: chip, rows: hardwareRows)
+                    ClickableBadgePill(text: chip, rows: state.hardwarePopoverRows())
                 }
 
                 Spacer(minLength: 4)
@@ -138,25 +124,10 @@ struct StatusView: View {
         let usage = Int((cpu?.usage ?? 0).rounded())
         let smcTemp = state.smcSnapshot?.cpuTemp ?? 0
         let temp = smcTemp > 0 ? smcTemp : (state.statusSnapshot?.thermal?.cpuTemp ?? 0)
-        let peakTemp = max(temp, state.maxCPUTemp)
         let cores = cpu?.perCore ?? Array(repeating: 4.0, count: 14)
         let eCores = cpu?.eCoreCount ?? 4
         let coreCount = cpu?.coreCount ?? cores.count
-        let cpuW = estimatedCPUPower(usage: Double(usage))
-        let load1 = cpu?.load1 ?? 0
-        let load5 = cpu?.load5 ?? 0
-        let load15 = cpu?.load15 ?? 0
-
-        let cpuRows: [MetricPopoverRow] = [
-            MetricPopoverRow(
-                label: "CPU Temperature",
-                value: temp > 0 ? "\(Int(temp.rounded()))°C" : "N/A",
-                secondaryText: peakTemp > 0 ? "· Max \(Int(peakTemp.rounded()))°C" : nil
-            ),
-            MetricPopoverRow(label: "CPU Power", value: String(format: "%.2f W", cpuW)),
-            MetricPopoverRow(label: "Performance Core Frequency", value: String(format: "%.2f GHz", 1.2 + min(2.85, Double(usage) * 0.045 + 1.4))),
-            MetricPopoverRow(label: "Load Average", value: String(format: "%.2f · %.2f · %.2f", load1, load5, load15))
-        ]
+        let cpuW = state.estimatedCPUPowerWatts(usage: Double(usage))
 
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
@@ -171,7 +142,7 @@ struct StatusView: View {
                             .foregroundStyle(Color.white.opacity(0.76))
                     }
                     Spacer()
-                    ClickableBadgePill(text: temp > 0 ? "\(Int(temp.rounded()))°C" : "\(coreCount)C", rows: cpuRows)
+                    ClickableBadgePill(text: temp > 0 ? "\(Int(temp.rounded()))°C" : "\(coreCount)C", rows: state.cpuPopoverRows())
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -218,18 +189,8 @@ struct StatusView: View {
         let usage = Int(liveGPU.rounded())
         let smcTemp = state.smcSnapshot?.gpuTemp ?? 0
         let temp = smcTemp > 0 ? smcTemp : (state.statusSnapshot?.thermal?.gpuTemp ?? 0)
-        let peakTemp = max(temp, state.maxGPUTemp)
         let cores = gpu?.coreCount ?? 0
-        let gpuW = estimatedGPUPower(usage: liveGPU)
-
-        let gpuRows: [MetricPopoverRow] = [
-            MetricPopoverRow(
-                label: "GPU Temperature",
-                value: temp > 0 ? "\(Int(temp.rounded()))°C" : "N/A",
-                secondaryText: peakTemp > 0 ? "· Max \(Int(peakTemp.rounded()))°C" : nil
-            ),
-            MetricPopoverRow(label: "GPU Power", value: String(format: "%.2f W", gpuW))
-        ]
+        let gpuW = state.estimatedGPUPowerWatts(usage: liveGPU)
 
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
@@ -242,7 +203,7 @@ struct StatusView: View {
                             .foregroundStyle(Color.white.opacity(0.76))
                     }
                     Spacer()
-                    ClickableBadgePill(text: temp > 0 ? "\(Int(temp.rounded()))°C" : "\(cores)C", rows: gpuRows)
+                    ClickableBadgePill(text: temp > 0 ? "\(Int(temp.rounded()))°C" : "\(cores)C", rows: state.gpuPopoverRows())
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -285,14 +246,6 @@ struct StatusView: View {
         let usedStr = ByteFormatter.formatMemory(usedBytes)
         let swapStr = ByteFormatter.formatMemory(mem?.swapUsed ?? 0)
         let pressure = mb.totalBytes > 0 ? mb.pressureLabel : (mem?.pressure ?? "normal").lowercased()
-        let memPower = max(0.25, Double(usedBytes) / 1_073_741_824.0 * 0.024)
-
-        let memRows: [MetricPopoverRow] = [
-            MetricPopoverRow(label: "App Memory", value: ByteFormatter.formatMemory(mb.appBytes > 0 ? mb.appBytes : usedBytes)),
-            MetricPopoverRow(label: "Wired Memory", value: ByteFormatter.formatMemory(mb.wiredBytes)),
-            MetricPopoverRow(label: "Compressed", value: ByteFormatter.formatMemory(mb.compressedBytes)),
-            MetricPopoverRow(label: "Memory Power", value: String(format: "%.2f W", memPower))
-        ]
 
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
@@ -309,7 +262,7 @@ struct StatusView: View {
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     Spacer(minLength: 4)
-                    ClickableBadgePill(text: "Pressure \(pressure)", rows: memRows)
+                    ClickableBadgePill(text: "Pressure \(pressure)", rows: state.memoryPopoverRows())
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -359,18 +312,6 @@ struct StatusView: View {
         let sysW = liveSMC > 0.5 ? liveSMC : smart.systemPowerW
         let batW = smart.batteryPowerW > 0.01 ? smart.batteryPowerW : abs(state.statusSnapshot?.thermal?.batteryPower ?? 0)
 
-        let batteryRows: [MetricPopoverRow] = [
-            MetricPopoverRow(label: "Cycle Count", value: "\(cycles)"),
-            MetricPopoverRow(label: "Full Charge Capacity", value: "\(smart.fullChargeCapacityMAh) mAh"),
-            MetricPopoverRow(label: "Battery Temperature", value: String(format: "%.0f°C", smart.temperatureC > 0 ? smart.temperatureC : (state.statusSnapshot?.thermal?.batteryTemp ?? 0))),
-            MetricPopoverRow(label: "Battery Power", value: String(format: "%.2f W", batW)),
-            MetricPopoverRow(label: "System Power", value: String(format: "%.2f W", sysW)),
-            MetricPopoverRow(label: "Input Voltage", value: String(format: "%.2f V", smart.inputVoltageV)),
-            MetricPopoverRow(label: "Input Current", value: String(format: "%.2f A", smart.inputCurrentA)),
-            MetricPopoverRow(label: "Input Power", value: String(format: "%.2f W", inputW)),
-            MetricPopoverRow(label: "Adapter Rated Power", value: ratedWatts > 0 ? "\(ratedWatts) W" : "Unplugged")
-        ]
-
         let footerText: String = {
             if isPlugged {
                 if smart.fullyCharged || pct >= 100 {
@@ -404,7 +345,7 @@ struct StatusView: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 4)
-                    ClickableBadgePill(text: "\(cap)% Health", rows: batteryRows)
+                    ClickableBadgePill(text: "\(cap)% Health", rows: state.batteryPopoverRows())
                 }
 
                 HStack(alignment: .center) {
@@ -495,15 +436,8 @@ struct StatusView: View {
         let used = disk?.used ?? state.analyzeDiskUsed
         let free = max(0, total - used)
         let pct = Int((disk?.usedPercent ?? (total > 0 ? Double(used) / Double(total) * 100 : 0)).rounded())
-        let trashSize = state.statusSnapshot?.trashSize ?? 0
         let readRate = ByteFormatter.formatRateCompact(state.statusSnapshot?.diskIO?.readRate ?? 0)
         let writeRate = ByteFormatter.formatRateCompact(state.statusSnapshot?.diskIO?.writeRate ?? 0)
-
-        let diskRows: [MetricPopoverRow] = [
-            MetricPopoverRow(label: "Trash", value: ByteFormatter.formatShort(trashSize)),
-            MetricPopoverRow(label: "Read Speed", value: "\(readRate.value) \(readRate.unit)"),
-            MetricPopoverRow(label: "Write Speed", value: "\(writeRate.value) \(writeRate.unit)")
-        ]
 
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
@@ -520,7 +454,7 @@ struct StatusView: View {
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     Spacer(minLength: 4)
-                    ClickableBadgePill(text: ByteFormatter.formatShort(total), rows: diskRows)
+                    ClickableBadgePill(text: ByteFormatter.formatShort(total), rows: state.diskPopoverRows())
                 }
 
                 let freeStr = ByteFormatter.formatShort(free).split(separator: " ")
@@ -578,20 +512,6 @@ struct StatusView: View {
         let wd = state.wifiDetails
         let badge = wd.vpnActive || (state.statusSnapshot?.proxy?.enabled == true) ? "VPN" : "Wi-Fi"
 
-        var netRows: [MetricPopoverRow] = [
-            MetricPopoverRow(label: "IPv4", value: wd.ipv4 != "—" ? wd.ipv4 : (primary?.ip ?? "—"), copyableValue: wd.ipv4 != "—" ? wd.ipv4 : primary?.ip),
-            MetricPopoverRow(label: "Public IP", value: wd.publicIP, copyableValue: wd.publicIP),
-            MetricPopoverRow(label: "Location", value: wd.countryFlag.isEmpty ? wd.location : "\(wd.countryFlag) \(wd.location)"),
-            MetricPopoverRow(label: "ISP", value: wd.isp),
-            MetricPopoverRow(label: "Proxy", value: wd.proxy)
-        ]
-        if wd.rssi < 0 {
-            netRows.append(MetricPopoverRow(label: "Signal", value: wd.signalSummary))
-        }
-        if wd.linkSummary != "—" {
-            netRows.append(MetricPopoverRow(label: "Link", value: wd.linkSummary))
-        }
-
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -605,7 +525,7 @@ struct StatusView: View {
                             .foregroundStyle(Color.white.opacity(0.76))
                     }
                     Spacer()
-                    ClickableBadgePill(text: badge, rows: netRows)
+                    ClickableBadgePill(text: badge, rows: state.networkPopoverRows())
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -675,32 +595,6 @@ struct StatusView: View {
         let rpm = smc?.averageRPM ?? (state.statusSnapshot?.thermal?.fanSpeed ?? 0)
         let loadPct = smc?.loadPercent ?? (rpm > 0 ? min(100, Int(Double(rpm) / 6800.0 * 100)) : 0)
 
-        var fanRows: [MetricPopoverRow] = []
-        if let fans = smc?.fans, !fans.isEmpty {
-            for f in fans {
-                fanRows.append(MetricPopoverRow(
-                    label: "Fan \(f.index + 1)",
-                    value: "\(Int(f.rpm.rounded())) RPM"
-                ))
-            }
-        } else {
-            fanRows.append(MetricPopoverRow(label: "Fan Speed", value: "\(rpm) RPM"))
-        }
-        if let st = smc?.storageTemp, st > 5 {
-            fanRows.append(MetricPopoverRow(label: "Storage Temperature", value: "\(Int(st.rounded()))°C"))
-        }
-        if let af = smc?.airflowTemp, af > 5 {
-            let maxAf = max(af, state.maxAirflowTemp)
-            fanRows.append(MetricPopoverRow(
-                label: "Airflow Temperature",
-                value: "\(Int(af.rounded()))°C",
-                secondaryText: "· Max \(Int(maxAf.rounded()))°C"
-            ))
-        }
-        if let wt = smc?.wifiTemp, wt > 5 {
-            fanRows.append(MetricPopoverRow(label: "Wi-Fi Temperature", value: "\(Int(wt.rounded()))°C"))
-        }
-
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -714,7 +608,7 @@ struct StatusView: View {
                             .foregroundStyle(Color.white.opacity(0.76))
                     }
                     Spacer()
-                    ClickableBadgePill(text: "Speed \(loadPct)%", rows: fanRows)
+                    ClickableBadgePill(text: "Speed \(loadPct)%", rows: state.fanPopoverRows())
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
@@ -1077,32 +971,5 @@ struct StatusView: View {
         }
         .buttonStyle(.plain)
         .handCursor()
-    }
-
-    private func estimatedCPUPower(usage: Double) -> Double {
-        if let raw = state.smcSnapshot?.cpuPower, raw > 0.05 {
-            return raw * min(1.0, max(0.15, usage / 60.0))
-        }
-        return max(0.4, usage * 0.14 + 0.3)
-    }
-
-    private func estimatedGPUPower(usage: Double) -> Double {
-        return max(0.1, usage * 0.065)
-    }
-
-    private func formatUptimeLong(seconds: Int64?, fallback: String) -> String {
-        guard let sec = seconds, sec > 0 else { return fallback }
-        let days = sec / 86400
-        let hrs = (sec % 86400) / 3600
-        let mins = (sec % 3600) / 60
-        if days > 0 {
-            let dWord = days == 1 ? "day" : "days"
-            let hWord = hrs == 1 ? "hr" : "hrs"
-            return "\(days) \(dWord), \(hrs) \(hWord)"
-        } else if hrs > 0 {
-            return "\(hrs) hrs, \(mins) mins"
-        } else {
-            return "\(mins) mins"
-        }
     }
 }
