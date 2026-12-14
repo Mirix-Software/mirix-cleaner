@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Native AppKit cursor-rect overlay that switches to a pointing hand without ever stealing mouse events or getting stuck.
+/// Native AppKit cursor-rect fallback for macOS 14 that switches to a pointing hand without stealing mouse events.
 private final class HandCursorNSView: NSView {
     var enabled: Bool = true {
         didSet {
@@ -42,19 +42,25 @@ private struct HandCursorRepresentable: NSViewRepresentable {
 }
 
 extension View {
-    /// Reliable macOS pointing-hand cursor that works everywhere including inside hidden titlebar / nav pills.
+    /// Reliable macOS pointing-hand cursor that works everywhere including inside hidden titlebar,
+    /// nav pills, Menu Bar popover, and buttons containing embedded NSViews (such as SceneKit moons).
+    @ViewBuilder
     func handCursor(_ enabled: Bool = true) -> some View {
-        self
-            .background(HandCursorRepresentable(enabled: enabled))
-            .onContinuousHover { phase in
-                guard enabled else { return }
-                switch phase {
-                case .active:
-                    NSCursor.pointingHand.set()
-                case .ended:
-                    NSCursor.arrow.set()
+        if #available(macOS 15.0, *) {
+            self.pointerStyle(enabled ? .link : .default)
+        } else {
+            self
+                .background(HandCursorRepresentable(enabled: enabled))
+                .onContinuousHover { phase in
+                    guard enabled else { return }
+                    switch phase {
+                    case .active:
+                        NSCursor.pointingHand.set()
+                    case .ended:
+                        NSCursor.arrow.set()
+                    }
                 }
-            }
+        }
     }
 }
 

@@ -39,9 +39,10 @@ struct AboutModalView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(NavigationTab.allCases) { tab in
                             HStack(spacing: 18) {
-                                PlanetSceneView(planet: tab.planet, isFastSpinning: false)
+                                PlanetSceneView(planet: tab.planet, isFastSpinning: false, interactiveDrag: false)
                                     .frame(width: 48, height: 48)
                                     .clipShape(Circle())
+                                    .allowsHitTesting(false)
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(tab.planetDisplayName)
