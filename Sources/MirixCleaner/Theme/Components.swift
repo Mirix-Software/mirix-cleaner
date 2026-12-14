@@ -11,10 +11,6 @@ private final class HandCursorNSView: NSView {
         }
     }
 
-    override var mouseDownCanMoveWindow: Bool {
-        !enabled
-    }
-
     override func resetCursorRects() {
         super.resetCursorRects()
         if enabled {
@@ -52,10 +48,9 @@ extension View {
             self
                 .background(HandCursorRepresentable(enabled: enabled))
                 .onContinuousHover { phase in
-                    guard enabled else { return }
                     switch phase {
                     case .active:
-                        NSCursor.pointingHand.set()
+                        if enabled { NSCursor.pointingHand.set() }
                     case .ended:
                         NSCursor.arrow.set()
                     }

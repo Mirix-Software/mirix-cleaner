@@ -9,6 +9,9 @@ private final class InteractivePlanetSCNView: SCNView {
     var interactiveDrag: Bool = true {
         didSet {
             if oldValue != interactiveDrag {
+                if !interactiveDrag {
+                    cancelInteraction()
+                }
                 updateTrackingAreas()
                 window?.invalidateCursorRects(for: self)
             }
@@ -20,6 +23,7 @@ private final class InteractivePlanetSCNView: SCNView {
     weak var cloudNode: SCNNode?
 
     private var isDragging = false
+    private var isHoveringPlanet = false
     private var lastPoint: NSPoint = .zero
     private var lastTime: TimeInterval = 0
     private var velocityYaw: Float = 0
@@ -27,35 +31,72 @@ private final class InteractivePlanetSCNView: SCNView {
     private var inertiaTimer: Timer?
     private var lastInertiaTick: TimeInterval = 0
     private var trackingArea: NSTrackingArea?
+    private var resignObservers: [NSObjectProtocol] = []
 
     override var mouseDownCanMoveWindow: Bool {
         !interactiveDrag
     }
 
     private func isInsidePlanet(_ localPoint: NSPoint) -> Bool {
-        // Sphere visual radius at fov=32°, z=4.15 is ~0.433 * minSide; use 0.45 for comfortable rim grab
-        let r = min(bounds.width, bounds.height) * 0.45
+        // Matches visible sphere + generous rim grab halo (same grab area as Mole)
+        let r = min(bounds.width, bounds.height) * 0.5
+        guard r > 0 else { return false }
         let dx = localPoint.x - bounds.midX
         let dy = localPoint.y - bounds.midY
         return (dx * dx + dy * dy) <= (r * r)
     }
 
+    private func isTopmostTarget(at windowPoint: NSPoint) -> Bool {
+        guard !isHiddenOrHasHiddenAncestor, let contentView = window?.contentView else { return false }
+        // NSView.hitTest expects coordinates in contentView's superview (NSThemeFrame, non-flipped),
+        // not in contentView itself (NSHostingView is flipped, which would double-flip Y).
+        let superviewPoint = contentView.superview?.convert(windowPoint, from: nil) ?? windowPoint
+        return contentView.hitTest(superviewPoint) === self
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        removeResignObservers()
+        if newWindow == nil {
+            cancelInteraction()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeResignObservers()
+        guard let window else { return }
+        let nc = NotificationCenter.default
+        resignObservers = [
+            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                self?.cancelInteraction()
+            },
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.cancelInteraction()
+            }
+        ]
+    }
+
+    private func removeResignObservers() {
+        let nc = NotificationCenter.default
+        for token in resignObservers {
+            nc.removeObserver(token)
+        }
+        resignObservers.removeAll()
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if !interactiveDrag {
-            for area in trackingAreas {
-                removeTrackingArea(area)
-            }
-            trackingArea = nil
-            return
+        // Strip any SCNView-owned tracking areas so non-draggable moons never steal parent button cursors.
+        for area in trackingAreas {
+            removeTrackingArea(area)
         }
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-            trackingArea = nil
-        }
+        trackingArea = nil
+
+        guard interactiveDrag else { return }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeInActiveApp, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -64,14 +105,25 @@ private final class InteractivePlanetSCNView: SCNView {
     }
 
     override func resetCursorRects() {
-        guard interactiveDrag else { return }
-        super.resetCursorRects()
+        // Cursor is managed smoothly per-circle in cursorUpdate/mouseMoved (or by parent SwiftUI button when !interactiveDrag).
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard interactiveDrag else { return nil }
+        guard interactiveDrag, !isHiddenOrHasHiddenAncestor else { return nil }
         let local = convert(point, from: superview)
         return isInsidePlanet(local) ? self : nil
+    }
+
+    private func updateHoverCursor(for event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let shouldHover = isInsidePlanet(pt) && isTopmostTarget(at: event.locationInWindow)
+        if shouldHover {
+            isHoveringPlanet = true
+            NSCursor.openHand.set()
+        } else if isHoveringPlanet {
+            isHoveringPlanet = false
+            NSCursor.arrow.set()
+        }
     }
 
     override func cursorUpdate(with event: NSEvent) {
@@ -80,44 +132,35 @@ private final class InteractivePlanetSCNView: SCNView {
             NSCursor.closedHand.set()
             return
         }
-        let pt = convert(event.locationInWindow, from: nil)
-        if isInsidePlanet(pt) {
-            NSCursor.openHand.set()
-        } else {
-            NSCursor.arrow.set()
-        }
+        updateHoverCursor(for: event)
     }
 
     override func mouseEntered(with event: NSEvent) {
         guard interactiveDrag, !isDragging else { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        if isInsidePlanet(pt) {
-            NSCursor.openHand.set()
-        }
+        updateHoverCursor(for: event)
     }
 
     override func mouseMoved(with event: NSEvent) {
         guard interactiveDrag, !isDragging else { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        if isInsidePlanet(pt) {
-            NSCursor.openHand.set()
-        } else {
-            NSCursor.arrow.set()
-        }
+        updateHoverCursor(for: event)
     }
 
     override func mouseExited(with event: NSEvent) {
         guard interactiveDrag, !isDragging else { return }
-        NSCursor.arrow.set()
+        if isHoveringPlanet {
+            isHoveringPlanet = false
+            NSCursor.arrow.set()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard interactiveDrag else {
+        guard interactiveDrag, isTopmostTarget(at: event.locationInWindow) else {
             super.mouseDown(with: event)
             return
         }
         stopInertia()
         isDragging = true
+        isHoveringPlanet = true
         lastPoint = convert(event.locationInWindow, from: nil)
         lastTime = event.timestamp
         velocityYaw = 0
@@ -153,16 +196,24 @@ private final class InteractivePlanetSCNView: SCNView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard interactiveDrag, isDragging else { return }
+        guard isDragging else { return }
         isDragging = false
         planetNode?.isPaused = false
         cloudNode?.isPaused = false
 
-        let pt = convert(event.locationInWindow, from: nil)
-        if isInsidePlanet(pt) {
+        if interactiveDrag && isTopmostTarget(at: event.locationInWindow) && isInsidePlanet(convert(event.locationInWindow, from: nil)) {
+            isHoveringPlanet = true
             NSCursor.openHand.set()
         } else {
+            isHoveringPlanet = false
             NSCursor.arrow.set()
+        }
+
+        guard interactiveDrag else {
+            velocityYaw = 0
+            velocityPitch = 0
+            preferredFramesPerSecond = 30
+            return
         }
 
         // If cursor paused right before release, damp residual velocity
@@ -193,8 +244,11 @@ private final class InteractivePlanetSCNView: SCNView {
         stopInertia()
         lastInertiaTick = CACurrentMediaTime()
         preferredFramesPerSecond = 60
-        inertiaTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
             let now = CACurrentMediaTime()
             let dt = Float(min(max(now - self.lastInertiaTick, 0.001), 0.05))
             self.lastInertiaTick = now
@@ -211,6 +265,8 @@ private final class InteractivePlanetSCNView: SCNView {
                 self.preferredFramesPerSecond = 30
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        inertiaTimer = timer
     }
 
     func stopInertia() {
@@ -218,7 +274,23 @@ private final class InteractivePlanetSCNView: SCNView {
         inertiaTimer = nil
     }
 
+    func cancelInteraction() {
+        let ownedCursor = isDragging || isHoveringPlanet
+        stopInertia()
+        isDragging = false
+        isHoveringPlanet = false
+        velocityYaw = 0
+        velocityPitch = 0
+        planetNode?.isPaused = false
+        cloudNode?.isPaused = false
+        preferredFramesPerSecond = 30
+        if ownedCursor {
+            NSCursor.arrow.set()
+        }
+    }
+
     deinit {
+        removeResignObservers()
         inertiaTimer?.invalidate()
     }
 }
@@ -263,7 +335,7 @@ struct PlanetSceneView: NSViewRepresentable {
         if let interactiveView = nsView as? InteractivePlanetSCNView {
             interactiveView.interactiveDrag = interactiveDrag
             if context.coordinator.currentPlanet != planet {
-                interactiveView.stopInertia()
+                interactiveView.cancelInteraction()
                 buildScene(for: planet, in: interactiveView, coordinator: context.coordinator)
             }
         }
@@ -271,6 +343,13 @@ struct PlanetSceneView: NSViewRepresentable {
             context.coordinator.isFast = isFastSpinning
             updateRotationSpeed(planet: planet, fast: isFastSpinning, coordinator: context.coordinator)
         }
+    }
+
+    static func dismantleNSView(_ nsView: SCNView, coordinator: Coordinator) {
+        if let interactiveView = nsView as? InteractivePlanetSCNView {
+            interactiveView.cancelInteraction()
+        }
+        nsView.scene = nil
     }
 
     private func buildScene(for planet: PlanetKind, in view: InteractivePlanetSCNView, coordinator: Coordinator) {
@@ -423,69 +502,79 @@ struct PlanetSceneView: NSViewRepresentable {
         }
     }
 
-    private func loadTexture(named name: String) -> NSImage? {
+    private static func loadTexture(named name: String) -> NSImage? {
         if let img = ResourceLoader.image(named: name, ext: "jpg", subdirectory: "Textures") {
             return img
         }
         return ResourceLoader.image(named: name, ext: "jpg")
     }
 
-    private static var cachedCloudAlphaTexture: CGImage?
+    private func loadTexture(named name: String) -> NSImage? {
+        Self.loadTexture(named: name)
+    }
+
+    private static let cachedCloudAlphaTexture: CGImage? = makeCloudAlphaTexture()
+
+    private func loadCloudAlphaTexture() -> CGImage? {
+        Self.cachedCloudAlphaTexture
+    }
 
     /// Converts grayscale JPEG earth_clouds into premultiplied white-RGB + luminance-alpha CGImage
-    /// so cloudless areas have alpha == 0 and never leave a black outline outside Earth's silhouette.
-    private func loadCloudAlphaTexture() -> CGImage? {
-        if let cached = Self.cachedCloudAlphaTexture {
-            return cached
-        }
+    /// using CoreGraphics-owned buffers (no dangling stack/array pointers) so cloudless areas have
+    /// alpha == 0 and never leave a black outline outside Earth's silhouette.
+    private static func makeCloudAlphaTexture() -> CGImage? {
         guard let img = loadTexture(named: "earth_clouds"),
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return nil
         }
         let w = cg.width
         let h = cg.height
-        let pixelCount = w * h
-        var gray = [UInt8](repeating: 0, count: pixelCount)
         let graySpace = CGColorSpaceCreateDeviceGray()
         guard let grayCtx = CGContext(
-            data: &gray,
+            data: nil,
             width: w,
             height: h,
             bitsPerComponent: 8,
             bytesPerRow: w,
             space: graySpace,
             bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
+        ), let grayRaw = grayCtx.data else {
             return nil
         }
         grayCtx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-        // Premultiplied white RGBA where R=G=B=A = luminance (threshold faint JPEG noise below 14)
-        var rgba = [UInt8](repeating: 0, count: pixelCount * 4)
-        for i in 0..<pixelCount {
-            let v = gray[i]
-            let a: UInt8 = v < 14 ? 0 : v
-            let off = i * 4
-            rgba[off] = a
-            rgba[off + 1] = a
-            rgba[off + 2] = a
-            rgba[off + 3] = a
-        }
-
         let rgbaSpace = CGColorSpaceCreateDeviceRGB()
         guard let rgbaCtx = CGContext(
-            data: &rgba,
+            data: nil,
             width: w,
             height: h,
             bitsPerComponent: 8,
             bytesPerRow: w * 4,
             space: rgbaSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ), let result = rgbaCtx.makeImage() else {
+        ), let rgbaRaw = rgbaCtx.data else {
             return nil
         }
-        Self.cachedCloudAlphaTexture = result
-        return result
+
+        let grayPtr = grayRaw.assumingMemoryBound(to: UInt8.self)
+        let rgbaPtr = rgbaRaw.assumingMemoryBound(to: UInt8.self)
+        let grayRowBytes = grayCtx.bytesPerRow
+        let rgbaRowBytes = rgbaCtx.bytesPerRow
+        for y in 0..<h {
+            let grayRow = y * grayRowBytes
+            let rgbaRow = y * rgbaRowBytes
+            for x in 0..<w {
+                let v = grayPtr[grayRow + x]
+                let a: UInt8 = v < 14 ? 0 : v
+                let off = rgbaRow + x * 4
+                rgbaPtr[off] = a
+                rgbaPtr[off + 1] = a
+                rgbaPtr[off + 2] = a
+                rgbaPtr[off + 3] = a
+            }
+        }
+
+        return rgbaCtx.makeImage()
     }
 
     private func fallbackColor(for planet: PlanetKind) -> NSColor {

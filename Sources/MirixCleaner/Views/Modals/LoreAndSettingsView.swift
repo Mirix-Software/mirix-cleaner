@@ -22,7 +22,7 @@ struct AboutModalView: View {
                                 Text("Mirix Cleaner")
                                     .font(.system(size: 26, weight: .bold, design: .serif))
                                     .foregroundStyle(Color.white)
-                                Text("v1.0.0")
+                                Text("v\(AppUpdateService.currentVersion)")
                                     .font(AppTheme.monoFont(size: 12))
                                     .foregroundStyle(Color.white.opacity(0.44))
                             }
