@@ -38,7 +38,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct MirixCleanerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @Environment(\.openWindow) private var openWindow
     @State private var state = AppState()
+
+    private func bringMainWindowToFront() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let win = NSApp.windows.first(where: { !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
+            win.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "main")
+        }
+    }
 
     var body: some Scene {
         WindowGroup("Mirix Cleaner", id: "main") {
@@ -56,8 +66,15 @@ struct MirixCleanerApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1101, height: 864)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates...") {
+                    bringMainWindowToFront()
+                    state.checkForAppUpdates()
+                }
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings...") {
+                    bringMainWindowToFront()
                     state.settingsTab = .general
                     state.showingSettingsModal = true
                 }

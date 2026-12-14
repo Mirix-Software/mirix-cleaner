@@ -22,7 +22,7 @@ struct AboutModalView: View {
                                 Text("Mirix Cleaner")
                                     .font(.system(size: 26, weight: .bold, design: .serif))
                                     .foregroundStyle(Color.white)
-                                Text("v1.0.0")
+                                Text("v\(AppUpdateService.currentVersion)")
                                     .font(AppTheme.monoFont(size: 12))
                                     .foregroundStyle(Color.white.opacity(0.44))
                             }
@@ -39,9 +39,10 @@ struct AboutModalView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(NavigationTab.allCases) { tab in
                             HStack(spacing: 18) {
-                                PlanetSceneView(planet: tab.planet, isFastSpinning: false)
+                                PlanetSceneView(planet: tab.planet, isFastSpinning: false, interactiveDrag: false)
                                     .frame(width: 48, height: 48)
                                     .clipShape(Circle())
+                                    .allowsHitTesting(false)
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(tab.planetDisplayName)

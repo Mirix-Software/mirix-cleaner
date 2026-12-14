@@ -80,6 +80,13 @@ struct MainWindowView: View {
                     .transition(.opacity)
                     .zIndex(31)
             }
+
+            // GitHub Releases Self-Update modal
+            if state.showingUpdateModal {
+                UpdateModalView(state: state)
+                    .transition(.opacity)
+                    .zIndex(32)
+            }
         }
         .frame(minWidth: 920, idealWidth: 1101, minHeight: 610, idealHeight: 864)
         .animation(.easeInOut(duration: 0.24), value: state.showingAICleanup)
@@ -87,6 +94,7 @@ struct MainWindowView: View {
         .animation(.easeInOut(duration: 0.18), value: state.inspectedProcess != nil)
         .animation(.easeInOut(duration: 0.20), value: state.showingAboutModal)
         .animation(.easeInOut(duration: 0.20), value: state.showingSettingsModal)
+        .animation(.easeInOut(duration: 0.20), value: state.showingUpdateModal)
         .onAppear {
             state.startOnLaunch()
         }
@@ -205,11 +213,7 @@ struct MainWindowView: View {
             }
             dropdownItem(icon: "arrow.clockwise", title: "Check for Updates") {
                 state.showingQuickToolsMenu = false
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    state.selectedTab = .apps
-                    state.appsSubTab = .updates
-                }
-                state.loadUpdatesIfNeeded()
+                state.checkForAppUpdates()
             }
             dropdownItem(icon: "info.circle", title: "About Mirix Cleaner") {
                 state.showingQuickToolsMenu = false

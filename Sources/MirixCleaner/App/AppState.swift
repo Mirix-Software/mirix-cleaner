@@ -26,6 +26,8 @@ final class AppState {
     var showingAICleanup: Bool = false
     var showingAboutModal: Bool = false
     var showingSettingsModal: Bool = false
+    var showingUpdateModal: Bool = false
+    var updateState: AppUpdateState = .idle
     var settingsTab: SettingsModalTab = .general
     var showingNetworkPanel: Bool = false
 
@@ -160,6 +162,10 @@ final class AppState {
     private let optimizeService = OptimizeService()
     private let analyzeService = AnalyzeService()
     private let statusService = StatusService()
+    private let appUpdateService = AppUpdateService()
+    private var appUpdateTask: Task<Void, Never>? = nil
+    private var appUpdateGeneration: Int = 0
+    private var activeDownloadRelease: AppReleaseInfo? = nil
     private var started = false
 
     func startOnLaunch() {
@@ -211,6 +217,7 @@ final class AppState {
         showingAICleanup = false
         showingAboutModal = false
         showingSettingsModal = false
+        showingUpdateModal = false
         showingNetworkPanel = false
         showingQuickToolsMenu = false
         inspectedProcess = nil
@@ -266,6 +273,8 @@ final class AppState {
             selectedTab = .status
         case "about", "lore":
             showingAboutModal = true
+        case "check_updates":
+            checkForAppUpdates()
         case "settings":
             settingsTab = .general
             showingSettingsModal = true
@@ -316,6 +325,7 @@ final class AppState {
         statusService.stopStreaming()
         optimizeService.cleanup()
         cleanScreenController.dismiss()
+        cancelAppUpdateDownload()
     }
 
     func toggleHideDesktop() {
@@ -1133,5 +1143,147 @@ final class AppState {
         historyStats.optimizedCount += count
         let ud = UserDefaults.standard
         ud.set(ud.integer(forKey: "mirix.optimizedCount") + count, forKey: "mirix.optimizedCount")
+    }
+
+    // MARK: - App Self-Update (GitHub Releases)
+
+    func checkForAppUpdates() {
+        if case .installing = updateState {
+            showingUpdateModal = true
+            return
+        }
+        appUpdateGeneration &+= 1
+        let gen = appUpdateGeneration
+        activeDownloadRelease = nil
+        appUpdateTask?.cancel()
+        appUpdateService.cancelDownload()
+        showingUpdateModal = true
+        updateState = .checking
+
+        let service = appUpdateService
+        appUpdateTask = Task {
+            do {
+                let latest = try await service.fetchLatestRelease()
+                guard !Task.isCancelled, gen == self.appUpdateGeneration else { return }
+                let current = AppUpdateService.currentVersion
+                if AppUpdateService.isNewerVersion(latest.version, than: current) {
+                    self.updateState = .available(latest)
+                } else {
+                    self.updateState = .upToDate(current: current, latest: latest.version, releaseURL: latest.releaseURL)
+                }
+            } catch {
+                guard !Task.isCancelled, gen == self.appUpdateGeneration else { return }
+                self.updateState = .failed(
+                    message: error.localizedDescription,
+                    releasesURL: AppUpdateService.releasesPageURL
+                )
+            }
+        }
+    }
+
+    func downloadAndInstallAppUpdate(_ release: AppReleaseInfo) {
+        if case .installing = updateState { return }
+        guard let zipURL = release.zipAssetURL else {
+            NSWorkspace.shared.open(release.dmgAssetURL ?? release.releaseURL)
+            dismissUpdateModal()
+            return
+        }
+
+        appUpdateGeneration &+= 1
+        let gen = appUpdateGeneration
+        activeDownloadRelease = release
+        appUpdateTask?.cancel()
+        appUpdateService.cancelDownload()
+        updateState = .downloading(version: release.version, progress: 0, downloadedBytes: 0, totalBytes: release.zipAssetSize)
+
+        let service = appUpdateService
+        appUpdateTask = Task {
+            var stagingDirToClean: URL? = nil
+            do {
+                let (stagingDir, savedZip) = try await service.downloadArchive(
+                    from: zipURL,
+                    expectedSize: release.zipAssetSize
+                ) { [weak self] progress, downloaded, total in
+                    Task { @MainActor in
+                        guard let self, gen == self.appUpdateGeneration,
+                              case .downloading(_, _, let prevBytes, _) = self.updateState,
+                              downloaded >= prevBytes else { return }
+                        self.updateState = .downloading(
+                            version: release.version,
+                            progress: progress,
+                            downloadedBytes: downloaded,
+                            totalBytes: total
+                        )
+                    }
+                }
+                stagingDirToClean = stagingDir
+                guard !Task.isCancelled, gen == self.appUpdateGeneration else {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                    return
+                }
+
+                self.updateState = .installing(version: release.version)
+
+                let extractedAppURL = try await Task.detached(priority: .userInitiated) {
+                    try await service.verifyAndStageInstall(stagingDir: stagingDir, zipURL: savedZip)
+                }.value
+
+                guard !Task.isCancelled, gen == self.appUpdateGeneration else {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                    return
+                }
+
+                try service.launchSwapScriptAndRelaunch(newAppURL: extractedAppURL, stagingDir: stagingDir)
+                stagingDirToClean = nil
+                NSApp.terminate(nil)
+            } catch let updateErr as AppUpdateError {
+                if case .cancelled = updateErr {
+                    if let dir = stagingDirToClean {
+                        try? FileManager.default.removeItem(at: dir)
+                    }
+                    if gen == self.appUpdateGeneration && self.showingUpdateModal {
+                        self.updateState = .available(release)
+                    }
+                    return
+                }
+                if case .nonWritableLocation(let extractedAppURL) = updateErr {
+                    stagingDirToClean = nil
+                    if gen == self.appUpdateGeneration {
+                        NSWorkspace.shared.activateFileViewerSelecting([extractedAppURL])
+                    }
+                }
+                if let dir = stagingDirToClean {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+                guard gen == self.appUpdateGeneration else { return }
+                self.updateState = .failed(message: updateErr.localizedDescription, releasesURL: release.releaseURL)
+            } catch {
+                if let dir = stagingDirToClean {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+                guard !Task.isCancelled, gen == self.appUpdateGeneration else { return }
+                self.updateState = .failed(message: error.localizedDescription, releasesURL: release.releaseURL)
+            }
+        }
+    }
+
+    func cancelAppUpdateDownload(returnToAvailable: Bool = true) {
+        let release = activeDownloadRelease
+        activeDownloadRelease = nil
+        appUpdateGeneration &+= 1
+        appUpdateService.cancelDownload()
+        appUpdateTask?.cancel()
+        appUpdateTask = nil
+        if returnToAvailable, let release, showingUpdateModal, case .downloading = updateState {
+            updateState = .available(release)
+        }
+    }
+
+    func dismissUpdateModal() {
+        if case .installing = updateState { return }
+        cancelAppUpdateDownload(returnToAvailable: false)
+        withAnimation(.easeInOut(duration: 0.18)) {
+            showingUpdateModal = false
+        }
     }
 }
