@@ -3,6 +3,13 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onTerminate: (() -> Void)?
+    @MainActor var menuBarController: MenuBarPanelController?
+
+    @MainActor
+    func setupMenuBarIfNeeded(state: AppState, onOpenMainWindow: @escaping () -> Void) {
+        guard menuBarController == nil else { return }
+        menuBarController = MenuBarPanelController(state: state, onOpenMainWindow: onOpenMainWindow)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -15,6 +22,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Task { @MainActor in
+            menuBarController?.teardown()
+        }
         onTerminate?()
     }
 
@@ -24,7 +34,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func configureMainWindow() {
         for window in NSApp.windows {
-            if window.className.contains("StatusBar") || window.level == .popUpMenu { continue }
+            if window is NSPanel || window.level == .statusBar || window.level == .popUpMenu || window.className.contains("StatusBar") || window.className.contains("Popover") {
+                continue
+            }
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.styleMask.insert(.fullSizeContentView)
@@ -43,7 +55,7 @@ struct MirixCleanerApp: App {
 
     private func bringMainWindowToFront() {
         NSApp.activate(ignoringOtherApps: true)
-        if let win = NSApp.windows.first(where: { !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
+        if let win = NSApp.windows.first(where: { !($0 is NSPanel) && $0.level != .statusBar && !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
             win.makeKeyAndOrderFront(nil)
         } else {
             openWindow(id: "main")
@@ -59,6 +71,9 @@ struct MirixCleanerApp: App {
                         Task { @MainActor in
                             state.shutdown()
                         }
+                    }
+                    appDelegate.setupMenuBarIfNeeded(state: state) {
+                        bringMainWindowToFront()
                     }
                     appDelegate.configureMainWindow()
                 }
@@ -102,18 +117,5 @@ struct MirixCleanerApp: App {
                 }
             }
         }
-
-        MenuBarExtra {
-            MenuBarPopoverView(state: state) {
-                NSApp.activate(ignoringOtherApps: true)
-                if let win = NSApp.windows.first(where: { !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
-                    win.makeKeyAndOrderFront(nil)
-                }
-            }
-            .preferredColorScheme(.dark)
-        } label: {
-            Image(nsImage: state.currentMenuBarIcon)
-        }
-        .menuBarExtraStyle(.window)
     }
 }

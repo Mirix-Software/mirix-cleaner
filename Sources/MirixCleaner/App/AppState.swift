@@ -42,7 +42,12 @@ final class AppState {
     // Animated menu bar icon state
     var menuBarFrameIndex: Int = 0
     var menuBarAnimationPaused: Bool = false
-    var menuBarIconFlipped: Bool = false
+    var menuBarIconFlipped: Bool = false {
+        didSet {
+            onMenuBarIconUpdated?(currentMenuBarIcon)
+        }
+    }
+    var onMenuBarIconUpdated: ((NSImage) -> Void)? = nil
     private var menuBarTimer: Timer? = nil
 
     var currentMenuBarIcon: NSImage {
@@ -439,6 +444,7 @@ final class AppState {
                 let stride = cpu > 35 ? 1 : 2
                 if tick % stride == 0 {
                     self.menuBarFrameIndex = (self.menuBarFrameIndex + 1) % MenuBarIconFrames.frameCount
+                    self.onMenuBarIconUpdated?(self.currentMenuBarIcon)
                 }
             }
         }
