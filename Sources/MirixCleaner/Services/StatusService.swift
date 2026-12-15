@@ -229,6 +229,11 @@ final class StatusService: @unchecked Sendable {
            let icon = running.icon {
             return icon
         }
+        if let execPath = executablePath(pid: Int32(pid)),
+           let bundlePath = outerAppBundlePath(from: execPath),
+           FileManager.default.fileExists(atPath: bundlePath) {
+            return NSWorkspace.shared.icon(forFile: bundlePath)
+        }
         let low = name.lowercased()
         if low == "finder" {
             return NSWorkspace.shared.icon(forFile: "/System/Library/CoreServices/Finder.app")
@@ -411,18 +416,68 @@ final class StatusService: @unchecked Sendable {
         return nil
     }
 
+    private typealias ResponsiblePIDFunction = @convention(c) (pid_t) -> pid_t
+
+    private static let responsiblePIDFn: ResponsiblePIDFunction? = {
+        // Darwin RTLD_DEFAULT is ((void *) -2), which Swift does not import as a C macro.
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let sym = dlsym(rtldDefault, "responsibility_get_pid_responsible_for_pid") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: ResponsiblePIDFunction.self)
+    }()
+
+    /// Resolves the root responsible PID for macOS XPC services, Virtualization VMs, and WebKit/AutoFill helpers
+    /// (which launchd spawns with ppid=1 rather than under the host app's PID).
+    private static func responsiblePID(for pid: Int) -> Int? {
+        guard let fn = responsiblePIDFn, pid > 1 else { return nil }
+        var cur = pid
+        var visited: Set<Int> = [pid]
+        for _ in 0..<4 {
+            let next = Int(fn(pid_t(cur)))
+            if next <= 1 || next == cur || visited.contains(next) {
+                break
+            }
+            visited.insert(next)
+            cur = next
+        }
+        return cur == pid ? nil : cur
+    }
+
     /// Reads grouped processes using macOS real physical memory footprint (`phys_footprint`, same as Activity Monitor & Mole)
-    /// and merges helper subprocesses under their parent application bundle.
+    /// and merges helper subprocesses and launchd-hosted XPC services under their responsible parent application.
     static func fetchRichTopProcesses(limit: Int = 300) async -> (totalGrouped: Int, processes: [ProcessMetric]) {
-        let runningApps: [Int: String] = await MainActor.run {
-            var map: [Int: String] = [:]
+        struct RunningAppMetadata: Sendable {
+            let names: [Int: String]
+            let regularPids: Set<Int>
+            let bundlePathToApp: [String: (name: String, pid: Int)]
+        }
+
+        let appMeta: RunningAppMetadata = await MainActor.run {
+            var names: [Int: String] = [:]
+            var regularPids: Set<Int> = []
+            var bundlePathToApp: [String: (name: String, pid: Int)] = [:]
             for app in NSWorkspace.shared.runningApplications {
+                let pid = Int(app.processIdentifier)
+                let isRegular = app.activationPolicy == .regular
+                if isRegular {
+                    regularPids.insert(pid)
+                }
                 if let name = app.localizedName, !name.isEmpty {
-                    map[Int(app.processIdentifier)] = name
+                    names[pid] = name
+                    if let bundlePath = app.bundleURL?.path, bundlePath.hasSuffix(".app") {
+                        // Prefer regular foreground GUI app when multiple processes share a bundle
+                        if isRegular || bundlePathToApp[bundlePath] == nil {
+                            bundlePathToApp[bundlePath] = (name, pid)
+                        }
+                    }
                 }
             }
-            return map
+            return RunningAppMetadata(names: names, regularPids: regularPids, bundlePathToApp: bundlePathToApp)
         }
+        let runningApps = appMeta.names
+        let regularAppPids = appMeta.regularPids
+        let bundlePathToApp = appMeta.bundlePathToApp
 
         let res = await ShellRunner.run(
             executable: "/bin/ps",
@@ -456,29 +511,69 @@ final class StatusService: @unchecked Sendable {
             byPid[pid] = p
         }
 
-        // Walk ancestor chain up to 4 hops to group helper/CLI children under their parent GUI app (e.g. Electron/T3/Ardia helpers)
-        func resolvedGroup(for proc: RawProc) -> (name: String, representativePid: Int) {
-            if let appName = runningApps[proc.pid] {
-                return (appName, proc.pid)
+        func resolveBundleGroup(from comm: String, fallbackPid: Int) -> (name: String, representativePid: Int, isAppBundle: Bool)? {
+            guard let bundlePath = outerAppBundlePath(from: comm) else { return nil }
+            if let gui = bundlePathToApp[bundlePath] {
+                return (gui.name, gui.pid, true)
             }
-            if let fromPath = appBundleName(from: proc.comm) {
-                return (fromPath, proc.pid)
+            if let bundleName = appBundleName(from: comm) {
+                return (bundleName, fallbackPid, true)
             }
-            var cur = proc.ppid
+            return nil
+        }
+
+        func resolveOwnerChain(startingAt startPid: Int, allowDaemonFallback: Bool) -> (name: String, representativePid: Int, isAppBundle: Bool)? {
+            var cur = startPid
+            var visited: Set<Int> = []
             for _ in 0..<4 {
+                guard cur > 1, !visited.contains(cur) else { break }
+                visited.insert(cur)
                 if let appName = runningApps[cur] {
-                    return (appName, cur)
+                    if let comm = byPid[cur]?.comm,
+                       !regularAppPids.contains(cur),
+                       let bundleMatch = resolveBundleGroup(from: comm, fallbackPid: cur) {
+                        return bundleMatch
+                    }
+                    return (appName, cur, true)
+                }
+                let comm = byPid[cur]?.comm ?? executablePath(pid: Int32(cur)) ?? ""
+                if !comm.isEmpty, let bundleMatch = resolveBundleGroup(from: comm, fallbackPid: cur) {
+                    return bundleMatch
                 }
                 if let parent = byPid[cur] {
-                    if let fromPath = appBundleName(from: parent.comm) {
-                        return (fromPath, parent.pid)
-                    }
                     cur = parent.ppid
                 } else {
                     break
                 }
             }
-            return ((proc.comm as NSString).lastPathComponent, proc.pid)
+            if allowDaemonFallback, let comm = byPid[startPid]?.comm ?? executablePath(pid: Int32(startPid)), !comm.isEmpty {
+                return ((comm as NSString).lastPathComponent, startPid, false)
+            }
+            return nil
+        }
+
+        // Group XPC services (Virtualization VM, WebKit, AutoFill, Open/Save panels) via macOS responsible PID,
+        // and regular child/helper processes via outer .app bundle path and ppid ancestor chain.
+        func resolvedGroup(for proc: RawProc) -> (name: String, representativePid: Int, isAppBundle: Bool) {
+            if !regularAppPids.contains(proc.pid),
+               let respPid = responsiblePID(for: proc.pid),
+               let owner = resolveOwnerChain(startingAt: respPid, allowDaemonFallback: runningApps[proc.pid] != nil) {
+                return owner
+            }
+            if let appName = runningApps[proc.pid] {
+                if !regularAppPids.contains(proc.pid),
+                   let bundleMatch = resolveBundleGroup(from: proc.comm, fallbackPid: proc.pid) {
+                    return bundleMatch
+                }
+                return (appName, proc.pid, true)
+            }
+            if let bundleMatch = resolveBundleGroup(from: proc.comm, fallbackPid: proc.pid) {
+                return bundleMatch
+            }
+            if let ancestor = resolveOwnerChain(startingAt: proc.ppid, allowDaemonFallback: false) {
+                return ancestor
+            }
+            return ((proc.comm as NSString).lastPathComponent, proc.pid, false)
         }
 
         struct Agg {
@@ -489,19 +584,21 @@ final class StatusService: @unchecked Sendable {
             var cpu: Double
             var memBytes: Int64
             var isApp: Bool
+            var hasLiveGUIPid: Bool
             var count: Int
         }
 
         var grouped: [String: Agg] = [:]
         for proc in rawList {
-            let (name, repPid) = resolvedGroup(for: proc)
+            let (name, repPid, isAppBundle) = resolvedGroup(for: proc)
             let physMem = physicalFootprint(pid: Int32(proc.pid)) ?? proc.rssBytes
-            let isGUI = runningApps[repPid] != nil
-            let isPrimaryAppRow = runningApps[proc.pid] != nil
+            let hasLiveGUI = runningApps[repPid] != nil
+            let isApp = hasLiveGUI || isAppBundle
+            let isPrimaryAppRow = (proc.pid == repPid) && (runningApps[proc.pid] != nil)
             let baseComm = (proc.comm as NSString).lastPathComponent
             let normName = name.lowercased().replacingOccurrences(of: " ", with: "")
             let normBase = baseComm.lowercased().replacingOccurrences(of: " ", with: "")
-            // Only attach secondaryName from the GUI app's own primary process (never child helpers/CLI tools!)
+            // Only attach secondaryName from the GUI app's own primary process (never child helpers/CLI/XPC services)
             let sec: String? = (isPrimaryAppRow
                 && normBase != normName
                 && !baseComm.contains("Helper")
@@ -512,11 +609,14 @@ final class StatusService: @unchecked Sendable {
                 existing.cpu += proc.cpu
                 existing.memBytes += physMem
                 existing.count += 1
-                if isGUI {
-                    existing.pid = repPid
+                if isApp {
                     existing.isApp = true
-                    if existing.secondaryName == nil, let sec { existing.secondaryName = sec }
                 }
+                if hasLiveGUI && (!existing.hasLiveGUIPid || regularAppPids.contains(repPid)) {
+                    existing.pid = repPid
+                    existing.hasLiveGUIPid = true
+                }
+                if existing.secondaryName == nil, let sec { existing.secondaryName = sec }
                 grouped[name] = existing
             } else {
                 grouped[name] = Agg(
@@ -526,7 +626,8 @@ final class StatusService: @unchecked Sendable {
                     secondaryName: sec,
                     cpu: proc.cpu,
                     memBytes: physMem,
-                    isApp: isGUI,
+                    isApp: isApp,
+                    hasLiveGUIPid: hasLiveGUI,
                     count: 1
                 )
             }
@@ -1228,20 +1329,17 @@ final class StatusService: @unchecked Sendable {
         )
     }
 
-    private static func appBundleName(from comm: String) -> String? {
+    private static func outerAppBundlePath(from comm: String) -> String? {
         guard let appRange = comm.range(of: ".app/") else { return nil }
-        let prefix = String(comm[..<appRange.lowerBound])
-        // Ignore nested Helper.app inside outer .app
-        if let outerRange = prefix.range(of: ".app/") {
-            let outerPrefix = String(prefix[..<outerRange.lowerBound])
-            if let slash = outerPrefix.lastIndex(of: "/") {
-                return String(outerPrefix[outerPrefix.index(after: slash)...])
-            }
-            return outerPrefix
+        return String(comm[..<appRange.lowerBound]) + ".app"
+    }
+
+    private static func appBundleName(from comm: String) -> String? {
+        guard let bundlePath = outerAppBundlePath(from: comm) else { return nil }
+        let noExt = String(bundlePath.dropLast(4))
+        if let slash = noExt.lastIndex(of: "/") {
+            return String(noExt[noExt.index(after: slash)...])
         }
-        if let slash = prefix.lastIndex(of: "/") {
-            return String(prefix[prefix.index(after: slash)...])
-        }
-        return prefix
+        return noExt
     }
 }
