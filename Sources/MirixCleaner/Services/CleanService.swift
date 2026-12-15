@@ -76,11 +76,7 @@ final class CleanService: @unchecked Sendable {
                 proc.executableURL = URL(fileURLWithPath: moPath)
                 proc.arguments = ["clean", "--dry-run"]
 
-                var env = ProcessInfo.processInfo.environment
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-                env["NO_COLOR"] = "1"
-                env["TERM"] = "dumb"
-                proc.environment = env
+                proc.environment = ShellRunner.subprocessEnvironment(extra: ["TERM": "dumb"])
 
                 let outPipe = Pipe()
                 proc.standardOutput = outPipe
@@ -99,12 +95,11 @@ final class CleanService: @unchecked Sendable {
                     while let nl = lineBuf.firstIndex(of: 0x0A) {
                         let lineData = lineBuf.subdata(in: 0..<nl)
                         lineBuf.removeSubrange(0...nl)
-                        if let line = String(data: lineData, encoding: .utf8) {
-                            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if trimmed.hasPrefix("➤ ") {
-                                let name = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                                onSection(name)
-                            }
+                        let line = String(decoding: lineData, as: UTF8.self)
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.hasPrefix("➤ ") {
+                            let name = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                            onSection(name)
                         }
                     }
                     lock.unlock()
@@ -117,7 +112,7 @@ final class CleanService: @unchecked Sendable {
                     let tail = outPipe.fileHandleForReading.readDataToEndOfFile()
                     lock.lock()
                     collected.append(tail)
-                    let text = String(data: collected, encoding: .utf8) ?? ""
+                    let text = String(decoding: collected, as: UTF8.self)
                     lock.unlock()
                     continuation.resume(returning: text)
                 } catch {

@@ -135,10 +135,7 @@ final class StatusService: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath: mo)
         proc.arguments = ["status", "--watch", "--interval", "\(max(1, intervalSeconds))s"]
 
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        env["NO_COLOR"] = "1"
-        proc.environment = env
+        proc.environment = ShellRunner.subprocessEnvironment()
 
         let pipe = Pipe()
         proc.standardOutput = pipe
