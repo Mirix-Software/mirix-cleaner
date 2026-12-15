@@ -35,11 +35,7 @@ final class OptimizeService: @unchecked Sendable {
                 proc.executableURL = URL(fileURLWithPath: mo)
                 proc.arguments = dryRun ? ["optimize", "--dry-run"] : ["optimize"]
 
-                var env = ProcessInfo.processInfo.environment
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-                env["NO_COLOR"] = "1"
-                env["TERM"] = "dumb"
-                proc.environment = env
+                proc.environment = ShellRunner.subprocessEnvironment(extra: ["TERM": "dumb"])
 
                 let pipe = Pipe()
                 proc.standardOutput = pipe
@@ -59,13 +55,12 @@ final class OptimizeService: @unchecked Sendable {
                     while let nl = lineBuf.firstIndex(of: 0x0A) {
                         let lineData = lineBuf.subdata(in: 0..<nl)
                         lineBuf.removeSubrange(0...nl)
-                        if let line = String(data: lineData, encoding: .utf8) {
-                            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if trimmed.hasPrefix("➤ ") {
-                                stepCount += 1
-                                let title = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                                onSectionStart(title, stepCount)
-                            }
+                        let line = String(decoding: lineData, as: UTF8.self)
+                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.hasPrefix("➤ ") {
+                            stepCount += 1
+                            let title = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                            onSectionStart(title, stepCount)
                         }
                     }
                     lock.unlock()
@@ -78,7 +73,7 @@ final class OptimizeService: @unchecked Sendable {
                     let tail = pipe.fileHandleForReading.readDataToEndOfFile()
                     lock.lock()
                     collected.append(tail)
-                    let text = String(data: collected, encoding: .utf8) ?? ""
+                    let text = String(decoding: collected, as: UTF8.self)
                     lock.unlock()
                     continuation.resume(returning: text)
                 } catch {

@@ -39,6 +39,22 @@ enum ShellRunner {
         return nil
     }()
 
+    /// Builds a standardized UTF-8 subprocess environment so BSD tools (`ps`, `lsof`, `nettop`)
+    /// never fall back to the `C` locale (`vis`-escaping non-ASCII paths into `M-PM-...`) or a
+    /// comma-decimal locale that would break numeric column parsing.
+    static func subprocessEnvironment(extra: [String: String]? = nil) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["NO_COLOR"] = "1"
+        env["LANG"] = "en_US.UTF-8"
+        env["LC_CTYPE"] = "en_US.UTF-8"
+        env["LC_ALL"] = "en_US.UTF-8"
+        if let extra {
+            for (k, v) in extra { env[k] = v }
+        }
+        return env
+    }
+
     static func run(
         executable: String,
         arguments: [String] = [],
@@ -50,14 +66,7 @@ enum ShellRunner {
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: executable)
                 process.arguments = arguments
-
-                var env = ProcessInfo.processInfo.environment
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-                env["NO_COLOR"] = "1"
-                if let extra = environment {
-                    for (k, v) in extra { env[k] = v }
-                }
-                process.environment = env
+                process.environment = subprocessEnvironment(extra: environment)
 
                 let outPipe = Pipe()
                 let errPipe = Pipe()
@@ -90,8 +99,10 @@ enum ShellRunner {
                     let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                     process.waitUntilExit()
                     timer.cancel()
-                    let stdout = String(data: outData, encoding: .utf8) ?? ""
-                    let stderr = String(data: errData, encoding: .utf8) ?? ""
+                    // Replace ill-formed byte sequences instead of returning nil so a single truncated multi-byte column
+                    // (e.g. lsof's 9-byte COMMAND field) never discards the entire stdout/stderr buffer.
+                    let stdout = String(decoding: outData, as: UTF8.self)
+                    let stderr = String(decoding: errData, as: UTF8.self)
                     finish(ShellResult(stdout: stdout, stderr: stderr, exitCode: process.terminationStatus))
                 } catch {
                     timer.cancel()
