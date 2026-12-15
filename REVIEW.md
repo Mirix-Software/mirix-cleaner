@@ -24,8 +24,8 @@ Code review guide and checklist for human reviewers and independent review agent
 ## 2. Security & Destructive Action Safety
 
 - **Self-updater (`AppUpdateService.swift`):**
-  - Strictly enforce `https://` and explicit GitHub host allowlist (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `codeload.github.com`) across redirects.
-  - Validate archive extraction against zip-slip / symlink escapes and verify exact `CFBundleIdentifier == "com.mirix.cleaner"` and codesign integrity before swapping bundles.
+  - Enforce `https://` and GitHub host validation (`github.com`, `*.github.com`, `*.githubusercontent.com`); when editing download code, ensure HTTP redirects are also validated against the host allowlist.
+  - Verify extracted `.app` bundles are non-symlinks, match the expected `CFBundleIdentifier` (`Bundle.main.bundleIdentifier` / `"com.mirix.cleaner"`), and pass `codesign --verify --deep --strict`; when changing extraction logic, guard against zip-slip and symlink entries inside archives.
   - Keep atomic swap + rollback intact; never leave `/Applications/Mirix Cleaner.app` missing on failed swap, and clean up temporary staging directories on every error/cancel path.
 - **File deletion & shell execution:**
   - Respect `moveCachesToTrash` and use `FileManager.trashItem` for app/leftover removal unless explicitly configured otherwise.
