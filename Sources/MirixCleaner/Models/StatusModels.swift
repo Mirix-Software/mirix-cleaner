@@ -358,7 +358,7 @@ struct ProcessDetailSnapshot: Identifiable, Sendable {
     var summaryText: String {
         var lines: [String] = [
             "\(name) (PID \(pid))",
-            "\(processCount) processes · CPU \(String(format: "%.1f%%", totalCPU)) · MEM \(ByteFormatter.formatShort(totalMemBytes)) · \(user)",
+            "\(processCount) processes · CPU \(String(format: "%.1f%%", totalCPU)) · MEM \(ByteFormatter.formatMemoryShort(totalMemBytes)) · \(user)",
             "Threads: \(threads) · Open Files: \(openFiles) · Started: \(startedAgo)",
             "Disk I/O: Read \(ByteFormatter.format(diskReadBytes)) · Write \(ByteFormatter.format(diskWriteBytes))",
             "Executable: \(executablePath)",

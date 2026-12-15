@@ -153,7 +153,7 @@ final class AppState {
     var pinnedProcessNames: Set<String> = []
     var inspectedProcess: ProcessDetailSnapshot? = nil
     var menuBarSortByCPU: Bool = false
-    var processIcons: [Int: NSImage] = [:]
+    @ObservationIgnored private var processIcons: [String: NSImage] = [:]
     private var statusTickCounter: Int = 0
     private var fastTelemetryTimer: Timer? = nil
     private var lastNetRxBytes: UInt64 = 0
@@ -364,11 +364,12 @@ final class AppState {
     }
 
     func revealProcessInFinder(pid: Int) {
-        if let app = NSRunningApplication(processIdentifier: pid_t(pid)), let url = app.bundleURL {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
+        guard pid > 0, let validPid = pid_t(exactly: pid) else { return }
+        if let app = NSRunningApplication(processIdentifier: validPid), let url = app.bundleURL {
+            revealProcessInFinder(executablePath: url.path)
             return
         }
-        if let path = StatusService.executablePath(pid: Int32(pid)) {
+        if let path = StatusService.executablePath(pid: validPid) {
             revealProcessInFinder(executablePath: path)
         }
     }
@@ -1051,10 +1052,14 @@ final class AppState {
         if shouldPollProcesses {
             Task {
                 let res = await StatusService.fetchRichTopProcesses(limit: 300)
+                let liveKeys = Set(res.processes.map { "\($0.pid ?? 0)|\($0.name ?? "")" })
+                self.processIcons = self.processIcons.filter { liveKeys.contains($0.key) }
                 for p in res.processes.prefix(35) {
                     let pid = p.pid ?? 0
-                    if pid > 0 && self.processIcons[pid] == nil {
-                        self.processIcons[pid] = StatusService.iconForProcess(pid: pid, name: p.name ?? "")
+                    let name = p.name ?? ""
+                    let key = "\(pid)|\(name)"
+                    if pid > 0 && self.processIcons[key] == nil {
+                        self.processIcons[key] = StatusService.iconForProcess(pid: pid, name: name)
                     }
                 }
                 self.groupedProcessCount = res.totalGrouped
@@ -1117,10 +1122,12 @@ final class AppState {
 
     func iconForProcessRow(_ proc: ProcessMetric) -> NSImage {
         let pid = proc.pid ?? 0
-        if pid > 0, let cached = processIcons[pid] { return cached }
-        let resolved = StatusService.iconForProcess(pid: pid, name: proc.name ?? "")
+        let name = proc.name ?? ""
+        let key = "\(pid)|\(name)"
+        if pid > 0, let cached = processIcons[key] { return cached }
+        let resolved = StatusService.iconForProcess(pid: pid, name: name)
         if pid > 0 {
-            processIcons[pid] = resolved
+            processIcons[key] = resolved
         }
         return resolved
     }
