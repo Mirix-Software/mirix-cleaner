@@ -1,26 +1,32 @@
 import Foundation
 import CoreGraphics
 
+struct AnalyzeFolderResult: Sendable {
+    let entries: [AnalyzeEntry]
+    let largeFiles: [AnalyzeEntry]
+    let totalSize: Int64
+}
+
 final class AnalyzeService: @unchecked Sendable {
-    /// Whole Disk view: builds root sidebar items (`Users/<me>`, `Library`, `Applications`, `opt/homebrew`, `tmp`)
-    /// AND expanded treemap entries (expanding Home's top folders like `~/Library`, `~/.t3`, etc. so Whole Disk
-    /// never collapses into a single giant `Users` rectangle).
-    func analyzeWholeDisk() async -> (sidebarEntries: [AnalyzeEntry], treemapEntries: [AnalyzeEntry]) {
+    /// Whole Disk view powered by `mo analyze --json` (overview + Home Go scan + `/opt/homebrew`),
+    /// returning root sidebar items, expanded treemap entries, and Mole's top largest files in one pass.
+    func analyzeWholeDisk() async -> (sidebarEntries: [AnalyzeEntry], treemapEntries: [AnalyzeEntry], largeFiles: [AnalyzeEntry]) {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        // Scan Home + key system roots in parallel without double-scanning /Users or walking /System
-        async let homeEntriesTask = analyze(path: home)
-        async let appsSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/Applications") }.value
-        async let libSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/Library") }.value
-        async let brewSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/opt/homebrew") }.value
-        async let tmpSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/tmp") }.value
+        let fm = FileManager.default
 
-        let homeEntries = await homeEntriesTask
-        let appsSize = await appsSizeTask
-        let libSize = await libSizeTask
-        let brewSize = await brewSizeTask
-        let tmpSize = await tmpSizeTask
+        async let overviewTask = runMoAnalyzePayload(path: nil)
+        async let homeResultTask = analyzeFolder(path: home)
+        async let brewResultTask: AnalyzePayload? = fm.fileExists(atPath: "/opt/homebrew")
+            ? runMoAnalyzePayload(path: "/opt/homebrew")
+            : nil
 
-        let homeTotal = homeEntries.reduce(0) { $0 + $1.size }
+        let overview = await overviewTask
+        let homeResult = await homeResultTask
+        let brewPayload = await brewResultTask
+
+        let homeTotal = homeResult.totalSize > 0
+            ? homeResult.totalSize
+            : homeResult.entries.reduce(0) { $0 + $1.size }
         let userName = (home as NSString).lastPathComponent
         let shortHomeName = userName.count > 9
             ? "Users/...\(userName.suffix(6))"
@@ -30,19 +36,39 @@ final class AnalyzeService: @unchecked Sendable {
         if homeTotal > 0 {
             sidebar.append(AnalyzeEntry(scanStatus: "complete", name: shortHomeName, path: home, size: homeTotal, isDir: true))
         }
-        let extraRoots: [(String, String, Int64)] = [
-            ("Library", "/Library", libSize),
-            ("Applications", "/Applications", appsSize),
-            ("opt/homebrew", "/opt/homebrew", brewSize),
-            ("tmp", "/tmp", tmpSize)
-        ]
+
+        // Pull /Library and /Applications from `mo analyze --json` overview (never duplicating Home or User Library).
+        var extraRoots: [(String, String, Int64)] = []
+        if let overviewEntries = overview?.entries {
+            for entry in overviewEntries where entry.insight != true {
+                if entry.path == "/Library" {
+                    extraRoots.append(("Library", "/Library", entry.size))
+                } else if entry.path == "/Applications" {
+                    extraRoots.append(("Applications", "/Applications", entry.size))
+                }
+            }
+        } else {
+            // Native fallback only when `mo` is unavailable
+            async let appsSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/Applications") }.value
+            async let libSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/Library") }.value
+            extraRoots.append(("Library", "/Library", await libSizeTask))
+            extraRoots.append(("Applications", "/Applications", await appsSizeTask))
+        }
+
+        if let brewSize = brewPayload?.totalSize ?? brewPayload?.entries?.reduce(0, { $0 + $1.size }), brewSize > 0 {
+            extraRoots.append(("opt/homebrew", "/opt/homebrew", brewSize))
+        } else if fm.fileExists(atPath: "/opt/homebrew") {
+            let brewSize = await Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/opt/homebrew") }.value
+            extraRoots.append(("opt/homebrew", "/opt/homebrew", brewSize))
+        }
+
         for (label, path, sz) in extraRoots where sz > 50_000_000 {
             sidebar.append(AnalyzeEntry(scanStatus: "complete", name: label, path: path, size: sz, isDir: true))
         }
         sidebar.sort { $0.size > $1.size }
 
-        // Expanded treemap: prefix Home children with `~/` + include non-Users top folders
-        var treemap: [AnalyzeEntry] = homeEntries.map {
+        // Expanded treemap: prefix Home children with `~/` + include major non-Home roots
+        var treemap: [AnalyzeEntry] = homeResult.entries.map {
             AnalyzeEntry(scanStatus: $0.scanStatus, name: "~/\($0.name)", path: $0.path, size: $0.size, isDir: $0.isDir)
         }
         for (label, path, sz) in extraRoots where sz > 1_000_000_000 {
@@ -50,13 +76,7 @@ final class AnalyzeService: @unchecked Sendable {
         }
         treemap.sort { $0.size > $1.size }
 
-        return (sidebar, treemap)
-    }
-
-    func scanLargestFiles(in path: String, limit: Int = 30) async -> [AnalyzeEntry] {
-        await Task.detached(priority: .utility) {
-            Self.collectLargestFilesSync(in: path, limit: limit)
-        }.value
+        return (sidebar, treemap, homeResult.largeFiles)
     }
 
     private static func collectLargestFilesSync(in path: String, limit: Int) -> [AnalyzeEntry] {
@@ -94,24 +114,22 @@ final class AnalyzeService: @unchecked Sendable {
         return Array(top.sorted { $0.size > $1.size }.prefix(limit))
     }
 
-    func analyze(path: String) async -> [AnalyzeEntry] {
-        // Prefer open-source `mo analyze --json` (fast Go parallel disk scanner)
-        if let mo = ShellRunner.moPath {
-            let res = await ShellRunner.run(
-                executable: mo,
-                arguments: ["analyze", "--json", path],
-                timeoutSeconds: 60
-            )
-            if res.exitCode == 0, let data = res.stdout.data(using: .utf8) {
-                if let payload = try? JSONDecoder().decode(AnalyzePayload.self, from: data),
-                   let entries = payload.entries, !entries.isEmpty {
-                    return entries.filter { $0.size > 0 }.sorted { $0.size > $1.size }
-                }
-            }
+    /// Scans a directory via bundled `mo analyze --json <path>` (Go parallel scanner), returning both
+    /// folder entries and top largest files from a single pass.
+    func analyzeFolder(path: String) async -> AnalyzeFolderResult {
+        if let payload = await runMoAnalyzePayload(path: path),
+           let rawEntries = payload.entries, !rawEntries.isEmpty {
+            let entries = rawEntries.filter { $0.size > 0 }.sorted { $0.size > $1.size }
+            let largeFiles: [AnalyzeEntry] = (payload.largeFiles ?? [])
+                .filter { $0.size > 0 }
+                .sorted { $0.size > $1.size }
+                .map { AnalyzeEntry(scanStatus: "complete", name: $0.name, path: $0.path, size: $0.size, isDir: false) }
+            let total = payload.totalSize ?? entries.reduce(0) { $0 + $1.size }
+            return AnalyzeFolderResult(entries: entries, largeFiles: largeFiles, totalSize: total)
         }
 
-        // Fast native Swift fallback
-        return await Task.detached(priority: .userInitiated) {
+        // Fast native Swift fallback only when `mo` is unavailable
+        let fallbackEntries: [AnalyzeEntry] = await Task.detached(priority: .utility) {
             let fm = FileManager.default
             guard let names = try? fm.contentsOfDirectory(atPath: path) else { return [] }
             var entries: [AnalyzeEntry] = []
@@ -132,6 +150,29 @@ final class AnalyzeService: @unchecked Sendable {
             }
             return entries.sorted { $0.size > $1.size }
         }.value
+        let fallbackLarge = await Task.detached(priority: .utility) {
+            Self.collectLargestFilesSync(in: path, limit: 30)
+        }.value
+        return AnalyzeFolderResult(
+            entries: fallbackEntries,
+            largeFiles: fallbackLarge,
+            totalSize: fallbackEntries.reduce(0) { $0 + $1.size }
+        )
+    }
+
+    private func runMoAnalyzePayload(path: String?) async -> AnalyzePayload? {
+        guard let mo = ShellRunner.moPath else { return nil }
+        var args = ["analyze", "--json"]
+        if let path {
+            args.append(path)
+        }
+        let res = await ShellRunner.run(
+            executable: mo,
+            arguments: args,
+            timeoutSeconds: 60
+        )
+        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(AnalyzePayload.self, from: data)
     }
 
     func diskCapacity() -> (used: Int64, total: Int64) {

@@ -226,7 +226,7 @@ struct SettingsModalView: View {
             }
             rowDivider
 
-            settingRow(title: "Cache removal", subtitle: "Clean caches only, app removal still uses Trash") {
+            settingRow(title: "Cache removal", subtitle: "Move to Trash removes selected items safely; Delete permanently runs full Mole CLI cleanup") {
                 styledCapsuleMenu(title: state.moveCachesToTrash ? "Move to Trash" : "Delete permanently") {
                     Button("Move to Trash") { state.moveCachesToTrash = true }
                     Button("Delete permanently") { state.moveCachesToTrash = false }

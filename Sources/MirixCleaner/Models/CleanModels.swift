@@ -15,6 +15,7 @@ struct CleanItem: Identifiable, Hashable, Sendable {
     let path: String
     let sizeBytes: Int64
     let detail: String
+    let isMoleManaged: Bool
     var isSelected: Bool
 
     init(
@@ -23,6 +24,7 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         path: String,
         sizeBytes: Int64,
         detail: String = "",
+        isMoleManaged: Bool = false,
         isSelected: Bool = true
     ) {
         self.id = id
@@ -30,6 +32,7 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         self.path = path
         self.sizeBytes = sizeBytes
         self.detail = detail
+        self.isMoleManaged = isMoleManaged
         self.isSelected = isSelected
     }
 }

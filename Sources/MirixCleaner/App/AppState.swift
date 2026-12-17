@@ -96,7 +96,8 @@ final class AppState {
     var startupItems: [StartupItem] = []
     var isLoadingStartup: Bool = false
     var appIconCache: [String: NSImage] = [:]
-    var appsNotice: String? = nil
+    var appsNotice: AppNotice? = nil
+    private var leftoverScanTasks: [String: Task<Void, Never>] = [:]
 
     // Optimize module
     var optimizePhase: OptimizePhase = .idle
@@ -114,7 +115,7 @@ final class AppState {
     var analyzeIsLoading: Bool = false
     var analyzeDiskUsed: Int64 = 0
     var analyzeDiskTotal: Int64 = 0
-    private var analyzeCache: [String: (sidebar: [AnalyzeEntry], treemap: [AnalyzeEntry])] = [:]
+    private var analyzeCache: [String: (sidebar: [AnalyzeEntry], treemap: [AnalyzeEntry], largeFiles: [AnalyzeEntry])] = [:]
     private var analyzeTask: Task<Void, Never>? = nil
     private var analyzeInFlightPath: String? = nil
 
@@ -327,6 +328,12 @@ final class AppState {
         menuBarTimer = nil
         fastTelemetryTimer?.invalidate()
         fastTelemetryTimer = nil
+        analyzeTask?.cancel()
+        analyzeTask = nil
+        for (_, task) in leftoverScanTasks {
+            task.cancel()
+        }
+        leftoverScanTasks.removeAll()
         statusService.stopStreaming()
         optimizeService.cleanup()
         cleanScreenController.dismiss()
@@ -470,6 +477,8 @@ final class AppState {
     }
 
     func startCleanScan() async {
+        if case .scanning = cleanPhase { return }
+        if case .cleaning = cleanPhase { return }
         cleanPhase = .scanning(currentCategory: "Scanning caches...", bytesFound: 0, itemsFound: 0)
         let results = await cleanService.scanAllCategories { [weak self] category, bytes, count in
             Task { @MainActor [weak self] in
@@ -503,15 +512,21 @@ final class AppState {
     }
 
     func runCleanSelected() async {
-        let selected: [(name: String, path: String, sizeBytes: Int64)] = cleanCategories.flatMap { cat in
-            cat.items.filter(\.isSelected).map { ($0.name, $0.path, $0.sizeBytes) }
-        }
+        if case .cleaning = cleanPhase { return }
+        if case .scanning = cleanPhase { return }
+        let selected = cleanCategories.flatMap { $0.items.filter(\.isSelected) }
         guard !selected.isEmpty else { return }
 
-        cleanPhase = .cleaning(currentItem: selected[0].name, progress: 0)
-        let result = await cleanService.cleanPaths(selected, moveToTrash: moveCachesToTrash) { [weak self] name, progress in
+        cleanPhase = .cleaning(currentItem: moveCachesToTrash ? selected[0].name : "Starting Mole cleaner...", progress: 0)
+        let result = await cleanService.executeClean(
+            categories: cleanCategories,
+            moveToTrash: moveCachesToTrash
+        ) { [weak self] name, progress in
             Task { @MainActor [weak self] in
-                self?.cleanPhase = .cleaning(currentItem: name, progress: progress)
+                guard let self else { return }
+                if case .cleaning = self.cleanPhase {
+                    self.cleanPhase = .cleaning(currentItem: name, progress: progress)
+                }
             }
         }
 
@@ -522,7 +537,9 @@ final class AppState {
         }
         cleanCategories.removeAll { $0.items.isEmpty }
 
-        recordCleaned(bytes: result.freedBytes)
+        if result.freedBytes > 0 {
+            recordCleaned(bytes: result.freedBytes)
+        }
         cleanPhase = .completed(freedBytes: result.freedBytes, removedItems: result.removedCount)
     }
 
@@ -631,6 +648,20 @@ final class AppState {
         selectedApps.reduce(0) { $0 + $1.selectedRemovalBytes }
     }
 
+    var selectedAppsMoreToReviewPersonalBytes: Int64 {
+        selectedApps.reduce(0) { sum, app in
+            sum + app.leftovers
+                .filter { $0.moleSection == .personalKept && !$0.isSelected }
+                .reduce(0) { $0 + $1.sizeBytes }
+        }
+    }
+
+    var selectedAppsHasUnselectedPersonalData: Bool {
+        selectedApps.contains { app in
+            app.leftovers.contains { $0.moleSection == .personalKept && !$0.isSelected }
+        }
+    }
+
     func loadAppsIfNeeded() {
         if installedApps.isEmpty && !isLoadingApps {
             Task { await refreshApps() }
@@ -638,13 +669,18 @@ final class AppState {
     }
 
     func refreshApps() async {
+        guard !isLoadingApps, !isRemovingApps else { return }
         isLoadingApps = true
+        defer { isLoadingApps = false }
+        for (_, task) in leftoverScanTasks {
+            task.cancel()
+        }
+        leftoverScanTasks.removeAll()
         let apps = await appsService.scanInstalledApps()
         for app in apps where appIconCache[app.path] == nil {
             appIconCache[app.path] = NSWorkspace.shared.icon(forFile: app.path)
         }
         installedApps = apps
-        isLoadingApps = false
     }
 
     func icon(forAppPath path: String) -> NSImage {
@@ -654,66 +690,139 @@ final class AppState {
         return img
     }
 
+    func ensureLeftoversScanned(for appID: String) async {
+        guard let idx = installedApps.firstIndex(where: { $0.id == appID }) else { return }
+        if installedApps[idx].leftoversScanned { return }
+        if let existing = leftoverScanTasks[appID] {
+            await existing.value
+            return
+        }
+        let app = installedApps[idx]
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let scan = await self.appsService.scanLeftovers(for: app)
+            guard !Task.isCancelled else { return }
+            if let i = self.installedApps.firstIndex(where: { $0.id == appID }) {
+                self.installedApps[i].leftovers = scan.items
+                self.installedApps[i].moleVerifiedTarget = scan.verifiedTarget
+                self.installedApps[i].leftoversScanned = true
+            }
+            self.leftoverScanTasks.removeValue(forKey: appID)
+        }
+        leftoverScanTasks[appID] = task
+        await task.value
+    }
+
     func toggleAppExpanded(_ appID: String) {
         guard let idx = installedApps.firstIndex(where: { $0.id == appID }) else { return }
         installedApps[idx].isExpanded.toggle()
         if installedApps[idx].isExpanded && !installedApps[idx].leftoversScanned {
-            let app = installedApps[idx]
-            Task {
-                let leftovers = await self.appsService.scanLeftovers(for: app)
-                if let i = self.installedApps.firstIndex(where: { $0.id == appID }) {
-                    self.installedApps[i].leftovers = leftovers
-                    self.installedApps[i].leftoversScanned = true
-                }
-            }
+            Task { await ensureLeftoversScanned(for: appID) }
         }
     }
 
     func toggleAppSelected(_ appID: String) {
+        guard !isRemovingApps else { return }
         guard let idx = installedApps.firstIndex(where: { $0.id == appID }) else { return }
         installedApps[idx].isSelected.toggle()
         if installedApps[idx].isSelected && !installedApps[idx].leftoversScanned {
-            let app = installedApps[idx]
-            Task {
-                let leftovers = await self.appsService.scanLeftovers(for: app)
-                if let i = self.installedApps.firstIndex(where: { $0.id == appID }) {
-                    self.installedApps[i].leftovers = leftovers
-                    self.installedApps[i].leftoversScanned = true
-                }
-            }
+            Task { await ensureLeftoversScanned(for: appID) }
         }
     }
 
     func toggleAppLeftover(appID: String, leftoverID: UUID) {
+        guard !isRemovingApps else { return }
         guard let aIdx = installedApps.firstIndex(where: { $0.id == appID }),
               let lIdx = installedApps[aIdx].leftovers.firstIndex(where: { $0.id == leftoverID }) else { return }
+        let item = installedApps[aIdx].leftovers[lIdx]
+        if item.moleSection.isReviewOnly { return }
         installedApps[aIdx].leftovers[lIdx].isSelected.toggle()
     }
 
     func selectAllUserDataForSelectedApps() {
+        guard !isRemovingApps else { return }
         for i in installedApps.indices where installedApps[i].isSelected {
-            for j in installedApps[i].leftovers.indices {
+            for j in installedApps[i].leftovers.indices where installedApps[i].leftovers[j].moleSection.isPersonalData {
                 installedApps[i].leftovers[j].isSelected = true
             }
         }
     }
 
     func clearAppSelection() {
+        guard !isRemovingApps else { return }
         for i in installedApps.indices {
             installedApps[i].isSelected = false
         }
     }
 
     func removeSelectedApps() async {
-        let targets = selectedApps
-        guard !targets.isEmpty else { return }
+        guard !isRemovingApps else { return }
+        let initialIDs = selectedApps.map(\.id)
+        guard !initialIDs.isEmpty else { return }
+        let initialIDSet = Set(initialIDs)
         isRemovingApps = true
+        appsNotice = nil
+        defer { isRemovingApps = false }
+
+        // Ensure Mole dry-run leftover discovery finishes for every originally selected app before uninstalling.
+        for appID in initialIDs {
+            await ensureLeftoversScanned(for: appID)
+        }
+
+        let targets = installedApps.filter { initialIDSet.contains($0.id) && $0.isSelected }
+        guard !targets.isEmpty else { return }
+
         let res = await appsService.uninstallApps(targets)
-        let removedIDs = Set(targets.map(\.id))
-        installedApps.removeAll { removedIDs.contains($0.id) && !FileManager.default.fileExists(atPath: $0.path) }
-        recordUninstalled(count: res.removedCount, freedBytes: res.freedBytes)
-        isRemovingApps = false
-        appsNotice = "Moved \(res.removedCount) app(s) and \(ByteFormatter.format(res.freedBytes)) to Trash"
+        let targetIDs = Set(targets.map(\.id))
+        installedApps.removeAll { targetIDs.contains($0.id) && !FileManager.default.fileExists(atPath: $0.path) }
+        // Prune removed leftover rows from any remaining apps (e.g. when user unchecked the .app itself).
+        for idx in installedApps.indices where targetIDs.contains(installedApps[idx].id) {
+            installedApps[idx].leftovers.removeAll {
+                $0.kind != .application && !FileManager.default.fileExists(atPath: $0.path)
+            }
+        }
+
+        if res.removedCount > 0 || res.freedBytes > 0 {
+            recordUninstalled(count: res.removedCount, freedBytes: res.freedBytes)
+        }
+
+        if res.cancelled {
+            if res.removedCount > 0 {
+                appsNotice = AppNotice(
+                    message: "Moved \(res.removedCount) app(s) and \(ByteFormatter.format(res.freedBytes)) to Trash before cancellation",
+                    severity: .warning
+                )
+            } else {
+                appsNotice = AppNotice(message: "Uninstall cancelled", severity: .warning)
+            }
+        } else if !res.failedApps.isEmpty {
+            let first = res.failedApps[0]
+            let moreSuffix = res.failedApps.count > 1 ? " (+\(res.failedApps.count - 1) more)" : ""
+            if res.removedCount > 0 {
+                appsNotice = AppNotice(
+                    message: "Removed \(res.removedCount) app(s) (\(ByteFormatter.format(res.freedBytes))); \(first.name): \(first.reason)\(moreSuffix)",
+                    severity: .warning
+                )
+            } else {
+                appsNotice = AppNotice(
+                    message: "Failed to uninstall \(first.name): \(first.reason)\(moreSuffix)",
+                    severity: .error
+                )
+            }
+        } else if res.removedCount > 0 {
+            let viaLabel = res.usedMole ? " via Mole" : ""
+            appsNotice = AppNotice(
+                message: "Moved \(res.removedCount) app(s) and \(ByteFormatter.format(res.freedBytes)) to Trash\(viaLabel)",
+                severity: .success
+            )
+        } else if res.freedBytes > 0 {
+            appsNotice = AppNotice(
+                message: "Moved \(ByteFormatter.format(res.freedBytes)) of app leftovers to Trash",
+                severity: .success
+            )
+        } else {
+            appsNotice = AppNotice(message: "No files were removed", severity: .warning)
+        }
     }
 
     func loadUpdatesIfNeeded() {
@@ -767,10 +876,14 @@ final class AppState {
     }
 
     func runOptimize() async {
+        if case .running = optimizePhase { return }
         optimizePhase = .running(currentTask: "Running Mole optimizer...", completed: 0, total: 19)
         let result = await optimizeService.runMoOptimize(dryRun: false) { [weak self] section, step in
             Task { @MainActor [weak self] in
-                self?.optimizePhase = .running(currentTask: section, completed: min(step, 19), total: 19)
+                guard let self else { return }
+                if case .running = self.optimizePhase {
+                    self.optimizePhase = .running(currentTask: section, completed: min(step, 19), total: 19)
+                }
             }
         }
         optimizeTasks = result.tasks
@@ -823,8 +936,12 @@ final class AppState {
         analyzeDiskTotal = cap.total
 
         if !forceRefresh, let cached = analyzeCache[path] {
+            analyzeTask?.cancel()
+            analyzeTask = nil
+            analyzeInFlightPath = nil
             analyzeEntries = cached.sidebar
             analyzeTreemapEntries = cached.treemap
+            analyzeLargestFiles = cached.largeFiles
             analyzeIsLoading = false
             return
         }
@@ -840,30 +957,28 @@ final class AppState {
         let task = Task {
             let sidebar: [AnalyzeEntry]
             let treemap: [AnalyzeEntry]
+            let largest: [AnalyzeEntry]
             if path == "/" {
                 let res = await analyzeService.analyzeWholeDisk()
                 sidebar = res.sidebarEntries
                 treemap = res.treemapEntries
+                largest = res.largeFiles
             } else {
-                let list = await analyzeService.analyze(path: path)
-                sidebar = list
-                treemap = list
+                let res = await analyzeService.analyzeFolder(path: path)
+                sidebar = res.entries
+                treemap = res.entries
+                largest = res.largeFiles
             }
             guard !Task.isCancelled else { return }
-            self.analyzeCache[path] = (sidebar, treemap)
+            self.analyzeCache[path] = (sidebar, treemap, largest)
             if self.analyzeCurrentPath == path {
                 self.analyzeEntries = sidebar
                 self.analyzeTreemapEntries = treemap
+                self.analyzeLargestFiles = largest
             }
             if self.analyzeInFlightPath == path {
                 self.analyzeInFlightPath = nil
                 self.analyzeIsLoading = false
-            }
-
-            // Refresh largest files in background for the sidebar toggle
-            let largest = await analyzeService.scanLargestFiles(in: path)
-            if !Task.isCancelled && self.analyzeCurrentPath == path {
-                self.analyzeLargestFiles = largest
             }
         }
         analyzeTask = task
@@ -877,7 +992,7 @@ final class AppState {
             analyzeTreemapEntries.removeAll { $0.path == entry.path }
             analyzeLargestFiles.removeAll { $0.path == entry.path }
             analyzeSelectedPaths.remove(entry.path)
-            analyzeCache[analyzeCurrentPath] = (analyzeEntries, analyzeTreemapEntries)
+            analyzeCache[analyzeCurrentPath] = (analyzeEntries, analyzeTreemapEntries, analyzeLargestFiles)
             recordCleaned(bytes: entry.size)
         }
     }

@@ -17,21 +17,62 @@ enum AppSortOrder: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum AppNoticeSeverity: Sendable {
+    case success
+    case warning
+    case error
+}
+
+struct AppNotice: Sendable {
+    let message: String
+    let severity: AppNoticeSeverity
+}
+
+enum MoleUninstallSection: String, Hashable, Sendable {
+    case autoRemove
+    case systemAuto
+    case personalDefaultRemove
+    case personalKept
+    case reviewOnly
+
+    var isMoreToReview: Bool {
+        self == .personalKept
+    }
+
+    var isReviewOnly: Bool {
+        self == .reviewOnly
+    }
+
+    var isPersonalData: Bool {
+        self == .personalDefaultRemove || self == .personalKept
+    }
+
+    var isMandatoryUnderMole: Bool {
+        self == .autoRemove || self == .systemAuto
+    }
+}
+
 enum LeftoverKind: String, Sendable {
     case application = "Application"
     case tempCache = "Temporary Cache"
     case cache = "App Cache"
     case httpStorage = "HTTP Storage"
+    case cookies = "Cookies"
     case sharedFileList = "Shared File List"
     case electronCache = "Electron Cache"
     case preferences = "Preferences"
     case appSupport = "Application Support"
     case container = "Container"
     case groupContainer = "Group Container"
+    case appScripts = "App Scripts"
     case savedState = "Saved State"
     case webKit = "WebKit Data"
     case logs = "Logs"
+    case diagnostics = "Diagnostic Report"
     case launchAgent = "Launch Agent"
+    case receipts = "Install Receipt"
+    case systemData = "System Data"
+    case reviewOnly = "Review Only"
 
     var isUserData: Bool {
         switch self {
@@ -49,6 +90,7 @@ struct AppLeftoverItem: Identifiable, Hashable, Sendable {
     let path: String
     let displayPath: String
     let sizeBytes: Int64
+    let moleSection: MoleUninstallSection
     var isSelected: Bool
 
     init(
@@ -57,6 +99,7 @@ struct AppLeftoverItem: Identifiable, Hashable, Sendable {
         path: String,
         displayPath: String,
         sizeBytes: Int64,
+        moleSection: MoleUninstallSection = .autoRemove,
         isSelected: Bool
     ) {
         self.id = id
@@ -64,6 +107,7 @@ struct AppLeftoverItem: Identifiable, Hashable, Sendable {
         self.path = path
         self.displayPath = displayPath
         self.sizeBytes = sizeBytes
+        self.moleSection = moleSection
         self.isSelected = isSelected
     }
 }
@@ -82,17 +126,23 @@ struct InstalledApp: Identifiable, Sendable {
     let isMenuBarApp: Bool
     let isHomebrewCask: Bool
     let isAppStore: Bool
+    let moUninstallName: String?
+    var moleVerifiedTarget: String? = nil
     var leftovers: [AppLeftoverItem]
     var leftoversScanned: Bool = false
     var isSelected: Bool = false
     var isExpanded: Bool = false
 
     var readyToRemoveItems: [AppLeftoverItem] {
-        leftovers.filter { !$0.kind.isUserData }
+        leftovers.filter { !$0.moleSection.isMoreToReview && !$0.moleSection.isReviewOnly }
     }
 
     var moreToReviewItems: [AppLeftoverItem] {
-        leftovers.filter { $0.kind.isUserData }
+        leftovers.filter { $0.moleSection.isMoreToReview }
+    }
+
+    var reviewOnlyItems: [AppLeftoverItem] {
+        leftovers.filter { $0.moleSection.isReviewOnly }
     }
 
     var selectedRemovalBytes: Int64 {
