@@ -44,6 +44,12 @@ enum ShellRunner {
     /// comma-decimal locale that would break numeric column parsing.
     static func subprocessEnvironment(extra: [String: String]? = nil) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
+        if env["HOME"]?.isEmpty ?? true {
+            env["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+        }
+        if env["USER"]?.isEmpty ?? true {
+            env["USER"] = NSUserName()
+        }
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["NO_COLOR"] = "1"
         env["LANG"] = "en_US.UTF-8"
@@ -61,58 +67,171 @@ enum ShellRunner {
         environment: [String: String]? = nil,
         timeoutSeconds: Double = 45
     ) async -> ShellResult {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executable)
-                process.arguments = arguments
-                process.environment = subprocessEnvironment(extra: environment)
+        final class ProcessBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var process: Process?
+            private var cancelled = false
 
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                process.standardOutput = outPipe
-                process.standardError = errPipe
-
-                let lock = NSLock()
-                var resumed = false
-                let finish: (ShellResult) -> Void = { result in
-                    lock.lock()
-                    defer { lock.unlock() }
-                    guard !resumed else { return }
-                    resumed = true
-                    continuation.resume(returning: result)
+            func attach(_ proc: Process) -> Bool {
+                lock.withLock {
+                    if cancelled { return false }
+                    process = proc
+                    return true
                 }
+            }
 
-                let timer = DispatchSource.makeTimerSource(queue: .global())
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler {
-                    if process.isRunning {
-                        process.terminate()
-                    }
-                    finish(ShellResult(stdout: "", stderr: "Timed out", exitCode: -1))
+            func cancel() {
+                let proc: Process? = lock.withLock {
+                    cancelled = true
+                    return process
                 }
-                timer.resume()
-
-                do {
-                    try process.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    timer.cancel()
-                    // Replace ill-formed byte sequences instead of returning nil so a single truncated multi-byte column
-                    // (e.g. lsof's 9-byte COMMAND field) never discards the entire stdout/stderr buffer.
-                    let stdout = String(decoding: outData, as: UTF8.self)
-                    let stderr = String(decoding: errData, as: UTF8.self)
-                    finish(ShellResult(stdout: stdout, stderr: stderr, exitCode: process.terminationStatus))
-                } catch {
-                    timer.cancel()
-                    finish(ShellResult(stdout: "", stderr: error.localizedDescription, exitCode: -1))
+                if let proc, proc.isRunning {
+                    proc.terminate()
                 }
             }
         }
+
+        let box = ProcessBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: executable)
+                    process.arguments = arguments
+                    process.environment = subprocessEnvironment(extra: environment)
+
+                    guard box.attach(process) else {
+                        continuation.resume(returning: ShellResult(stdout: "", stderr: "Cancelled", exitCode: -1))
+                        return
+                    }
+
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    process.standardInput = FileHandle.nullDevice
+                    process.standardOutput = outPipe
+                    process.standardError = errPipe
+
+                    let lock = NSLock()
+                    var resumed = false
+                    let finish: (ShellResult) -> Void = { result in
+                        lock.lock()
+                        defer { lock.unlock() }
+                        guard !resumed else { return }
+                        resumed = true
+                        continuation.resume(returning: result)
+                    }
+
+                    let timer = DispatchSource.makeTimerSource(queue: .global())
+                    timer.schedule(deadline: .now() + timeoutSeconds)
+                    timer.setEventHandler {
+                        if process.isRunning {
+                            process.terminate()
+                        }
+                        finish(ShellResult(stdout: "", stderr: "Timed out", exitCode: -1))
+                    }
+                    timer.resume()
+
+                    do {
+                        try process.run()
+                        // Drain stdout and stderr concurrently before waitUntilExit to prevent 64 KB pipe deadlocks.
+                        let group = DispatchGroup()
+                        var outData = Data()
+                        var errData = Data()
+                        group.enter()
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                            group.leave()
+                        }
+                        group.enter()
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                            group.leave()
+                        }
+                        group.wait()
+                        process.waitUntilExit()
+                        timer.cancel()
+                        // Replace ill-formed byte sequences instead of returning nil so a single truncated multi-byte column
+                        // (e.g. lsof's 9-byte COMMAND field) never discards the entire stdout/stderr buffer.
+                        let stdout = String(decoding: outData, as: UTF8.self)
+                        let stderr = String(decoding: errData, as: UTF8.self)
+                        finish(ShellResult(stdout: stdout, stderr: stderr, exitCode: process.terminationStatus))
+                    } catch {
+                        timer.cancel()
+                        finish(ShellResult(stdout: "", stderr: error.localizedDescription, exitCode: -1))
+                    }
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    /// Strips ANSI CSI and OSC escape sequences (including Mole's OSC 7501 status frames).
+    static func stripANSI(_ raw: String) -> String {
+        let withoutOSC = raw.replacingOccurrences(
+            of: #"\u{001B}\][^\u{0007}\u{001B}]*(?:\u{0007}|\u{001B}\\)"#,
+            with: "",
+            options: .regularExpression
+        )
+        return withoutOSC.replacingOccurrences(
+            of: #"\u{001B}\[[0-9;?]*[A-Za-z]"#,
+            with: "",
+            options: .regularExpression
+        )
+    }
+
+    /// Parses decimal human byte strings (`4KB`, `149.3MB`, `9.62GB`, `1.2TB`, `12B`).
+    static func parseHumanBytesIfValid(_ raw: String) -> Int64? {
+        let s = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "+", with: "")
+        let units: [(String, Double)] = [
+            ("TB", 1_000_000_000_000),
+            ("GB", 1_000_000_000),
+            ("MB", 1_000_000),
+            ("KB", 1_000),
+            ("B", 1)
+        ]
+        for (suffix, mult) in units {
+            if s.uppercased().hasSuffix(suffix) {
+                let numStr = String(s.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                if let val = Double(numStr), val >= 0 {
+                    return Int64(val * mult)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Rejects path traversal components and critical root/user directories before any removal or dry-run acceptance.
+    static func isSafeRemovalPath(_ path: String) -> Bool {
+        guard path.hasPrefix("/"), !path.contains("\0") else { return false }
+        let rawComponents = path.split(separator: "/")
+        if rawComponents.contains("..") || rawComponents.contains(".") {
+            return false
+        }
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let home = URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.path).standardizedFileURL.path
+        let protectedRoots: Set<String> = [
+            "/", "/System", "/Applications", "/Library", "/Users",
+            "/usr", "/bin", "/sbin", "/var", "/private", "/private/var", "/etc", "/tmp", "/private/tmp",
+            home,
+            "\(home)/Library",
+            "\(home)/Library/Application Support",
+            "\(home)/Library/Caches",
+            "\(home)/Library/Preferences",
+            "\(home)/Library/Containers",
+            "\(home)/Library/Group Containers",
+            "\(home)/Library/LaunchAgents",
+            "\(home)/Desktop",
+            "\(home)/Documents",
+            "\(home)/Downloads",
+            "\(home)/Applications",
+            "\(home)/.Trash"
+        ]
+        return !protectedRoots.contains(normalized)
     }
 
     static func removeItem(atPath path: String, moveToTrash: Bool) -> Bool {
+        guard isSafeRemovalPath(path) else { return false }
         let fm = FileManager.default
         guard fm.fileExists(atPath: path) else { return false }
         let url = URL(fileURLWithPath: path)

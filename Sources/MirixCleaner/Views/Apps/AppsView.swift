@@ -14,12 +14,20 @@ struct AppsView: View {
                 .padding(.bottom, 14)
 
             if let notice = state.appsNotice {
+                let (iconName, iconColor): (String, Color) = {
+                    switch notice.severity {
+                    case .success: return ("checkmark.circle.fill", AppTheme.emerald)
+                    case .warning: return ("exclamationmark.triangle.fill", Color(hex: 0xD59B5E))
+                    case .error: return ("xmark.circle.fill", Color(hex: 0xE06C75))
+                    }
+                }()
                 HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(AppTheme.emerald)
-                    Text(notice)
+                    Image(systemName: iconName)
+                        .foregroundStyle(iconColor)
+                    Text(notice.message)
                         .font(.system(size: 12))
                         .foregroundStyle(Color.white.opacity(0.88))
+                        .lineLimit(2)
                     Spacer()
                     Button {
                         state.appsNotice = nil
@@ -29,6 +37,7 @@ struct AppsView: View {
                             .foregroundStyle(Color.white.opacity(0.5))
                     }
                     .buttonStyle(.plain)
+                    .handCursor()
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -107,6 +116,8 @@ struct AppsView: View {
             }
             .buttonStyle(.plain)
             .handCursor()
+            .disabled(state.isRemovingApps)
+            .opacity(state.isRemovingApps ? 0.4 : 1)
 
             Spacer()
 
@@ -132,6 +143,7 @@ struct AppsView: View {
                                 .foregroundStyle(Color.white.opacity(0.45))
                         }
                         .buttonStyle(.plain)
+                        .handCursor()
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
@@ -220,6 +232,7 @@ struct AppsView: View {
                                 app: app,
                                 icon: state.icon(forAppPath: app.path),
                                 palette: palette,
+                                isSelectionLocked: state.isRemovingApps,
                                 onToggleExpand: { state.toggleAppExpanded(app.id) },
                                 onToggleSelect: { state.toggleAppSelected(app.id) },
                                 onToggleLeftover: { lid in state.toggleAppLeftover(appID: app.id, leftoverID: lid) }
@@ -254,6 +267,8 @@ struct AppsView: View {
                     Text(summaryLabel)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.90))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
                     Button("Clear selection") {
                         state.clearAppSelection()
@@ -261,7 +276,27 @@ struct AppsView: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(palette.linkColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .handCursor()
+                    .disabled(state.isRemovingApps)
+
+                    if state.selectedAppsHasUnselectedPersonalData {
+                        let extraBytes = state.selectedAppsMoreToReviewPersonalBytes
+                        let label = extraBytes > 0
+                            ? "Include data (+\(ByteFormatter.formatShort(extraBytes)))"
+                            : "Include all data"
+                        Button(label) {
+                            state.selectAllUserDataForSelectedApps()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.76))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .handCursor()
+                        .disabled(state.isRemovingApps)
+                    }
 
                     Spacer()
 
@@ -506,6 +541,7 @@ private struct AppRowCard: View {
     let app: InstalledApp
     let icon: NSImage
     let palette: PlanetPalette
+    let isSelectionLocked: Bool
     let onToggleExpand: () -> Void
     let onToggleSelect: () -> Void
     let onToggleLeftover: (UUID) -> Void
@@ -525,6 +561,8 @@ private struct AppRowCard: View {
                     Text(app.name)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(Color.white)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
                     HStack(spacing: 5) {
                         Text(app.version)
@@ -563,13 +601,26 @@ private struct AppRowCard: View {
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Text("Removes \(ByteFormatter.formatShort(app.selectedRemovalBytes))")
-                                .font(.system(size: 12))
-                                .foregroundStyle(Color.white.opacity(0.76))
-                            if app.moreToReviewBytes > 0 {
-                                Text("· +\(ByteFormatter.formatShort(app.moreToReviewBytes))")
+                            if !app.leftoversScanned {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.white.opacity(0.65))
+                                Text("Scanning...")
                                     .font(.system(size: 12))
-                                    .foregroundStyle(Color.white.opacity(0.52))
+                                    .foregroundStyle(Color.white.opacity(0.60))
+                            } else {
+                                Text("Removes \(ByteFormatter.formatShort(app.selectedRemovalBytes))")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Color.white.opacity(0.76))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if app.moreToReviewBytes > 0 {
+                                    Text("· +\(ByteFormatter.formatShort(app.moreToReviewBytes))")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(Color.white.opacity(0.52))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
                             }
                             Image(systemName: app.isExpanded ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 10.5, weight: .semibold))
@@ -586,12 +637,14 @@ private struct AppRowCard: View {
                     tint: palette.checkboxFill,
                     action: onToggleSelect
                 )
+                .disabled(isSelectionLocked)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .contentShape(Rectangle())
             .handCursor()
             .onTapGesture {
+                guard !isSelectionLocked else { return }
                 withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                     onToggleSelect()
                 }
@@ -609,9 +662,12 @@ private struct AppRowCard: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 12)
                     } else {
-                        leftoverSection(title: "Ready to remove", items: app.readyToRemoveItems)
+                        leftoverSection(title: "Ready to remove", items: app.readyToRemoveItems, readOnly: false)
                         if !app.moreToReviewItems.isEmpty {
-                            leftoverSection(title: "More to review (User data & settings)", items: app.moreToReviewItems)
+                            leftoverSection(title: "More to review (User data & settings)", items: app.moreToReviewItems, readOnly: false)
+                        }
+                        if !app.reviewOnlyItems.isEmpty {
+                            leftoverSection(title: "System leftovers (Review only · Reveal in Finder)", items: app.reviewOnlyItems, readOnly: true)
                         }
                     }
                 }
@@ -635,7 +691,7 @@ private struct AppRowCard: View {
     }
 
     @ViewBuilder
-    private func leftoverSection(title: String, items: [AppLeftoverItem]) -> some View {
+    private func leftoverSection(title: String, items: [AppLeftoverItem], readOnly: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
@@ -646,18 +702,27 @@ private struct AppRowCard: View {
 
             ForEach(items) { item in
                 HStack(spacing: 10) {
-                    SoftCheckbox(
-                        isChecked: item.isSelected,
-                        tint: palette.checkboxFill,
-                        size: 15
-                    ) {
-                        onToggleLeftover(item.id)
+                    if readOnly {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.white.opacity(0.42))
+                            .frame(width: 15, height: 15)
+                    } else {
+                        SoftCheckbox(
+                            isChecked: item.isSelected,
+                            tint: palette.checkboxFill,
+                            size: 15
+                        ) {
+                            onToggleLeftover(item.id)
+                        }
+                        .disabled(isSelectionLocked)
                     }
 
                     Text(item.kind.rawValue)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.86))
-                        .frame(width: 122, alignment: .leading)
+                        .lineLimit(1)
+                        .frame(width: 130, alignment: .leading)
 
                     Text(item.displayPath)
                         .font(AppTheme.monoFont(size: 11.5))
@@ -667,9 +732,23 @@ private struct AppRowCard: View {
 
                     Spacer()
 
+                    if readOnly {
+                        Button {
+                            ShellRunner.revealInFinder(path: item.path)
+                        } label: {
+                            Image(systemName: "folder")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.white.opacity(0.55))
+                        }
+                        .buttonStyle(.plain)
+                        .handCursor()
+                    }
+
                     Text(item.sizeBytes == 0 ? "Zero KB" : ByteFormatter.format(item.sizeBytes))
                         .font(AppTheme.monoFont(size: 11.5))
                         .foregroundStyle(Color.white.opacity(0.64))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 4)

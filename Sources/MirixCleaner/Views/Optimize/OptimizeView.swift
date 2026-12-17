@@ -68,7 +68,7 @@ struct OptimizeView: View {
                     .font(.system(size: 28, weight: .bold))
                     .foregroundStyle(Color.white)
 
-                Text("\(currentTask) (\(completed + 1)/\(total))")
+                Text("\(currentTask) (\(min(completed + 1, max(total, 1)))/\(max(total, 1)))")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Color.white.opacity(0.58))
 

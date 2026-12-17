@@ -38,45 +38,76 @@ final class OptimizeService: @unchecked Sendable {
                 proc.environment = ShellRunner.subprocessEnvironment(extra: ["TERM": "dumb"])
 
                 let pipe = Pipe()
+                proc.standardInput = FileHandle.nullDevice
                 proc.standardOutput = pipe
                 proc.standardError = pipe
 
                 let lock = NSLock()
+                let eofGroup = DispatchGroup()
+                eofGroup.enter()
+                var eofSignaled = false
                 var collected = Data()
                 var lineBuf = Data()
                 var stepCount = 0
 
+                let signalEOF: () -> Void = {
+                    let shouldLeave: Bool = lock.withLock {
+                        if eofSignaled { return false }
+                        eofSignaled = true
+                        return true
+                    }
+                    if shouldLeave { eofGroup.leave() }
+                }
+
+                let timer = DispatchSource.makeTimerSource(queue: .global())
+                timer.schedule(deadline: .now() + 300)
+                timer.setEventHandler {
+                    if proc.isRunning { proc.terminate() }
+                }
+                timer.resume()
+
                 pipe.fileHandleForReading.readabilityHandler = { handle in
                     let chunk = handle.availableData
-                    guard !chunk.isEmpty else { return }
+                    if chunk.isEmpty {
+                        handle.readabilityHandler = nil
+                        signalEOF()
+                        return
+                    }
+                    var sections: [(String, Int)] = []
                     lock.lock()
                     collected.append(chunk)
                     lineBuf.append(chunk)
                     while let nl = lineBuf.firstIndex(of: 0x0A) {
                         let lineData = lineBuf.subdata(in: 0..<nl)
                         lineBuf.removeSubrange(0...nl)
-                        let line = String(decoding: lineData, as: UTF8.self)
+                        let line = ShellRunner.stripANSI(String(decoding: lineData, as: UTF8.self))
                         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                         if trimmed.hasPrefix("➤ ") {
                             stepCount += 1
                             let title = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-                            onSectionStart(title, stepCount)
+                            sections.append((title, stepCount))
                         }
                     }
                     lock.unlock()
+                    for (title, step) in sections {
+                        onSectionStart(title, step)
+                    }
                 }
 
                 do {
                     try proc.run()
                     proc.waitUntilExit()
+                    eofGroup.wait()
+                    timer.cancel()
                     pipe.fileHandleForReading.readabilityHandler = nil
-                    let tail = pipe.fileHandleForReading.readDataToEndOfFile()
-                    lock.lock()
-                    collected.append(tail)
-                    let text = String(decoding: collected, as: UTF8.self)
-                    lock.unlock()
+                    let text: String = lock.withLock {
+                        ShellRunner.stripANSI(String(decoding: collected, as: UTF8.self))
+                    }
                     continuation.resume(returning: text)
                 } catch {
+                    pipe.fileHandleForReading.readabilityHandler = nil
+                    signalEOF()
+                    timer.cancel()
                     continuation.resume(returning: "")
                 }
             }
@@ -89,17 +120,20 @@ final class OptimizeService: @unchecked Sendable {
         var parsed: [OptimizeTaskItem] = []
         var currentTitle: String? = nil
         var currentLines: [String] = []
-        var hasWarning = false
+        var warningLine: String? = nil
+        var skippedLine: String? = nil
         var summaryLine = "All macOS maintenance checks completed"
 
         func flushCurrent() {
             guard let title = currentTitle else { return }
             let detail = currentLines.first ?? "Completed"
             let status: OptimizeTaskStatus
-            if detail.localizedCaseInsensitiveContains("skipped") {
+            if let warn = warningLine {
+                status = .failed(warn)
+            } else if let skipped = skippedLine {
+                status = .skipped(skipped)
+            } else if detail.localizedCaseInsensitiveContains("skipped") || detail.localizedCaseInsensitiveContains("unavailable") {
                 status = .skipped(detail)
-            } else if hasWarning {
-                status = .failed(detail)
             } else {
                 status = .succeeded(detail)
             }
@@ -115,7 +149,8 @@ final class OptimizeService: @unchecked Sendable {
             ))
             currentTitle = nil
             currentLines = []
-            hasWarning = false
+            warningLine = nil
+            skippedLine = nil
         }
 
         for raw in output.components(separatedBy: .newlines) {
@@ -133,9 +168,18 @@ final class OptimizeService: @unchecked Sendable {
             if currentTitle != nil {
                 if line.hasPrefix("○ ") || line.hasPrefix("✓ ") {
                     currentLines.append(String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+                } else if line.hasPrefix("- ") {
+                    let msg = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                    if !msg.isEmpty {
+                        currentLines.append(msg)
+                        if skippedLine == nil { skippedLine = msg }
+                    }
                 } else if line.hasPrefix("◎ ") || line.hasPrefix("⚠ ") {
-                    hasWarning = true
-                    currentLines.append(String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+                    let msg = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                    if !msg.isEmpty {
+                        currentLines.append(msg)
+                        if warningLine == nil { warningLine = msg }
+                    }
                 }
             } else {
                 if line.contains("optimizations") || line.contains("unchanged") || line.contains("applied") {
