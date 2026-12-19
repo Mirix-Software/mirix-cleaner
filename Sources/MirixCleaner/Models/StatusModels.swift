@@ -372,33 +372,6 @@ struct ProcessDetailSnapshot: Identifiable, Sendable {
     }
 }
 
-struct MoleHistoryPayload: Codable, Sendable {
-    let totalCleanedKB: Int64?
-    let totalFiles: Int?
-    let entries: [MoleHistoryEntry]?
-
-    enum CodingKeys: String, CodingKey {
-        case totalCleanedKB = "total_cleaned_kb"
-        case totalFiles = "total_files"
-        case entries
-    }
-}
-
-struct MoleHistoryEntry: Codable, Sendable, Identifiable {
-    var id: String { "\(timestamp ?? "")_\(path ?? "")" }
-    let timestamp: String?
-    let mode: String?
-    let status: String?
-    let sizeKB: Int64?
-    let path: String?
-
-    enum CodingKeys: String, CodingKey {
-        case timestamp, mode, status
-        case sizeKB = "size_kb"
-        case path
-    }
-}
-
 struct CleanHistoryStats: Sendable {
     var totalCleanedBytes: Int64 = 0
     var uninstalledCount: Int = 0

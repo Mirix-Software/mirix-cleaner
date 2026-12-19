@@ -1,14 +1,64 @@
 import SwiftUI
 import AppKit
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onTerminate: (() -> Void)?
-    @MainActor var menuBarController: MenuBarPanelController?
+    var menuBarController: MenuBarPanelController?
+    private weak var observedAppState: AppState?
+    private var windowObservers: [NSObjectProtocol] = []
 
-    @MainActor
     func setupMenuBarIfNeeded(state: AppState, onOpenMainWindow: @escaping () -> Void) {
+        observedAppState = state
+        installWindowVisibilityObserversIfNeeded()
         guard menuBarController == nil else { return }
         menuBarController = MenuBarPanelController(state: state, onOpenMainWindow: onOpenMainWindow)
+    }
+
+    private func isMainAppWindow(_ window: NSWindow) -> Bool {
+        !(window is NSPanel)
+            && window.level != .statusBar
+            && window.level != .popUpMenu
+            && !window.className.contains("StatusBar")
+            && !window.className.contains("Popover")
+            && window.canBecomeMain
+    }
+
+    private func updateMainWindowVisibility(excludingWindowID: ObjectIdentifier? = nil) {
+        guard let state = observedAppState else { return }
+        let anyVisible = NSApp.windows.contains { w in
+            isMainAppWindow(w)
+                && ObjectIdentifier(w) != excludingWindowID
+                && w.isVisible
+                && !w.isMiniaturized
+                && w.occlusionState.contains(.visible)
+        }
+        state.setMainWindowVisible(anyVisible)
+    }
+
+    private func installWindowVisibilityObserversIfNeeded() {
+        guard windowObservers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didExposeNotification,
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.willCloseNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification
+        ]
+        for name in names {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let targetWindow = note.object as? NSWindow
+                    if let targetWindow, !self.isMainAppWindow(targetWindow) { return }
+                    let closingID = (name == NSWindow.willCloseNotification) ? targetWindow.map(ObjectIdentifier.init) : nil
+                    self.updateMainWindowVisibility(excludingWindowID: closingID)
+                }
+            }
+            windowObservers.append(token)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -22,9 +72,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        Task { @MainActor in
-            menuBarController?.teardown()
+        let nc = NotificationCenter.default
+        for token in windowObservers {
+            nc.removeObserver(token)
         }
+        windowObservers.removeAll()
+        observedAppState = nil
+        menuBarController?.teardown()
         onTerminate?()
     }
 
@@ -68,7 +122,7 @@ struct MirixCleanerApp: App {
                 .preferredColorScheme(.dark)
                 .onAppear {
                     appDelegate.onTerminate = { [state] in
-                        Task { @MainActor in
+                        MainActor.assumeIsolated {
                             state.shutdown()
                         }
                     }

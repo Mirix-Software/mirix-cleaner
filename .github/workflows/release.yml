@@ -35,18 +35,6 @@ jobs:
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Install open-source Mole CLI
-        run: brew install mole
-
-      - name: Stage bundled Mole CLI
-        run: ./Scripts/fetch_mole.sh
-
-      - name: Record bundled Mole version
-        id: mole
-        run: |
-          MOLE_VER="$("Vendor/mole/mole" --version 2>/dev/null | awk 'NF {print; exit}' || echo "latest")"
-          echo "version=${MOLE_VER}" >> "$GITHUB_OUTPUT"
-
       - name: Build and package DMG + ZIP + checksums
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
@@ -58,7 +46,6 @@ jobs:
           APP="dist/Mirix Cleaner.app"
           test -x "$APP/Contents/MacOS/MirixCleaner"
           test -x "$APP/Contents/MacOS/mirix-smc"
-          test -x "$APP/Contents/Resources/mole/mole"
           codesign --verify --deep --strict "$APP"
 
       - name: Publish GitHub Release
@@ -70,7 +57,7 @@ jobs:
           body: |
             ## Mirix Cleaner ${{ steps.meta.outputs.tag }}
 
-            Native SwiftUI macOS GUI powered by the open-source [Mole CLI](https://github.com/tw93/Mole) (bundled inside the app: `${{ steps.mole.outputs.version }}`).
+            100% native macOS SwiftUI cleaner, optimizer, disk analyzer, and live system monitor powered by direct Darwin, APFS `getattrlistbulk`, IOKit, and Mach APIs with zero external CLI dependencies.
 
             ### Requirements
             - macOS 14.0 (Sonoma) or newer

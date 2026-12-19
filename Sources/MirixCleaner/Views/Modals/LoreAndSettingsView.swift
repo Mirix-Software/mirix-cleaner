@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Pure About / Solar System Lore modal matching Mole's exact "About Mole" modal (04_about_mole.png).
+/// Pure About / Solar System Lore modal.
 struct AboutModalView: View {
     @Bindable var state: AppState
 
@@ -27,7 +27,7 @@ struct AboutModalView: View {
                                     .foregroundStyle(Color.white.opacity(0.44))
                             }
 
-                            Text("Quiet orbits, clean space.\nA calm keeper built on open-source Mole CLI.")
+                            Text("Quiet orbits, clean space.\nA calm keeper powered by native macOS Swift APIs.")
                                 .font(AppTheme.serifQuoteFont(size: 13.5))
                                 .foregroundStyle(Color.white.opacity(0.76))
                                 .lineSpacing(4)
@@ -95,7 +95,7 @@ struct AboutModalView: View {
     }
 }
 
-/// 3-Tab Settings Modal matching Mole's exact Settings sheet (General | Tools | Menu Bar).
+/// 3-Tab Settings Modal (General | Tools | Menu Bar).
 struct SettingsModalView: View {
     @Bindable var state: AppState
     @Namespace private var tabNS
@@ -226,7 +226,7 @@ struct SettingsModalView: View {
             }
             rowDivider
 
-            settingRow(title: "Cache removal", subtitle: "Move to Trash removes selected items safely; Delete permanently runs full Mole CLI cleanup") {
+            settingRow(title: "Cache removal", subtitle: "Move to Trash removes selected items safely; Delete permanently removes them directly") {
                 styledCapsuleMenu(title: state.moveCachesToTrash ? "Move to Trash" : "Delete permanently") {
                     Button("Move to Trash") { state.moveCachesToTrash = true }
                     Button("Delete permanently") { state.moveCachesToTrash = false }
@@ -234,7 +234,7 @@ struct SettingsModalView: View {
             }
             rowDivider
 
-            settingRow(title: "Status polling interval", subtitle: "Background telemetry refresh cadence from bundled Mole CLI") {
+            settingRow(title: "Status polling interval", subtitle: "Background telemetry refresh cadence for live hardware metrics") {
                 styledCapsuleMenu(title: "\(state.statusIntervalSeconds)s") {
                     Button("1 second") { state.statusIntervalSeconds = 1; state.startStatusStream() }
                     Button("2 seconds") { state.statusIntervalSeconds = 2; state.startStatusStream() }
@@ -243,8 +243,8 @@ struct SettingsModalView: View {
             }
             rowDivider
 
-            settingRow(title: "Bundled Mole CLI engine", subtitle: ShellRunner.isUsingBundledMo ? "Self-contained inside Mirix Cleaner.app" : (ShellRunner.moPath ?? "Not found")) {
-                Text("v1.77.0")
+            settingRow(title: "Native Swift & Darwin Engine", subtitle: "Powered by direct macOS Darwin, APFS getattrlistbulk, IOKit & Mach APIs — zero external CLI dependencies.") {
+                Text("Active · Native Swift")
                     .font(AppTheme.monoFont(size: 11.5, weight: .semibold))
                     .foregroundStyle(Color(hex: 0x5BE2A2))
                     .padding(.horizontal, 10)

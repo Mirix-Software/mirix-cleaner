@@ -99,6 +99,13 @@ struct AppsView: View {
             .background(Capsule().fill(Color.white.opacity(0.055)))
 
             // Refresh icon
+            let refreshDisabled: Bool = {
+                switch state.appsSubTab {
+                case .uninstall: return state.isRemovingApps || state.isLoadingApps
+                case .updates: return state.isLoadingUpdates || state.isLoadingApps
+                case .startup: return state.isLoadingStartup
+                }
+            }()
             Button {
                 Task {
                     switch state.appsSubTab {
@@ -115,9 +122,9 @@ struct AppsView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .handCursor()
-            .disabled(state.isRemovingApps)
-            .opacity(state.isRemovingApps ? 0.4 : 1)
+            .handCursor(!refreshDisabled)
+            .disabled(refreshDisabled)
+            .opacity(refreshDisabled ? 0.4 : 1)
 
             Spacer()
 
@@ -216,14 +223,13 @@ struct AppsView: View {
             .padding(.bottom, 10)
 
             if state.isLoadingApps && state.installedApps.isEmpty {
-                Spacer()
-                VStack(spacing: 14) {
-                    CelestialPlanetView(planet: .mars, size: 110, isScanning: true)
-                    Text("Scanning installed applications...")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color.white.opacity(0.60))
-                }
-                Spacer()
+                Spacer(minLength: 48)
+                CelestialPlanetView(planet: .mars, size: 236, isScanning: true)
+                    .padding(.bottom, 34)
+                Text("Scanning installed applications...")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.white.opacity(0.60))
+                Spacer(minLength: 36)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 6) {
@@ -232,7 +238,7 @@ struct AppsView: View {
                                 app: app,
                                 icon: state.icon(forAppPath: app.path),
                                 palette: palette,
-                                isSelectionLocked: state.isRemovingApps,
+                                isSelectionLocked: state.isRemovingApps || state.isLoadingApps,
                                 onToggleExpand: { state.toggleAppExpanded(app.id) },
                                 onToggleSelect: { state.toggleAppSelected(app.id) },
                                 onToggleLeftover: { lid in state.toggleAppLeftover(appID: app.id, leftoverID: lid) }
@@ -279,7 +285,7 @@ struct AppsView: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .handCursor()
-                    .disabled(state.isRemovingApps)
+                    .disabled(state.isRemovingApps || state.isLoadingApps)
 
                     if state.selectedAppsHasUnselectedPersonalData {
                         let extraBytes = state.selectedAppsMoreToReviewPersonalBytes
@@ -295,7 +301,7 @@ struct AppsView: View {
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .handCursor()
-                        .disabled(state.isRemovingApps)
+                        .disabled(state.isRemovingApps || state.isLoadingApps)
                     }
 
                     Spacer()
@@ -304,7 +310,7 @@ struct AppsView: View {
                         title: state.isRemovingApps ? "Uninstalling..." : "Uninstall \(state.selectedApps.count)",
                         minWidth: 168,
                         height: 44,
-                        isDisabled: state.isRemovingApps
+                        isDisabled: state.isRemovingApps || state.isLoadingApps
                     ) {
                         Task { await state.removeSelectedApps() }
                     }
@@ -332,9 +338,10 @@ struct AppsView: View {
                 }
                 Spacer()
             } else if state.appUpdates.isEmpty {
-                Spacer()
-                VStack(spacing: 14) {
-                    CelestialPlanetView(planet: .mars, size: 120, isScanning: false)
+                Spacer(minLength: 48)
+                CelestialPlanetView(planet: .mars, size: 236, isScanning: false)
+                    .padding(.bottom, 34)
+                VStack(spacing: 8) {
                     Text("All Homebrew apps are up to date")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Color.white)
@@ -342,7 +349,7 @@ struct AppsView: View {
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.55))
                 }
-                Spacer()
+                Spacer(minLength: 36)
             } else {
                 HStack(spacing: 8) {
                     Text("Updates Available")

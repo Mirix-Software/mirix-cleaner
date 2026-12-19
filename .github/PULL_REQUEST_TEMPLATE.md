@@ -17,4 +17,4 @@
 - [ ] `./Scripts/build_app.sh` builds with zero warnings
 - [ ] `codesign --verify --deep --strict "dist/Mirix Cleaner.app"` passes
 - [ ] Reviewed changes against `REVIEW.md`
-- [ ] Verified affected screens and bundled `mo` CLI integration
+- [ ] Verified affected screens and native engine integrity

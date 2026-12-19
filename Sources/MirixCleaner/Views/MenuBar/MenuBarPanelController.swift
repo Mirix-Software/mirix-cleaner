@@ -54,7 +54,9 @@ final class MenuBarPanelController: NSObject {
     }
 
     func openPanel() {
+        state.setMenuBarPanelVisible(true)
         let panel = ensurePanel()
+        mountHostingView(on: panel)
         positionPanelCenteredUnderIcon(panel)
 
         panel.orderFrontRegardless()
@@ -70,7 +72,10 @@ final class MenuBarPanelController: NSObject {
                 child.orderOut(nil)
             }
             panel.orderOut(nil)
+            panel.contentView = nil
         }
+        hostingView = nil
+        state.setMenuBarPanelVisible(false)
     }
 
     private func ensurePanel() -> MenuBarFloatingPanel {
@@ -78,6 +83,26 @@ final class MenuBarPanelController: NSObject {
             return existing
         }
 
+        let p = MenuBarFloatingPanel(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 340, height: 834)),
+            styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.level = .statusBar
+        p.backgroundColor = .clear
+        p.isOpaque = false
+        p.hasShadow = true
+        p.isMovable = false
+        p.hidesOnDeactivate = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+
+        self.panel = p
+        return p
+    }
+
+    private func mountHostingView(on panel: MenuBarFloatingPanel) {
         let rootView = MenuBarPopoverView(state: state) { [weak self] in
             self?.closePanel()
             self?.onOpenMainWindow()
@@ -93,26 +118,8 @@ final class MenuBarPanelController: NSObject {
         hosting.translatesAutoresizingMaskIntoConstraints = true
         let initialSize = hosting.fittingSize
         hosting.frame = NSRect(origin: .zero, size: initialSize)
-
-        let p = MenuBarFloatingPanel(
-            contentRect: NSRect(origin: .zero, size: initialSize),
-            styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        p.isFloatingPanel = true
-        p.level = .statusBar
-        p.backgroundColor = .clear
-        p.isOpaque = false
-        p.hasShadow = true
-        p.isMovable = false
-        p.hidesOnDeactivate = false
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        p.contentView = hosting
-
+        panel.contentView = hosting
         self.hostingView = hosting
-        self.panel = p
-        return p
     }
 
     private func positionPanelCenteredUnderIcon(_ panel: MenuBarFloatingPanel) {
@@ -273,6 +280,7 @@ final class MenuBarPanelController: NSObject {
 
     func teardown() {
         closePanel()
+        state.setMenuBarPanelVisible(false)
         state.onMenuBarIconUpdated = nil
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)

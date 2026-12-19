@@ -1,178 +1,273 @@
 import Foundation
 import CoreGraphics
-
-struct AnalyzeFolderResult: Sendable {
-    let entries: [AnalyzeEntry]
-    let largeFiles: [AnalyzeEntry]
-    let totalSize: Int64
-}
+import os
 
 final class AnalyzeService: @unchecked Sendable {
-    /// Whole Disk view powered by `mo analyze --json` (overview + Home Go scan + `/opt/homebrew`),
-    /// returning root sidebar items, expanded treemap entries, and Mole's top largest files in one pass.
-    func analyzeWholeDisk() async -> (sidebarEntries: [AnalyzeEntry], treemapEntries: [AnalyzeEntry], largeFiles: [AnalyzeEntry]) {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let fm = FileManager.default
+    private static let maxTreeDepth = 6
+    private static let progressIntervalMs = 150
 
-        async let overviewTask = runMoAnalyzePayload(path: nil)
-        async let homeResultTask = analyzeFolder(path: home)
-        async let brewResultTask: AnalyzePayload? = fm.fileExists(atPath: "/opt/homebrew")
-            ? runMoAnalyzePayload(path: "/opt/homebrew")
-            : nil
-
-        let overview = await overviewTask
-        let homeResult = await homeResultTask
-        let brewPayload = await brewResultTask
-
-        let homeTotal = homeResult.totalSize > 0
-            ? homeResult.totalSize
-            : homeResult.entries.reduce(0) { $0 + $1.size }
-        let userName = (home as NSString).lastPathComponent
-        let shortHomeName = userName.count > 9
-            ? "Users/...\(userName.suffix(6))"
-            : "Users/\(userName)"
-
-        var sidebar: [AnalyzeEntry] = []
-        if homeTotal > 0 {
-            sidebar.append(AnalyzeEntry(scanStatus: "complete", name: shortHomeName, path: home, size: homeTotal, isDir: true))
-        }
-
-        // Pull /Library and /Applications from `mo analyze --json` overview (never duplicating Home or User Library).
-        var extraRoots: [(String, String, Int64)] = []
-        if let overviewEntries = overview?.entries {
-            for entry in overviewEntries where entry.insight != true {
-                if entry.path == "/Library" {
-                    extraRoots.append(("Library", "/Library", entry.size))
-                } else if entry.path == "/Applications" {
-                    extraRoots.append(("Applications", "/Applications", entry.size))
-                }
-            }
-        } else {
-            // Native fallback only when `mo` is unavailable
-            async let appsSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/Applications") }.value
-            async let libSizeTask = Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/Library") }.value
-            extraRoots.append(("Library", "/Library", await libSizeTask))
-            extraRoots.append(("Applications", "/Applications", await appsSizeTask))
-        }
-
-        if let brewSize = brewPayload?.totalSize ?? brewPayload?.entries?.reduce(0, { $0 + $1.size }), brewSize > 0 {
-            extraRoots.append(("opt/homebrew", "/opt/homebrew", brewSize))
-        } else if fm.fileExists(atPath: "/opt/homebrew") {
-            let brewSize = await Task.detached(priority: .utility) { ShellRunner.deepSize(atPath: "/opt/homebrew") }.value
-            extraRoots.append(("opt/homebrew", "/opt/homebrew", brewSize))
-        }
-
-        for (label, path, sz) in extraRoots where sz > 50_000_000 {
-            sidebar.append(AnalyzeEntry(scanStatus: "complete", name: label, path: path, size: sz, isDir: true))
-        }
-        sidebar.sort { $0.size > $1.size }
-
-        // Expanded treemap: prefix Home children with `~/` + include major non-Home roots
-        var treemap: [AnalyzeEntry] = homeResult.entries.map {
-            AnalyzeEntry(scanStatus: $0.scanStatus, name: "~/\($0.name)", path: $0.path, size: $0.size, isDir: $0.isDir)
-        }
-        for (label, path, sz) in extraRoots where sz > 1_000_000_000 {
-            treemap.append(AnalyzeEntry(scanStatus: "complete", name: label, path: path, size: sz, isDir: true))
-        }
-        treemap.sort { $0.size > $1.size }
-
-        return (sidebar, treemap, homeResult.largeFiles)
+    private struct ScannerState {
+        var treeIndex = DiskTreeIndex(maxTreeDepth: maxTreeDepth)
+        var wholeDiskScanned = false
+        var folderIndexes: [String: DiskTreeIndex] = [:]
+        var activeCancellation: DiskScanCancellation? = nil
+        var activeIndex: DiskTreeIndex? = nil
+        var activeScanID: UInt64 = 0
     }
 
-    private static func collectLargestFilesSync(in path: String, limit: Int) -> [AnalyzeEntry] {
+    private let stateLock = OSAllocatedUnfairLock(initialState: ScannerState())
+
+    /// Whole Disk view powered natively by `FastDiskScanner` (`getattrlistbulk(2)`) and an in-memory
+    /// `DiskTreeIndex`, streaming live snapshots every 150 ms while scanning and returning in <1 ms once cached.
+    func analyzeWholeDisk(
+        forceRefresh: Bool = false,
+        onProgress: @escaping @Sendable (DiskWholeOverviewSnapshot) -> Void = { _ in }
+    ) async -> DiskWholeOverviewSnapshot {
         let fm = FileManager.default
-        let target = path == "/" ? fm.homeDirectoryForCurrentUser.path : path
-        let url = URL(fileURLWithPath: target)
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
-        guard let enumerator = fm.enumerator(
-            at: url,
-            includingPropertiesForKeys: keys,
-            options: [.skipsPackageDescendants],
-            errorHandler: { _, _ in true }
-        ) else { return [] }
+        let home = DiskTreeIndex.normalize(fm.homeDirectoryForCurrentUser.path)
 
-        var top: [AnalyzeEntry] = []
-        var visited = 0
-        let minBytes: Int64 = 20_000_000 // >= 20 MB
+        // Push order is reversed in `FastDiskScanner.scanRoots`, so fast roots sit on top of the stack
+        // and populate immediately while `home` expands in parallel across worker threads.
+        let hasHomebrew = fm.fileExists(atPath: "/opt/homebrew")
+        let roots: [String] = hasHomebrew
+            ? ["/Applications", "/opt/homebrew", "/Library", home]
+            : ["/Applications", "/Library", home]
+        let extraRoots: [(label: String, path: String)] = hasHomebrew
+            ? [
+                ("Library", "/Library"),
+                ("Applications", "/Applications"),
+                ("opt/homebrew", "/opt/homebrew")
+            ]
+            : [
+                ("Library", "/Library"),
+                ("Applications", "/Applications")
+            ]
 
-        for case let fileURL as URL in enumerator {
-            visited += 1
-            if visited > 120_000 { break }
-            guard let rv = try? fileURL.resourceValues(forKeys: Set(keys)) else { continue }
-            if rv.isSymbolicLink == true || rv.isRegularFile != true { continue }
-            let size = Int64(rv.totalFileAllocatedSize ?? rv.fileSize ?? 0)
-            if size >= minBytes {
-                top.append(AnalyzeEntry(
-                    scanStatus: "complete",
-                    name: fileURL.lastPathComponent,
-                    path: fileURL.path,
-                    size: size,
-                    isDir: false
-                ))
+        if !forceRefresh {
+            let cachedIndex: DiskTreeIndex? = stateLock.withLock {
+                $0.wholeDiskScanned ? $0.treeIndex : nil
+            }
+            if let cachedIndex {
+                return cachedIndex.wholeDiskSnapshot(
+                    homePath: home,
+                    extraRoots: extraRoots,
+                    isComplete: true
+                )
             }
         }
-        return Array(top.sorted { $0.size > $1.size }.prefix(limit))
-    }
 
-    /// Scans a directory via bundled `mo analyze --json <path>` (Go parallel scanner), returning both
-    /// folder entries and top largest files from a single pass.
-    func analyzeFolder(path: String) async -> AnalyzeFolderResult {
-        if let payload = await runMoAnalyzePayload(path: path),
-           let rawEntries = payload.entries, !rawEntries.isEmpty {
-            let entries = rawEntries.filter { $0.size > 0 }.sorted { $0.size > $1.size }
-            let largeFiles: [AnalyzeEntry] = (payload.largeFiles ?? [])
-                .filter { $0.size > 0 }
-                .sorted { $0.size > $1.size }
-                .map { AnalyzeEntry(scanStatus: "complete", name: $0.name, path: $0.path, size: $0.size, isDir: false) }
-            let total = payload.totalSize ?? entries.reduce(0) { $0 + $1.size }
-            return AnalyzeFolderResult(entries: entries, largeFiles: largeFiles, totalSize: total)
+        let (scanID, cancellation, targetIndex) = stateLock.withLock { state -> (UInt64, DiskScanCancellation, DiskTreeIndex) in
+            state.activeCancellation?.cancel()
+            state.activeScanID &+= 1
+            let id = state.activeScanID
+            let cancel = DiskScanCancellation()
+            let freshIndex = DiskTreeIndex(maxTreeDepth: Self.maxTreeDepth)
+            state.activeCancellation = cancel
+            state.activeIndex = freshIndex
+            state.treeIndex = freshIndex
+            state.wholeDiskScanned = false
+            if forceRefresh {
+                state.folderIndexes.removeAll(keepingCapacity: true)
+            }
+            return (id, cancel, freshIndex)
         }
 
-        // Fast native Swift fallback only when `mo` is unavailable
-        let fallbackEntries: [AnalyzeEntry] = await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            guard let names = try? fm.contentsOfDirectory(atPath: path) else { return [] }
-            var entries: [AnalyzeEntry] = []
-            for name in names {
-                let full = path == "/" ? "/\(name)" : "\(path)/\(name)"
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: full, isDirectory: &isDir) else { continue }
-                let size = ShellRunner.itemSize(atPath: full)
-                if size > 0 {
-                    entries.append(AnalyzeEntry(
-                        scanStatus: "complete",
-                        name: name,
-                        path: full,
-                        size: size,
-                        isDir: isDir.boolValue
-                    ))
+        let emitLock = OSAllocatedUnfairLock(initialState: false)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    FastDiskScanner.scanRoots(
+                        roots,
+                        into: targetIndex,
+                        maxTreeDepth: Self.maxTreeDepth,
+                        cancellation: cancellation,
+                        progressIntervalMs: Self.progressIntervalMs
+                    ) {
+                        emitLock.withLock { finished in
+                            guard !finished, !cancellation.isCancelled else { return }
+                            let snap = targetIndex.wholeDiskSnapshot(
+                                homePath: home,
+                                extraRoots: extraRoots,
+                                isComplete: false
+                            )
+                            if !snap.sidebarEntries.isEmpty || !snap.treemapEntries.isEmpty {
+                                onProgress(snap)
+                            }
+                        }
+                    }
+                    emitLock.withLock { $0 = true }
+                    continuation.resume()
                 }
             }
-            return entries.sorted { $0.size > $1.size }
-        }.value
-        let fallbackLarge = await Task.detached(priority: .utility) {
-            Self.collectLargestFilesSync(in: path, limit: 30)
-        }.value
-        return AnalyzeFolderResult(
-            entries: fallbackEntries,
-            largeFiles: fallbackLarge,
-            totalSize: fallbackEntries.reduce(0) { $0 + $1.size }
+        } onCancel: {
+            cancellation.cancel()
+        }
+
+        let wasCancelled = cancellation.isCancelled || Task.isCancelled
+        stateLock.withLock { state in
+            if state.activeScanID == scanID {
+                state.activeCancellation = nil
+                state.activeIndex = nil
+                if !wasCancelled {
+                    state.wholeDiskScanned = true
+                    state.folderIndexes.removeAll(keepingCapacity: true)
+                }
+            }
+        }
+
+        return targetIndex.wholeDiskSnapshot(
+            homePath: home,
+            extraRoots: extraRoots,
+            isComplete: !wasCancelled
         )
     }
 
-    private func runMoAnalyzePayload(path: String?) async -> AnalyzePayload? {
-        guard let mo = ShellRunner.moPath else { return nil }
-        var args = ["analyze", "--json"]
-        if let path {
-            args.append(path)
+    /// Instant (<1 ms) lookup from the in-memory `DiskTreeIndex` (or a previously scanned folder index),
+    /// falling back to a targeted parallel `FastDiskScanner` pass for deep, external, or force-refreshed folders.
+    func analyzeFolder(
+        path: String,
+        forceRefresh: Bool = false,
+        onProgress: @escaping @Sendable (DiskFolderViewSnapshot) -> Void = { _ in }
+    ) async -> DiskFolderViewSnapshot {
+        let normPath = DiskTreeIndex.normalize(path)
+
+        if !forceRefresh, let cached = cachedFolderSnapshot(for: normPath) {
+            return cached
         }
-        let res = await ShellRunner.run(
-            executable: mo,
-            arguments: args,
-            timeoutSeconds: 60
+
+        let (scanID, cancellation, targetIndex) = stateLock.withLock { state -> (UInt64, DiskScanCancellation, DiskTreeIndex) in
+            state.activeCancellation?.cancel()
+            state.activeScanID &+= 1
+            let id = state.activeScanID
+            let cancel = DiskScanCancellation()
+            let freshIndex = DiskTreeIndex(maxTreeDepth: Self.maxTreeDepth)
+            state.activeCancellation = cancel
+            state.activeIndex = freshIndex
+            if forceRefresh {
+                let prefix = normPath == "/" ? "/" : normPath + "/"
+                state.folderIndexes = state.folderIndexes.filter { key, _ in
+                    key != normPath && !key.hasPrefix(prefix)
+                }
+            }
+            return (id, cancel, freshIndex)
+        }
+
+        let emitLock = OSAllocatedUnfairLock(initialState: false)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    FastDiskScanner.scanRoots(
+                        [normPath],
+                        into: targetIndex,
+                        maxTreeDepth: Self.maxTreeDepth,
+                        cancellation: cancellation,
+                        progressIntervalMs: Self.progressIntervalMs
+                    ) {
+                        emitLock.withLock { finished in
+                            guard !finished, !cancellation.isCancelled else { return }
+                            if let snap = targetIndex.folderSnapshot(for: normPath),
+                               !snap.entries.isEmpty || !snap.largeFiles.isEmpty {
+                                onProgress(snap)
+                            }
+                        }
+                    }
+                    emitLock.withLock { $0 = true }
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+
+        let wasCancelled = cancellation.isCancelled || Task.isCancelled
+        stateLock.withLock { state in
+            if state.activeScanID == scanID {
+                state.activeCancellation = nil
+                state.activeIndex = nil
+                if !wasCancelled {
+                    state.folderIndexes[normPath] = targetIndex
+                }
+            }
+        }
+
+        return targetIndex.folderSnapshot(for: normPath)
+            ?? DiskFolderViewSnapshot(entries: [], largeFiles: [], totalSize: 0)
+    }
+
+    func cancelActiveScan() {
+        stateLock.withLock { state in
+            state.activeCancellation?.cancel()
+            state.activeCancellation = nil
+            state.activeIndex = nil
+        }
+    }
+
+    /// Updates cached in-memory tree sizes immediately after moving an item to Trash.
+    func notifyEntryTrashed(path: String, size: Int64) {
+        let indexes: [DiskTreeIndex] = stateLock.withLock { state in
+            var list: [DiskTreeIndex] = [state.treeIndex]
+            list.append(contentsOf: state.folderIndexes.values)
+            if let active = state.activeIndex {
+                list.append(active)
+            }
+            return list
+        }
+
+        var seen = Set<ObjectIdentifier>()
+        for index in indexes where seen.insert(ObjectIdentifier(index)).inserted {
+            index.removeEntry(atPath: path, fallbackSize: size)
+        }
+    }
+
+    /// Instant (<1 ms) synchronous lookup for Whole Disk when a full scan already completed.
+    func cachedWholeDiskSnapshot() -> DiskWholeOverviewSnapshot? {
+        let fm = FileManager.default
+        let home = DiskTreeIndex.normalize(fm.homeDirectoryForCurrentUser.path)
+        let hasHomebrew = fm.fileExists(atPath: "/opt/homebrew")
+        let extraRoots: [(label: String, path: String)] = hasHomebrew
+            ? [
+                ("Library", "/Library"),
+                ("Applications", "/Applications"),
+                ("opt/homebrew", "/opt/homebrew")
+            ]
+            : [
+                ("Library", "/Library"),
+                ("Applications", "/Applications")
+            ]
+        let cachedIndex: DiskTreeIndex? = stateLock.withLock {
+            $0.wholeDiskScanned ? $0.treeIndex : nil
+        }
+        return cachedIndex?.wholeDiskSnapshot(
+            homePath: home,
+            extraRoots: extraRoots,
+            isComplete: true
         )
-        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(AnalyzePayload.self, from: data)
+    }
+
+    func cachedFolderSnapshot(for path: String) -> DiskFolderViewSnapshot? {
+        let normPath = DiskTreeIndex.normalize(path)
+        let (exactFolder, enclosingFolders, mainTree) = stateLock.withLock { state -> (DiskTreeIndex?, [DiskTreeIndex], DiskTreeIndex?) in
+            let exact = state.folderIndexes[normPath]
+            let enclosing = state.folderIndexes
+                .filter { $0.key != normPath && normPath.hasPrefix($0.key == "/" ? "/" : $0.key + "/") }
+                .sorted { $0.key.count > $1.key.count }
+                .map(\.value)
+            let main = state.wholeDiskScanned ? state.treeIndex : nil
+            return (exact, enclosing, main)
+        }
+
+        if let exactFolder, let snap = exactFolder.folderSnapshot(for: normPath) {
+            return snap
+        }
+        for index in enclosingFolders {
+            if let snap = index.folderSnapshot(for: normPath) {
+                return snap
+            }
+        }
+        if let mainTree, let snap = mainTree.folderSnapshot(for: normPath) {
+            return snap
+        }
+        return nil
     }
 
     func diskCapacity() -> (used: Int64, total: Int64) {

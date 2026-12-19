@@ -22,12 +22,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install open-source Mole CLI
-        run: brew install mole
-
-      - name: Stage bundled Mole CLI
-        run: ./Scripts/fetch_mole.sh
-
       - name: Compile and package Mirix Cleaner.app
         run: ./Scripts/build_app.sh
 
@@ -36,7 +30,5 @@ jobs:
           APP="dist/Mirix Cleaner.app"
           test -x "$APP/Contents/MacOS/MirixCleaner"
           test -x "$APP/Contents/MacOS/mirix-smc"
-          test -x "$APP/Contents/Resources/mole/mole"
-          "$APP/Contents/Resources/mole/mole" --version
           codesign --verify --deep --strict "$APP"
           file "$APP/Contents/MacOS/MirixCleaner"

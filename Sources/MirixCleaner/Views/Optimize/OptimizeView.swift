@@ -117,7 +117,7 @@ struct OptimizeView: View {
                     Text("Maintenance Tasks")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundStyle(Color.white)
-                    Text("Safe macOS maintenance actions powered by native tools and Mole catalog")
+                    Text("View all 19 maintenance tasks")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.54))
                 }
@@ -134,7 +134,7 @@ struct OptimizeView: View {
                 Spacer()
                 VStack(spacing: 12) {
                     ProgressView().tint(.white.opacity(0.75))
-                    Text("Running Mole diagnostic preview...")
+                    Text("Running system diagnostic preview...")
                         .font(.system(size: 13))
                         .foregroundStyle(Color.white.opacity(0.58))
                 }
@@ -236,28 +236,5 @@ struct OptimizeView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(AppTheme.coral)
         }
-    }
-
-    private func quickUtilityPill(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 11.5))
-                Text(label)
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .foregroundStyle(active ? Color(hex: 0x15161A) : Color.white.opacity(0.72))
-            .padding(.horizontal, 13)
-            .padding(.vertical, 7)
-            .background(
-                Capsule()
-                    .fill(active ? Color.white : Color.white.opacity(0.07))
-                    .overlay(
-                        Capsule().strokeBorder(Color.white.opacity(active ? 0 : 0.08), lineWidth: 1)
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-        .handCursor()
     }
 }

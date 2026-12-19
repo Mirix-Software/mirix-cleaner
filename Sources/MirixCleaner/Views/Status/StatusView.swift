@@ -17,6 +17,8 @@ struct StatusView: View {
             let usable = contentWidth - rowSpacing * 3
             let wideCol = usable * 0.312
             let narrowCol = usable * 0.2293
+            let isCompactWide = wideCol < 275
+            let isCompactNarrow = narrowCol < 210
 
             VStack(spacing: 12) {
                 // Row 1: HEALTH + CPU + GPU + MEMORY
@@ -27,15 +29,15 @@ struct StatusView: View {
                         .frame(width: narrowCol, height: 170)
                     gpuCard
                         .frame(width: narrowCol, height: 170)
-                    memoryCard
+                    memoryCard(isCompactWidth: isCompactNarrow)
                         .frame(width: narrowCol, height: 170)
                 }
 
                 // Row 2: BATTERY + FREE SPACE + NETWORK + FAN
                 HStack(spacing: rowSpacing) {
-                    batteryCard
+                    batteryCard(isCompactWidth: isCompactWide)
                         .frame(width: wideCol, height: 170)
-                    diskCard
+                    diskCard(isCompactWidth: isCompactNarrow)
                         .frame(width: narrowCol, height: 170)
                     networkCard
                         .frame(width: narrowCol, height: 170)
@@ -58,7 +60,7 @@ struct StatusView: View {
     private var healthCard: some View {
         let s = state.statusSnapshot
         let score = s?.healthScore ?? 94
-        let label = score >= 90 ? "Excellent" : (score >= 75 ? "Good" : "Fair")
+        let label = score >= 85 ? "Excellent" : (score >= 65 ? "Good" : (score >= 45 ? "Fair" : "Needs Attention"))
         let fullChip = s?.hardware?.cpuModel ?? "Apple Silicon"
         let chip = fullChip.replacingOccurrences(of: "Apple ", with: "")
         let uptimeNice = state.formatStatusUptimeLong(seconds: s?.uptimeSeconds, fallback: s?.uptime ?? "—")
@@ -238,7 +240,7 @@ struct StatusView: View {
         }
     }
 
-    private var memoryCard: some View {
+    private func memoryCard(isCompactWidth: Bool) -> some View {
         let mem = state.statusSnapshot?.memory
         let mb = state.memoryBreakdown
         let pct = Int((mb.totalBytes > 0 ? mb.usedPercent : (mem?.usedPercent ?? 0)).rounded())
@@ -246,6 +248,7 @@ struct StatusView: View {
         let usedStr = ByteFormatter.formatMemory(usedBytes)
         let swapStr = ByteFormatter.formatMemory(mem?.swapUsed ?? 0)
         let pressure = mb.totalBytes > 0 ? mb.pressureLabel : (mem?.pressure ?? "normal").lowercased()
+        let pressureBadge = isCompactWidth ? pressure.capitalized : "Pressure \(pressure)"
 
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
@@ -262,7 +265,7 @@ struct StatusView: View {
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     Spacer(minLength: 4)
-                    ClickableBadgePill(text: "Pressure \(pressure)", rows: state.memoryPopoverRows())
+                    ClickableBadgePill(text: pressureBadge, rows: state.memoryPopoverRows(), compact: isCompactWidth)
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -299,35 +302,52 @@ struct StatusView: View {
 
     // MARK: - Row 2 Cards
 
-    private var batteryCard: some View {
+    private func batteryCard(isCompactWidth: Bool) -> some View {
         let bat = state.statusSnapshot?.batteries?.first
         let smart = state.batteryTelemetry
         let pct = Int((smart.currentPercent > 0 ? smart.currentPercent : (bat?.percent ?? 100)).rounded())
         let isPlugged = state.isPluggedIn
         let ratedWatts = state.adapterWatts > 0 ? state.adapterWatts : smart.adapterRatedWatts
-        let cap = bat?.capacity ?? (smart.designCapacityMAh > 0 ? Int(Double(smart.fullChargeCapacityMAh) / Double(smart.designCapacityMAh) * 100) : 100)
+        let cap = bat?.capacity ?? (smart.designCapacityMAh > 0 ? Int((Double(smart.fullChargeCapacityMAh) / Double(smart.designCapacityMAh) * 100.0).rounded()) : 100)
         let cycles = smart.cycleCount > 0 ? smart.cycleCount : (bat?.cycleCount ?? 0)
         let liveSMC = state.smcSnapshot?.systemPower ?? 0
-        let inputW = liveSMC > 0.5 ? liveSMC : (smart.inputPowerW > 0.1 ? smart.inputPowerW : smart.systemPowerW)
         let sysW = liveSMC > 0.5 ? liveSMC : smart.systemPowerW
         let batW = smart.batteryPowerW > 0.01 ? smart.batteryPowerW : abs(state.statusSnapshot?.thermal?.batteryPower ?? 0)
+        let inputW: Double = isPlugged ? (smart.inputPowerW > 0.1 ? smart.inputPowerW : (sysW + (smart.isCharging ? batW : 0))) : 0
+        let macStatusLabel: String = {
+            if smart.isCharging { return "Charging" }
+            if isPlugged { return (smart.fullyCharged || pct >= 100) ? "Charged" : "Not Charging" }
+            return "On Battery"
+        }()
+        let formattedMinutes: String? = {
+            guard smart.timeRemainingMinutes > 0 else { return nil }
+            let h = smart.timeRemainingMinutes / 60
+            let m = smart.timeRemainingMinutes % 60
+            return h > 0 ? (m > 0 ? "\(h)h \(m)m" : "\(h)h") : "\(m)m"
+        }()
+        let timeHint = formattedMinutes.map { " · \($0) to full" } ?? ""
+        let timeLeft = formattedMinutes ?? bat?.timeLeft.flatMap { $0.isEmpty ? nil : $0 }
+        let ringSpacing: CGFloat = isCompactWidth ? 4 : 6
+        let ringSize: CGFloat = isCompactWidth ? 27 : 31
 
         let footerText: String = {
             if isPlugged {
-                if smart.fullyCharged || pct >= 100 {
-                    return "\(String(format: "%.0fW", inputW)) from the adapter, battery full"
-                } else if smart.isCharging && batW > 0.2 {
+                if smart.isCharging && batW > 0.2 {
                     return "\(String(format: "%.0fW", inputW)) from the adapter, \(String(format: "%.1fW", batW)) of it charging the battery"
+                } else if smart.isCharging {
+                    return "\(String(format: "%.0fW", inputW)) from the adapter, charging\(timeHint)"
+                } else if smart.fullyCharged || pct >= 100 {
+                    return "\(String(format: "%.0fW", inputW)) from the adapter, battery full"
                 } else {
-                    return "\(String(format: "%.0fW", inputW)) from the adapter"
+                    return "\(String(format: "%.0fW", inputW)) from the adapter, not charging"
                 }
             }
-            return "On battery · \(String(format: "%.1fW", sysW > 0.5 ? sysW : batW))\(bat?.timeLeft.map { " · \($0) left" } ?? "")"
+            return "On battery · \(String(format: "%.1fW", sysW > 0.5 ? sysW : batW))\(timeLeft.map { " · \($0) left" } ?? "")"
         }()
 
         return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 15) {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     HStack(spacing: 5) {
                         Image(systemName: "battery.100")
                             .font(.system(size: 12))
@@ -343,12 +363,12 @@ struct StatusView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(Color.white.opacity(0.58))
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 4)
-                    ClickableBadgePill(text: "\(cap)% Health", rows: state.batteryPopoverRows())
+                        .minimumScaleFactor(0.80)
+                    Spacer(minLength: 2)
+                    ClickableBadgePill(text: "\(cap)% Health", rows: state.batteryPopoverRows(), compact: isCompactWidth)
                 }
 
-                HStack(alignment: .center) {
+                HStack(alignment: .center, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 3) {
                         Text("\(pct)")
                             .font(.system(size: 30, weight: .bold))
@@ -364,25 +384,30 @@ struct StatusView: View {
                                 Text("\(ratedWatts)W")
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .monospacedDigit()
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(Color.white.opacity(0.76))
-                            .padding(.leading, 4)
+                            .padding(.leading, isCompactWidth ? 2 : 4)
                         }
                     }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.76)
 
-                    Spacer()
+                    Spacer(minLength: 2)
 
-                    HStack(spacing: 6) {
-                        deviceRing(symbol: "laptopcomputer", fraction: Double(pct) / 100.0, showBolt: false, tip: "MacBook · \(pct)%")
+                    HStack(spacing: ringSpacing) {
+                        deviceRing(symbol: "laptopcomputer", fraction: Double(pct) / 100.0, showBolt: smart.isCharging, size: ringSize, tip: "MacBook · \(pct)% · \(macStatusLabel)")
                         ForEach(state.batteryAccessories) { acc in
                             deviceRing(
                                 symbol: acc.symbol,
                                 fraction: Double(acc.percent) / 100.0,
                                 showBolt: acc.isCharging,
-                                tip: "\(acc.name) · \(acc.percent)%"
+                                size: ringSize,
+                                tip: "\(acc.name) · \(acc.percent)%\(acc.isCharging ? " · Charging" : "")"
                             )
                         }
                     }
+                    .layoutPriority(1)
                 }
                 .padding(.top, 6)
 
@@ -404,33 +429,36 @@ struct StatusView: View {
                     .monospacedDigit()
                     .foregroundStyle(Color.white.opacity(0.58))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.76)
+                    .truncationMode(.tail)
             }
         }
     }
 
-    private func deviceRing(symbol: String, fraction: Double, showBolt: Bool, tip: String) -> some View {
-        ZStack {
+    private func deviceRing(symbol: String, fraction: Double, showBolt: Bool, size: CGFloat, tip: String) -> some View {
+        let isCompact = size < 30
+        return ZStack {
             Circle()
-                .stroke(Color.white.opacity(0.14), lineWidth: 2.5)
+                .stroke(Color.white.opacity(0.14), lineWidth: isCompact ? 2.2 : 2.5)
             Circle()
                 .trim(from: 0, to: min(1.0, max(0.08, fraction)))
-                .stroke(Color(hex: 0x5BC489), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .stroke(Color(hex: 0x5BC489), style: StrokeStyle(lineWidth: isCompact ? 2.2 : 2.5, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             Image(systemName: symbol)
-                .font(.system(size: 11.5))
+                .font(.system(size: isCompact ? 10.5 : 11.5))
                 .foregroundStyle(Color.white.opacity(0.84))
             if showBolt {
                 Image(systemName: "bolt.fill")
-                    .font(.system(size: 8.5, weight: .bold))
+                    .font(.system(size: isCompact ? 7.5 : 8.5, weight: .bold))
                     .foregroundStyle(Color(hex: 0x5BE2A2))
-                    .offset(y: -15)
+                    .offset(y: isCompact ? -13 : -15)
             }
         }
-        .frame(width: 31, height: 31)
+        .frame(width: size, height: size)
         .help(tip)
     }
 
-    private var diskCard: some View {
+    private func diskCard(isCompactWidth: Bool) -> some View {
         let disk = state.statusSnapshot?.disks?.first
         let total = disk?.total ?? state.analyzeDiskTotal
         let used = disk?.used ?? state.analyzeDiskUsed
@@ -454,7 +482,7 @@ struct StatusView: View {
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     Spacer(minLength: 4)
-                    ClickableBadgePill(text: ByteFormatter.formatShort(total), rows: state.diskPopoverRows())
+                    ClickableBadgePill(text: ByteFormatter.formatShort(total), rows: state.diskPopoverRows(), compact: isCompactWidth)
                 }
 
                 let freeStr = ByteFormatter.formatShort(free).split(separator: " ")

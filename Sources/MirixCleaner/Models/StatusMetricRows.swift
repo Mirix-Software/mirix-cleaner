@@ -147,21 +147,34 @@ extension AppState {
         let ratedWatts = adapterWatts > 0 ? adapterWatts : smart.adapterRatedWatts
         let cycles = smart.cycleCount > 0 ? smart.cycleCount : (bat?.cycleCount ?? 0)
         let liveSMC = smcSnapshot?.systemPower ?? 0
-        let inputW = liveSMC > 0.5 ? liveSMC : (smart.inputPowerW > 0.1 ? smart.inputPowerW : smart.systemPowerW)
         let sysW = liveSMC > 0.5 ? liveSMC : smart.systemPowerW
         let batW = smart.batteryPowerW > 0.01 ? smart.batteryPowerW : abs(statusSnapshot?.thermal?.batteryPower ?? 0)
+        let inputW: Double = isPluggedIn ? (smart.inputPowerW > 0.1 ? smart.inputPowerW : (sysW + (smart.isCharging ? batW : 0))) : 0
+        let inputV: Double = isPluggedIn ? smart.inputVoltageV : 0
+        let inputA: Double = isPluggedIn ? smart.inputCurrentA : 0
 
-        return [
+        var rows: [MetricPopoverRow] = [
             MetricPopoverRow(label: "Cycle Count", value: "\(cycles)"),
             MetricPopoverRow(label: "Full Charge Capacity", value: "\(smart.fullChargeCapacityMAh) mAh"),
             MetricPopoverRow(label: "Battery Temperature", value: String(format: "%.0f°C", smart.temperatureC > 0 ? smart.temperatureC : (statusSnapshot?.thermal?.batteryTemp ?? 0))),
             MetricPopoverRow(label: "Battery Power", value: String(format: "%.2f W", batW)),
             MetricPopoverRow(label: "System Power", value: String(format: "%.2f W", sysW)),
-            MetricPopoverRow(label: "Input Voltage", value: String(format: "%.2f V", smart.inputVoltageV)),
-            MetricPopoverRow(label: "Input Current", value: String(format: "%.2f A", smart.inputCurrentA)),
+            MetricPopoverRow(label: "Input Voltage", value: String(format: "%.2f V", inputV)),
+            MetricPopoverRow(label: "Input Current", value: String(format: "%.2f A", inputA)),
             MetricPopoverRow(label: "Input Power", value: String(format: "%.2f W", inputW)),
-            MetricPopoverRow(label: "Adapter Rated Power", value: ratedWatts > 0 ? "\(ratedWatts) W" : "Unplugged")
+            MetricPopoverRow(label: "Adapter Rated Power", value: isPluggedIn ? (ratedWatts > 0 ? "\(ratedWatts) W" : "AC Power") : "Unplugged")
         ]
+        if smart.timeRemainingMinutes > 0 {
+            let h = smart.timeRemainingMinutes / 60
+            let m = smart.timeRemainingMinutes % 60
+            let formatted = h > 0 ? (m > 0 ? "\(h)h \(m)m" : "\(h)h") : "\(m) min"
+            if smart.isCharging {
+                rows.append(MetricPopoverRow(label: "Time to Full", value: formatted))
+            } else if !isPluggedIn {
+                rows.append(MetricPopoverRow(label: "Time Remaining", value: formatted))
+            }
+        }
+        return rows
     }
 
     func estimatedCPUPowerWatts(usage: Double) -> Double {

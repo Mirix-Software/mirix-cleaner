@@ -92,14 +92,14 @@ struct UpdateModalView: View {
         case .upToDate(let current, _, _):
             return "Mirix Cleaner v\(current) is the latest release"
         case .available(let info):
-            return "v\(AppUpdateService.currentVersion) -> v\(info.version)"
+            return "v\(AppUpdateService.currentVersion) → v\(info.version)"
         case .downloading(_, _, let downloaded, let total):
             if total > 0 {
                 return "\(ByteFormatter.format(downloaded)) of \(ByteFormatter.format(total))"
             }
             return "\(ByteFormatter.format(downloaded)) downloaded"
         case .installing:
-            return "Verifying signature and bundled Mole CLI..."
+            return "Verifying signature and app bundle..."
         case .failed:
             return "Current version v\(AppUpdateService.currentVersion)"
         }
@@ -126,7 +126,7 @@ struct UpdateModalView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 18))
                         .foregroundStyle(Color(hex: 0x5BE2A2))
-                    Text("Latest published release is v\(latest). Bundled Mole CLI stays synced with each app release.")
+                    Text("Latest published release is v\(latest). Native Swift engine updates automatically with each app release.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.78))
                         .fixedSize(horizontal: false, vertical: true)

@@ -8,29 +8,146 @@ struct UninstallExecutionResult: Sendable {
     let failedApps: [(name: String, reason: String)]
     let cancelled: Bool
     let usedMole: Bool
+    let usedAdminRemoval: Bool
+
+    init(
+        removedCount: Int,
+        freedBytes: Int64,
+        failedApps: [(name: String, reason: String)],
+        cancelled: Bool,
+        usedMole: Bool,
+        usedAdminRemoval: Bool = false
+    ) {
+        self.removedCount = removedCount
+        self.freedBytes = freedBytes
+        self.failedApps = failedApps
+        self.cancelled = cancelled
+        self.usedMole = usedMole
+        self.usedAdminRemoval = usedAdminRemoval
+    }
 }
 
 final class AppsService: @unchecked Sendable {
-    private let fm = FileManager.default
-    private var home: String { fm.homeDirectoryForCurrentUser.path }
+    private static let parallelWorkerLimit = 8
 
-    private struct MoleListedApp: Decodable, Sendable {
-        let name: String
-        let bundleID: String
-        let source: String
-        let uninstallName: String
-        let path: String
-        let size: String
-
-        enum CodingKeys: String, CodingKey {
-            case name
-            case bundleID = "bundle_id"
-            case source
-            case uninstallName = "uninstall_name"
-            case path
-            case size
-        }
+    private struct HomebrewCaskMap: Sendable {
+        /// Exact normalized `.app` path -> Homebrew cask token (from Caskroom symlinks).
+        let byAppPath: [String: String]
+        /// Fallback lowercase/compact token -> cask token (only for casks without a live `.app` symlink).
+        let fallbackByKey: [String: String]
     }
+
+    private struct AppCandidate: Sendable {
+        let fullPath: String
+        let normPath: String
+        let rawName: String
+        let finalName: String
+        let bundleID: String
+        let version: String
+        let isMenuBarApp: Bool
+        let isRunning: Bool
+        let caskToken: String?
+        let isAppStore: Bool
+    }
+
+    private struct LeftoverCandidate: Sendable {
+        let kind: LeftoverKind
+        let path: String
+        let normPath: String
+        let section: MoleUninstallSection
+        let isSelected: Bool
+    }
+
+    private static let genericNames: Set<String> = [
+        "app", "apps", "helper", "code", "notes", "mail", "books", "music",
+        "photos", "files", "clock", "local", "docker", "home", "data", "cache",
+        "caches", "logs", "log", "temp", "tmp", "test", "sync", "cloud", "drive",
+        "chat", "work", "team", "play", "news", "maps", "tips", "time", "text",
+        "edit", "view", "find", "info", "menu", "tool", "tools", "agent", "daemon",
+        "server", "client", "update", "updater", "install", "installer", "launcher",
+        "viewer", "player", "reader", "writer", "browser", "finder", "safari",
+        "system", "macos", "apple", "mac", "os", "desktop", "mobile", "studio",
+        "preview", "beta", "alpha", "nightly", "canary", "dev", "insider",
+        "insiders", "edge", "stable", "release", "rc", "lts", "library", "support",
+        "preferences", "config", "share", "user", "users", "default", "common",
+        "shared", "main", "core", "base", "util", "utils"
+    ]
+
+    /// Names that are never safe even for exact `Application Support`/`Caches` name-only matching.
+    private static let ultraGenericExactNames: Set<String> = [
+        "app", "apps", "helper", "home", "data", "cache", "caches", "logs", "log",
+        "temp", "tmp", "default", "common", "shared", "system", "macos", "apple",
+        "config", "share", "library", "support", "preferences"
+    ]
+
+    /// Mega-vendor names blocked as the result of stripping a channel suffix (e.g. "Microsoft Edge" -> "Microsoft").
+    private static let vendorNames: Set<String> = [
+        "microsoft", "google", "apple", "adobe", "mozilla", "jetbrains", "oracle",
+        "cisco", "amazon", "meta", "facebook", "dropbox", "atlassian", "github",
+        "gitlab", "openai", "anthropic", "valve", "unity", "epic", "nvidia", "intel",
+        "amd", "logitech", "razer", "sony", "samsung", "opera", "brave"
+    ]
+
+    /// Independent CLI/dotfile tool roots never touched via XDG discovery.
+    private static let independentCLIRoots: Set<String> = [
+        "git", "ssh", "gnupg", "gpg", "cargo", "rustup", "npm", "nvm", "node",
+        "pnpm", "yarn", "bun", "deno", "docker", "colima", "podman", "orbstack",
+        "claude", "gemini", "codex", "t3", "cursor", "vscode", "code", "gh",
+        "gcloud", "aws", "azure", "kube", "kubectl", "helm", "terraform", "ansible",
+        "vim", "nvim", "neovim", "emacs", "tmux", "zsh", "bash", "fish", "starship",
+        "brew", "homebrew", "pip", "pipx", "poetry", "uv", "conda", "pyenv", "rbenv",
+        "rvm", "go", "golang", "maven", "gradle", "java", "sdkman", "composer", "php",
+        "ruby", "python", "python3", "perl", "swift", "xcode", "mole", "config",
+        "cache", "local", "share", "fonts", "fontconfig", "gtk-3.0", "gtk-4.0",
+        "qt5ct", "qt6ct", "htop", "btop", "curl", "wget", "httpie", "jq", "yq",
+        "rg", "ripgrep", "fd", "bat", "eza", "fzf", "zoxide", "direnv", "mise",
+        "asdf", "op", "1password", "bitwarden", "raycast", "ghostty", "alacritty",
+        "kitty", "wezterm"
+    ]
+
+    private static let channelSuffixes: [String] = [
+        "Developer Edition",
+        "Technology Preview",
+        "Insiders",
+        "Insider",
+        "Nightly",
+        "Preview",
+        "Canary",
+        "Release",
+        "Stable",
+        "Alpha",
+        "Beta",
+        "Edge",
+        "Dev",
+        "LTS",
+        "RC"
+    ]
+
+    private static let channelBundleTokens: [String] = [
+        "canary", "beta", "nightly", "dev", "insiders", "insider", "preview", "alpha"
+    ]
+
+    private static let sharedFrameworkBundleIDPrefixes: [String] = [
+        "com.apple.",
+        "org.sparkle-project.",
+        "com.electron.",
+        "io.sentry.",
+        "com.plausiblelabs.",
+        "com.google.keystone.",
+        "org.chromium."
+    ]
+
+    private static let knownBrowserVendorDirs: Set<String> = [
+        "google", "bravesoftware", "microsoft", "mozilla", "chromium", "vivaldi",
+        "opera software", "yandex", "arc", "zen", "comet", "dia", "helium",
+        "torproject", "waterfox", "librewolf", "floorp"
+    ]
+
+    private static let caskroomRoots = ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"]
+
+    private var home: String { FileManager.default.homeDirectoryForCurrentUser.path }
+
+    // MARK: - Phase 1: Fast App Discovery
 
     func scanInstalledApps() async -> [InstalledApp] {
         // Capture live running apps snapshot on MainActor via NSWorkspace
@@ -42,31 +159,28 @@ final class AppsService: @unchecked Sendable {
                     bids.insert(bid)
                 }
                 if let path = running.bundleURL?.path {
-                    paths.insert(path)
+                    paths.insert(Self.normalizedPath(path))
                 }
             }
             return (bids, paths)
         }
 
-        let moleListTask = Task { await self.fetchMoleAppListByPath() }
-
-        let scannedApps: [InstalledApp] = await Task.detached(priority: .userInitiated) {
-            let searchDirs = ["/Applications", "\(self.home)/Applications"]
-            let brewTokens = self.installedHomebrewCaskTokens()
-            let moleByPath = await moleListTask.value
-            var results: [InstalledApp] = []
+        let homePath = self.home
+        let candidates: [AppCandidate] = await Self.runOffCooperativePool {
+            let fm = FileManager.default
+            let caskMap = Self.buildHomebrewCaskMap()
+            let searchDirs = ["/Applications", "\(homePath)/Applications"]
+            var discovered: [AppCandidate] = []
             var seen = Set<String>()
 
             for dir in searchDirs {
-                guard let entries = try? self.fm.contentsOfDirectory(atPath: dir) else { continue }
+                guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
                 for entry in entries where entry.hasSuffix(".app") {
                     let fullPath = "\(dir)/\(entry)"
                     let normPath = Self.normalizedPath(fullPath)
-                    guard !seen.contains(normPath) else { continue }
-                    seen.insert(normPath)
+                    guard seen.insert(normPath).inserted else { continue }
 
-                    let plistPath = "\(fullPath)/Contents/Info.plist"
-                    let dict = NSDictionary(contentsOfFile: plistPath)
+                    let dict = NSDictionary(contentsOfFile: "\(fullPath)/Contents/Info.plist")
                     let rawName = URL(fileURLWithPath: fullPath).deletingPathExtension().lastPathComponent
                     let displayName = (dict?["CFBundleDisplayName"] as? String)
                         ?? (dict?["CFBundleName"] as? String)
@@ -77,7 +191,9 @@ final class AppsService: @unchecked Sendable {
                         ?? "1.0"
                     let isMenuBarApp: Bool = {
                         if let b = dict?["LSUIElement"] as? Bool { return b }
-                        if let s = dict?["LSUIElement"] as? String { return s == "1" || s.lowercased() == "true" }
+                        if let s = dict?["LSUIElement"] as? String {
+                            return s == "1" || s.lowercased() == "true"
+                        }
                         return false
                     }()
 
@@ -85,550 +201,958 @@ final class AppsService: @unchecked Sendable {
                     if bundleID == "com.mirix.cleaner" || rawName == "Mirix Cleaner" { continue }
 
                     let finalName = displayName.isEmpty ? rawName : displayName
-                    let size = ShellRunner.deepSize(atPath: fullPath)
-                    // Skip tiny URL-handler stubs (< 100 KB) so Installed Apps matches real applications
-                    if size < 100_000 { continue }
-                    let url = URL(fileURLWithPath: fullPath)
-                    let rv = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey, .addedToDirectoryDateKey])
-                    let installedDate = rv?.addedToDirectoryDate ?? rv?.creationDate ?? rv?.contentModificationDate
-
-                    // Detect real recent activity from Spotlight + app support/prefs/cache mtimes
-                    let (recentActivity, dataBytes) = self.probeRecentActivityAndDataSize(
-                        appName: finalName,
-                        rawName: rawName,
-                        bundleID: bundleID,
-                        appPath: fullPath
-                    )
-                    let lastUsedDate = recentActivity ?? rv?.contentModificationDate
-
-                    let isRunning = runningInfo.paths.contains(fullPath)
+                    let isRunning = runningInfo.paths.contains(normPath)
                         || (!bundleID.isEmpty && runningInfo.bundleIDs.contains(bundleID.lowercased()))
 
-                    let moleEntry = moleByPath[normPath]
                     let normalizedToken = rawName.lowercased().replacingOccurrences(of: " ", with: "-")
                     let compactToken = rawName.lowercased().replacingOccurrences(of: " ", with: "")
-                    let isBrew = (moleEntry?.source.caseInsensitiveCompare("Homebrew") == .orderedSame)
-                        || brewTokens.contains(normalizedToken)
-                        || brewTokens.contains(compactToken)
-                    let isAppStore = self.fm.fileExists(atPath: "\(fullPath)/Contents/_MASReceipt/receipt")
+                    let caskToken = caskMap.byAppPath[normPath]
+                        ?? caskMap.fallbackByKey[normalizedToken]
+                        ?? caskMap.fallbackByKey[compactToken]
 
-                    let primaryItem = AppLeftoverItem(
-                        kind: .application,
-                        path: fullPath,
-                        displayPath: fullPath,
-                        sizeBytes: size,
-                        moleSection: .autoRemove,
-                        isSelected: true
-                    )
+                    let isAppStore = Self.pathExists("\(fullPath)/Contents/_MASReceipt/receipt")
 
-                    results.append(InstalledApp(
-                        id: fullPath,
-                        name: finalName,
+                    discovered.append(AppCandidate(
+                        fullPath: fullPath,
+                        normPath: normPath,
+                        rawName: rawName,
+                        finalName: finalName,
                         bundleID: bundleID,
                         version: version,
-                        path: fullPath,
-                        appSizeBytes: size,
-                        dataSizeBytes: dataBytes,
-                        lastUsedDate: lastUsedDate,
-                        installedDate: installedDate,
-                        isRunning: isRunning,
                         isMenuBarApp: isMenuBarApp,
-                        isHomebrewCask: isBrew,
-                        isAppStore: isAppStore,
-                        moUninstallName: moleEntry?.uninstallName,
-                        moleVerifiedTarget: nil,
-                        leftovers: [primaryItem],
-                        leftoversScanned: false
+                        isRunning: isRunning,
+                        caskToken: caskToken,
+                        isAppStore: isAppStore
                     ))
                 }
             }
-            return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        }.value
-
-        return scannedApps
-    }
-
-    private func fetchMoleAppListByPath() async -> [String: MoleListedApp] {
-        guard let mo = ShellRunner.moPath else { return [:] }
-        let res = await ShellRunner.run(
-            executable: mo,
-            arguments: ["uninstall", "--list"],
-            environment: ["TERM": "dumb"],
-            timeoutSeconds: 35
-        )
-        guard res.exitCode == 0 else { return [:] }
-        let clean = ShellRunner.stripANSI(res.stdout)
-        guard let start = clean.firstIndex(of: "["),
-              let end = clean.lastIndex(of: "]"),
-              start <= end else {
-            return [:]
-        }
-        let jsonStr = String(clean[start...end])
-        guard let data = jsonStr.data(using: .utf8),
-              let entries = try? JSONDecoder().decode([MoleListedApp].self, from: data) else {
-            return [:]
-        }
-        var byPath: [String: MoleListedApp] = [:]
-        for entry in entries {
-            byPath[Self.normalizedPath(entry.path)] = entry
-        }
-        return byPath
-    }
-
-    private func installedHomebrewCaskTokens() -> Set<String> {
-        var tokens = Set<String>()
-        for root in ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"] {
-            if let names = try? fm.contentsOfDirectory(atPath: root) {
-                for n in names where !n.hasPrefix(".") {
-                    tokens.insert(n.lowercased())
-                    tokens.insert(n.lowercased().replacingOccurrences(of: "-", with: ""))
-                }
-            }
-        }
-        return tokens
-    }
-
-    private func probeRecentActivityAndDataSize(
-        appName: String,
-        rawName: String,
-        bundleID: String,
-        appPath: String
-    ) -> (latestDate: Date?, dataSizeBytes: Int64) {
-        var latest = spotlightLastUsedDate(for: appPath)
-
-        func bumpDate(_ path: String) {
-            guard let attrs = try? fm.attributesOfItem(atPath: path),
-                  let mod = attrs[.modificationDate] as? Date else { return }
-            if latest == nil || mod > latest! {
-                latest = mod
-            }
+            return discovered
         }
 
-        var dataBytes: Int64 = 0
-        var counted = Set<String>()
-
-        let supportCandidates = Set([appName, rawName, bundleID].filter { $0.count >= 3 })
-        for name in supportCandidates {
-            let supp = "\(home)/Library/Application Support/\(name)"
-            if fm.fileExists(atPath: supp), !counted.contains(supp) {
-                counted.insert(supp)
-                bumpDate(supp)
-                dataBytes += ShellRunner.deepSize(atPath: supp)
-            }
-            let cache = "\(home)/Library/Caches/\(name)"
-            if fm.fileExists(atPath: cache) {
-                bumpDate(cache)
-            }
-        }
-
-        if !bundleID.isEmpty {
-            let pref = "\(home)/Library/Preferences/\(bundleID).plist"
-            if fm.fileExists(atPath: pref) { bumpDate(pref) }
-
-            let container = "\(home)/Library/Containers/\(bundleID)"
-            if fm.fileExists(atPath: container), !counted.contains(container) {
-                counted.insert(container)
-                bumpDate(container)
-                dataBytes += ShellRunner.deepSize(atPath: container)
-            }
-
-            let saved = "\(home)/Library/Saved Application State/\(bundleID).savedState"
-            if fm.fileExists(atPath: saved) { bumpDate(saved) }
-        }
-
-        return (latest, dataBytes)
-    }
-
-    /// Scans associated leftovers using bundled `mo uninstall --dry-run` so discovery matches Mole CLI 1-to-1,
-    /// falling back to native scanning only if Mole is unavailable or skips an ambiguous name.
-    func scanLeftovers(for app: InstalledApp) async -> (items: [AppLeftoverItem], verifiedTarget: String?) {
-        if let mo = ShellRunner.moPath {
-            let candidates = Array(Set([
-                app.moUninstallName,
-                app.name,
-                URL(fileURLWithPath: app.path).deletingPathExtension().lastPathComponent
-            ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
-
-            // Try Mole's exact uninstall_name first so Homebrew casks and localized names match on the first pass.
-            var orderedCandidates: [String] = []
-            if let exact = app.moUninstallName, !exact.isEmpty {
-                orderedCandidates.append(exact)
-            }
-            for c in candidates where !orderedCandidates.contains(c) {
-                orderedCandidates.append(c)
-            }
-
-            for target in orderedCandidates {
-                let res = await ShellRunner.run(
-                    executable: mo,
-                    arguments: ["uninstall", "--dry-run", "--", target],
-                    environment: ["TERM": "dumb"],
-                    timeoutSeconds: 45
-                )
-                if let parsed = parseMoleDryRunOutput(
-                    stdout: res.stdout,
-                    expectedAppPath: app.path,
-                    appSizeBytes: app.appSizeBytes
-                ) {
-                    return (parsed, target)
-                }
-            }
-        }
-
-        let fallback = await scanLeftoversNativeFallback(for: app)
-        return (fallback, nil)
-    }
-
-    private func parseMoleDryRunOutput(
-        stdout: String,
-        expectedAppPath: String,
-        appSizeBytes: Int64
-    ) -> [AppLeftoverItem]? {
-        enum Section {
-            case none
-            case filesToRemove
-            case personalToRemove
-            case personalKept
-        }
-
-        let expectedNorm = Self.normalizedPath(expectedAppPath)
-        let clean = ShellRunner.stripANSI(stdout)
-        var section: Section = .none
-        var matchedAppHeaders = 0
-        var matchedExpectedApp = false
-        var items: [AppLeftoverItem] = []
-        var seenNormPaths = Set<String>()
-
-        func appendParsedItem(rawContent: String, moleSection: MoleUninstallSection, isSelected: Bool) {
-            let (rawPath, parsedBytes) = Self.splitMolePathAndSize(rawContent)
-            let expanded = Self.expandTilde(rawPath, home: home)
-            guard ShellRunner.isSafeRemovalPath(expanded) else { return }
-            let norm = Self.normalizedPath(expanded)
-            guard !seenNormPaths.contains(norm) else { return }
-            seenNormPaths.insert(norm)
-
-            let isPrimaryApp = (norm == expectedNorm)
-            if isPrimaryApp {
-                matchedExpectedApp = true
-            }
-            let size: Int64
-            if isPrimaryApp {
-                size = parsedBytes ?? appSizeBytes
-            } else if let parsedBytes {
-                size = parsedBytes
-            } else if fm.fileExists(atPath: expanded) {
-                size = ShellRunner.deepSize(atPath: expanded)
+        // Size all .app bundles and read shallow metadata in parallel (bounded to 8 workers)
+        let scanned = await Self.boundedMap(candidates, maxConcurrency: Self.parallelWorkerLimit) { candidate -> InstalledApp? in
+            let sizePath: String
+            if Self.isSymlink(candidate.fullPath) {
+                let resolved = URL(fileURLWithPath: candidate.fullPath).resolvingSymlinksInPath().path
+                guard Self.pathIsDirectory(resolved) else { return nil }
+                sizePath = resolved
             } else {
-                size = 0
+                sizePath = candidate.fullPath
+            }
+            let size = FastDiskScanner.directorySizeSingleThread(atPath: sizePath)
+            // Skip tiny URL-handler stubs (< 100 KB) so Installed Apps matches real applications
+            guard size >= 100_000 else { return nil }
+
+            let url = URL(fileURLWithPath: candidate.fullPath)
+            let rv = try? url.resourceValues(forKeys: [
+                .creationDateKey,
+                .contentModificationDateKey,
+                .addedToDirectoryDateKey
+            ])
+            let installedDate = rv?.addedToDirectoryDate ?? rv?.creationDate ?? rv?.contentModificationDate
+
+            let recentActivity = Self.probeRecentActivityShallow(
+                home: homePath,
+                appName: candidate.finalName,
+                rawName: candidate.rawName,
+                bundleID: candidate.bundleID,
+                appPath: candidate.fullPath
+            )
+            let lastUsedDate = recentActivity ?? rv?.contentModificationDate
+
+            let primaryItem = AppLeftoverItem(
+                kind: .application,
+                path: candidate.fullPath,
+                displayPath: candidate.fullPath,
+                sizeBytes: size,
+                moleSection: .autoRemove,
+                isSelected: true
+            )
+
+            return InstalledApp(
+                id: candidate.fullPath,
+                name: candidate.finalName,
+                bundleID: candidate.bundleID,
+                version: candidate.version,
+                path: candidate.fullPath,
+                appSizeBytes: size,
+                dataSizeBytes: 0,
+                lastUsedDate: lastUsedDate,
+                installedDate: installedDate,
+                isRunning: candidate.isRunning,
+                isMenuBarApp: candidate.isMenuBarApp,
+                isHomebrewCask: candidate.caskToken != nil,
+                isAppStore: candidate.isAppStore,
+                moUninstallName: candidate.caskToken,
+                moleVerifiedTarget: nil,
+                leftovers: [primaryItem],
+                leftoversScanned: false
+            )
+        }
+
+        return scanned
+            .compactMap { $0 }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    // MARK: - Phase 2: Non-Blocking Data Size Enrichment
+
+    func enrichAppDataSizes(for apps: [InstalledApp]) async -> [String: Int64] {
+        let homePath = self.home
+        struct DataProbeTarget: Sendable {
+            let appID: String
+            let name: String
+            let rawName: String
+            let bundleID: String
+        }
+        let targets = apps.map { app in
+            DataProbeTarget(
+                appID: app.id,
+                name: app.name,
+                rawName: URL(fileURLWithPath: app.path).deletingPathExtension().lastPathComponent,
+                bundleID: app.bundleID
+            )
+        }
+
+        let pairs = await Self.boundedMap(targets, maxConcurrency: Self.parallelWorkerLimit) { target -> (String, Int64) in
+            var seen = Set<String>()
+            var total: Int64 = 0
+
+            let supportCandidates = Set([target.name, target.rawName, target.bundleID].filter {
+                $0.count >= 3 && Self.isSafeToken($0)
+            })
+            for candidate in supportCandidates {
+                let supp = "\(homePath)/Library/Application Support/\(candidate)"
+                let norm = Self.normalizedPath(supp)
+                if seen.insert(norm).inserted, Self.pathExists(supp) {
+                    total += FastDiskScanner.directorySizeSingleThread(atPath: supp)
+                }
             }
 
-            let kind = isPrimaryApp
-                ? LeftoverKind.application
-                : Self.classifyLeftoverKind(path: expanded, moleSection: moleSection)
+            if Self.isValidBundleID(target.bundleID) {
+                let container = "\(homePath)/Library/Containers/\(target.bundleID)"
+                let norm = Self.normalizedPath(container)
+                if seen.insert(norm).inserted, Self.pathExists(container) {
+                    total += FastDiskScanner.directorySizeSingleThread(atPath: container)
+                }
+            }
 
-            items.append(AppLeftoverItem(
-                kind: kind,
-                path: expanded,
-                displayPath: isPrimaryApp ? expanded : ShellRunner.displayPath(expanded),
+            return (target.appID, total)
+        }
+
+        var result: [String: Int64] = [:]
+        result.reserveCapacity(pairs.count)
+        for (id, bytes) in pairs where bytes > 0 {
+            result[id] = bytes
+        }
+        return result
+    }
+
+    // MARK: - Native Leftover Discovery
+
+    func scanLeftovers(for app: InstalledApp) async -> (items: [AppLeftoverItem], verifiedTarget: String?) {
+        let homePath = self.home
+        let candidates: [LeftoverCandidate] = await Self.runOffCooperativePool {
+            Self.discoverLeftoverCandidates(for: app, home: homePath)
+        }
+
+        let sizedItems = await Self.boundedMap(candidates, maxConcurrency: Self.parallelWorkerLimit) { candidate -> AppLeftoverItem in
+            let isPrimary = candidate.kind == .application
+            let size = isPrimary
+                ? app.appSizeBytes
+                : FastDiskScanner.directorySizeSingleThread(atPath: candidate.path)
+            return AppLeftoverItem(
+                kind: candidate.kind,
+                path: candidate.path,
+                displayPath: isPrimary ? candidate.path : ShellRunner.displayPath(candidate.path),
                 sizeBytes: size,
-                moleSection: moleSection,
+                moleSection: candidate.section,
+                isSelected: candidate.isSelected
+            )
+        }
+
+        let sorted = sizedItems.sorted { a, b in
+            if a.kind == .application && b.kind != .application { return true }
+            if b.kind == .application && a.kind != .application { return false }
+            let sa = Self.sectionSortRank(a.moleSection)
+            let sb = Self.sectionSortRank(b.moleSection)
+            if sa != sb { return sa < sb }
+            if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
+            return a.displayPath.localizedCaseInsensitiveCompare(b.displayPath) == .orderedAscending
+        }
+
+        return (sorted, app.moUninstallName ?? app.name)
+    }
+
+    private static func discoverLeftoverCandidates(for app: InstalledApp, home: String) -> [LeftoverCandidate] {
+        let fm = FileManager.default
+        let primaryNorm = normalizedPath(app.path)
+        var results: [LeftoverCandidate] = [
+            LeftoverCandidate(
+                kind: .application,
+                path: app.path,
+                normPath: primaryNorm,
+                section: .autoRemove,
+                isSelected: true
+            )
+        ]
+        var seen = Set<String>([primaryNorm])
+
+        func addIfFound(
+            _ path: String,
+            kind: LeftoverKind? = nil,
+            section: MoleUninstallSection,
+            isSelected: Bool
+        ) {
+            if section != .reviewOnly {
+                guard ShellRunner.isSafeRemovalPath(path) else { return }
+            } else {
+                guard path.hasPrefix("/"),
+                      !path.contains("\0"),
+                      !path.split(separator: "/").contains("..") else {
+                    return
+                }
+            }
+            let norm = normalizedPath(path)
+            guard !seen.contains(norm), pathExists(path) else { return }
+            seen.insert(norm)
+            let resolvedKind = kind ?? classifyLeftoverKind(path: path, moleSection: section)
+            results.append(LeftoverCandidate(
+                kind: resolvedKind,
+                path: path,
+                normPath: norm,
+                section: section,
                 isSelected: isSelected
             ))
         }
 
-        for rawLine in clean.components(separatedBy: .newlines) {
-            let effectiveLine: String
-            if let lastCR = rawLine.lastIndex(of: "\r") {
-                effectiveLine = String(rawLine[rawLine.index(after: lastCR)...])
-            } else {
-                effectiveLine = rawLine
-            }
-            let trimmed = effectiveLine.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { continue }
+        /// Reads a directory's entries once and indexes exact lowercase names -> actual on-disk names.
+        struct DirIndex {
+            let dir: String
+            let entries: [String]
+            let byLower: [String: String]
 
-            if trimmed.hasPrefix("Dry run complete") {
-                break
-            }
-            if trimmed == "Files to be removed:" {
-                section = .filesToRemove
-                continue
-            }
-            if trimmed.hasPrefix("Personal data to remove") {
-                section = .personalToRemove
-                continue
-            }
-            if trimmed.hasPrefix("Personal data kept") {
-                section = .personalKept
-                continue
+            init(_ dir: String) {
+                self.dir = dir
+                let list = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+                self.entries = list
+                var map: [String: String] = [:]
+                map.reserveCapacity(list.count)
+                for e in list {
+                    let key = e.lowercased()
+                    if map[key] == nil {
+                        map[key] = e
+                    }
+                }
+                self.byLower = map
             }
 
-            switch section {
-            case .none:
-                continue
-            case .filesToRemove:
-                if trimmed.hasPrefix("◎ System: ") {
-                    let body = String(trimmed.dropFirst("◎ System: ".count))
-                    appendParsedItem(rawContent: body, moleSection: .systemAuto, isSelected: true)
-                } else if trimmed.hasPrefix("◎ Review only: ") {
-                    let body = String(trimmed.dropFirst("◎ Review only: ".count))
-                    appendParsedItem(rawContent: body, moleSection: .reviewOnly, isSelected: false)
-                } else if effectiveLine.hasPrefix("◎ ") {
-                    // Only unindented `◎ <AppName>` lines are app headers; indented `  ◎ ...` are per-app warnings/notes.
-                    matchedAppHeaders += 1
-                } else if trimmed.hasPrefix("✓ ") {
-                    let body = String(trimmed.dropFirst("✓ ".count))
-                    appendParsedItem(rawContent: body, moleSection: .autoRemove, isSelected: true)
-                }
-            case .personalToRemove:
-                if trimmed.hasPrefix("✓ ") {
-                    let body = String(trimmed.dropFirst("✓ ".count))
-                    appendParsedItem(rawContent: body, moleSection: .personalDefaultRemove, isSelected: true)
-                }
-            case .personalKept:
-                if trimmed.hasPrefix("⊙ ") {
-                    let body = String(trimmed.dropFirst("⊙ ".count))
-                    appendParsedItem(rawContent: body, moleSection: .personalKept, isSelected: false)
+            func path(exact name: String) -> String? {
+                guard let actual = byLower[name.lowercased()] else { return nil }
+                return "\(dir)/\(actual)"
+            }
+        }
+
+        let infoPlist = NSDictionary(contentsOfFile: "\(app.path)/Contents/Info.plist")
+        let cfBundleName = (infoPlist?["CFBundleName"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawName = URL(fileURLWithPath: app.path).deletingPathExtension().lastPathComponent
+        let validBundleID = isValidBundleID(app.bundleID) ? app.bundleID : ""
+        let embeddedBundleIDs = collectEmbeddedBundleIDs(appPath: app.path, excluding: validBundleID)
+        var allBundleIDs: [String] = []
+        var seenBIDLower = Set<String>()
+        if !validBundleID.isEmpty, seenBIDLower.insert(validBundleID.lowercased()).inserted {
+            allBundleIDs.append(validBundleID)
+        }
+        for ebid in embeddedBundleIDs where seenBIDLower.insert(ebid.lowercased()).inserted {
+            allBundleIDs.append(ebid)
+        }
+        let allBundleIDsLower = allBundleIDs.map { $0.lowercased() }
+
+        let siblingAppNames = collectSiblingAppNames(home: home, excludingNormalizedAppPath: primaryNorm)
+        let (exactVariants, nonGenericVariants, xdgVariants, strippedVariants) = buildNameVariants(
+            displayName: app.name,
+            rawName: rawName,
+            cfBundleName: cfBundleName,
+            bundleID: validBundleID,
+            siblingAppNames: siblingAppNames
+        )
+
+        let userTemp = URL(fileURLWithPath: NSTemporaryDirectory()).standardizedFileURL
+        let userVarRoot = userTemp.deletingLastPathComponent().path
+
+        // Cache directory listings once per directory
+        let cachesIdx = DirIndex("\(home)/Library/Caches")
+        let appSupportIdx = DirIndex("\(home)/Library/Application Support")
+        let appSupportCachesIdx = DirIndex("\(home)/Library/Application Support/Caches")
+        let logsIdx = DirIndex("\(home)/Library/Logs")
+        let diagIdx = DirIndex("\(home)/Library/Logs/DiagnosticReports")
+        let savedStateIdx = DirIndex("\(home)/Library/Saved Application State")
+        let webKitIdx = DirIndex("\(home)/Library/WebKit")
+        let webKitContentIdx = DirIndex("\(home)/Library/WebKit/com.apple.WebKit.WebContent")
+        let httpStoragesIdx = DirIndex("\(home)/Library/HTTPStorages")
+        let cookiesIdx = DirIndex("\(home)/Library/Cookies")
+        let scriptsIdx = DirIndex("\(home)/Library/Application Scripts")
+        let autosaveIdx = DirIndex("\(home)/Library/Autosave Information")
+        let sflIdx = DirIndex("\(home)/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments")
+        let bugsnagIdx = DirIndex("\(home)/Library/Application Support/com.bugsnag.Bugsnag")
+        let crashlyticsIdx = DirIndex("\(home)/Library/Caches/com.crashlytics.data")
+        let plausibleIdx = DirIndex("\(home)/Library/Caches/com.plausiblelabs.crashreporter.data")
+        let sentryIdx = DirIndex("\(home)/Library/Caches/SentryCrash")
+        let ksCrashIdx = DirIndex("\(home)/Library/Caches/KSCrash")
+        let nsurlDownloadsIdx = DirIndex("\(home)/Library/Caches/com.apple.nsurlsessiond/Downloads")
+        let userLaunchAgentsIdx = DirIndex("\(home)/Library/LaunchAgents")
+        let fileProviderIdx = DirIndex("\(home)/Library/Application Support/FileProvider")
+        let containersIdx = DirIndex("\(home)/Library/Containers")
+        let groupContainersIdx = DirIndex("\(home)/Library/Group Containers")
+        let prefsIdx = DirIndex("\(home)/Library/Preferences")
+        let prefsByHostIdx = DirIndex("\(home)/Library/Preferences/ByHost")
+        let syncedPrefsIdx = DirIndex("\(home)/Library/SyncedPreferences")
+        let sysAppSupportIdx = DirIndex("/Library/Application Support")
+        let sysCachesIdx = DirIndex("/Library/Caches")
+        let sysPrefsIdx = DirIndex("/Library/Preferences")
+        let sysLaunchAgentsIdx = DirIndex("/Library/LaunchAgents")
+        let sysLaunchDaemonsIdx = DirIndex("/Library/LaunchDaemons")
+        let sysHelperToolsIdx = DirIndex("/Library/PrivilegedHelperTools")
+        let receiptsIdx = DirIndex("/private/var/db/receipts")
+
+        // 1. User Library Auto-Remove (.autoRemove, isSelected: true)
+        for name in exactVariants {
+            if let p = cachesIdx.path(exact: name) {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+            if let p = logsIdx.path(exact: name) {
+                addIfFound(p, kind: .logs, section: .autoRemove, isSelected: true)
+            }
+            if let p = savedStateIdx.path(exact: "\(name).savedState") {
+                addIfFound(p, kind: .savedState, section: .autoRemove, isSelected: true)
+            }
+        }
+        for name in nonGenericVariants {
+            if let p = sentryIdx.path(exact: name) {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+            if let p = ksCrashIdx.path(exact: name) {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+            if let p = cachesIdx.path(exact: "\(name)-updater") {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+            if let p = appSupportCachesIdx.path(exact: "\(name)-updater") {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+        }
+
+        // DiagnosticReports/<name>* (boundary-safe prefix)
+        let diagPrefixes = nonGenericVariants.filter { $0.count >= 3 }.map { $0.lowercased() }
+        if !diagPrefixes.isEmpty {
+            for entry in diagIdx.entries {
+                let lower = entry.lowercased()
+                if diagPrefixes.contains(where: { matchesNamePrefixBoundary(entryLower: lower, prefixLower: $0) }) {
+                    addIfFound("\(diagIdx.dir)/\(entry)", kind: .diagnostics, section: .autoRemove, isSelected: true)
                 }
             }
         }
 
-        guard matchedAppHeaders == 1, matchedExpectedApp, !items.isEmpty else {
-            return nil
-        }
-
-        // Keep the primary .app bundle first for consistent UI presentation.
-        if let appIdx = items.firstIndex(where: { $0.kind == .application }), appIdx != 0 {
-            let primary = items.remove(at: appIdx)
-            items.insert(primary, at: 0)
-        }
-        return items
-    }
-
-    private func scanLeftoversNativeFallback(for app: InstalledApp) async -> [AppLeftoverItem] {
-        await Task.detached(priority: .userInitiated) {
-            var items: [AppLeftoverItem] = [
-                AppLeftoverItem(
-                    kind: .application,
-                    path: app.path,
-                    displayPath: app.path,
-                    sizeBytes: app.appSizeBytes,
-                    moleSection: .autoRemove,
-                    isSelected: true
-                )
-            ]
-            var seenPaths = Set<String>([Self.normalizedPath(app.path)])
-
-            func addIfFound(kind: LeftoverKind, path: String) {
-                guard ShellRunner.isSafeRemovalPath(path) else { return }
-                let norm = Self.normalizedPath(path)
-                guard !seenPaths.contains(norm), self.fm.fileExists(atPath: path) else { return }
-                seenPaths.insert(norm)
-                let size = ShellRunner.deepSize(atPath: path)
-                let section: MoleUninstallSection = kind.isUserData ? .personalKept : .autoRemove
-                items.append(AppLeftoverItem(
-                    kind: kind,
-                    path: path,
-                    displayPath: ShellRunner.displayPath(path),
-                    sizeBytes: size,
-                    moleSection: section,
-                    isSelected: !kind.isUserData
-                ))
+        for bid in allBundleIDs {
+            if let p = cachesIdx.path(exact: bid) {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
             }
+            if let p = cachesIdx.path(exact: "\(bid).ShipIt") {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+            if let p = plausibleIdx.path(exact: bid) {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+            if let p = crashlyticsIdx.path(exact: bid) {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+            if let p = nsurlDownloadsIdx.path(exact: bid) {
+                addIfFound(p, kind: .cache, section: .autoRemove, isSelected: true)
+            }
+            if let p = logsIdx.path(exact: bid) {
+                addIfFound(p, kind: .logs, section: .autoRemove, isSelected: true)
+            }
+            if let p = savedStateIdx.path(exact: "\(bid).savedState") {
+                addIfFound(p, kind: .savedState, section: .autoRemove, isSelected: true)
+            }
+            if let p = webKitIdx.path(exact: bid) {
+                addIfFound(p, kind: .webKit, section: .autoRemove, isSelected: true)
+            }
+            if let p = webKitContentIdx.path(exact: bid) {
+                addIfFound(p, kind: .webKit, section: .autoRemove, isSelected: true)
+            }
+            if let p = httpStoragesIdx.path(exact: bid) {
+                addIfFound(p, kind: .httpStorage, section: .autoRemove, isSelected: true)
+            }
+            if let p = httpStoragesIdx.path(exact: "\(bid).binarycookies") {
+                addIfFound(p, kind: .httpStorage, section: .autoRemove, isSelected: true)
+            }
+            if let p = cookiesIdx.path(exact: "\(bid).binarycookies") {
+                addIfFound(p, kind: .cookies, section: .autoRemove, isSelected: true)
+            }
+            if let p = scriptsIdx.path(exact: bid) {
+                addIfFound(p, kind: .appScripts, section: .autoRemove, isSelected: true)
+            }
+            if let p = bugsnagIdx.path(exact: bid) {
+                addIfFound(p, kind: .appSupport, section: .autoRemove, isSelected: true)
+            }
+        }
 
-            func isSafePathToken(_ token: String) -> Bool {
-                guard !token.isEmpty, token != ".", token != "..",
-                      !token.contains("/"), !token.contains(".."), !token.contains("\0") else {
-                    return false
+        if !allBundleIDsLower.isEmpty {
+            // Autosave Information/<bid>*
+            for entry in autosaveIdx.entries {
+                let lower = entry.lowercased()
+                if allBundleIDsLower.contains(where: { matchesBundleIDBoundary(entryLower: lower, bundleIDLower: $0) }) {
+                    addIfFound("\(autosaveIdx.dir)/\(entry)", kind: .savedState, section: .autoRemove, isSelected: true)
                 }
-                return true
             }
 
-            let bid = isSafePathToken(app.bundleID) ? app.bundleID : ""
-            let appName = isSafePathToken(app.name) ? app.name : ""
-            let cleanNameRaw = app.name.replacingOccurrences(of: " ", with: "")
-            let cleanName = isSafePathToken(cleanNameRaw) ? cleanNameRaw : ""
-            let tokens: [String] = Array(Set([bid, appName, cleanName].filter { $0.count >= 4 }))
+            // SharedFileList ApplicationRecentDocuments/<bid>.sfl*
+            for entry in sflIdx.entries {
+                let lower = entry.lowercased()
+                if allBundleIDsLower.contains(where: { lower.hasPrefix("\($0).sfl") }) {
+                    addIfFound("\(sflIdx.dir)/\(entry)", kind: .sharedFileList, section: .autoRemove, isSelected: true)
+                }
+            }
 
-            if !bid.isEmpty {
-                let userTemp = NSTemporaryDirectory()
-                let userVarRoot = (userTemp as NSString).deletingLastPathComponent
-                for sub in ["C", "T"] {
-                    let subDir = "\(userVarRoot)/\(sub)"
-                    if let entries = try? self.fm.contentsOfDirectory(atPath: subDir) {
-                        for e in entries where e.lowercased().hasPrefix(bid.lowercased()) {
-                            addIfFound(kind: .tempCache, path: "\(subDir)/\(e)")
+            // /var/folders/.../{C,T}/<bid>*
+            for sub in ["C", "T"] {
+                let subDir = "\(userVarRoot)/\(sub)"
+                guard let entries = try? fm.contentsOfDirectory(atPath: subDir) else { continue }
+                for entry in entries {
+                    let lower = entry.lowercased()
+                    if allBundleIDsLower.contains(where: { matchesBundleIDPrefixBoundary(entryLower: lower, bundleIDLower: $0) }) {
+                        addIfFound("\(subDir)/\(entry)", kind: .tempCache, section: .autoRemove, isSelected: true)
+                    }
+                }
+            }
+        }
+
+        // ~/Library/LaunchAgents/*.plist (bundleID boundary OR Program/ProgramArguments referencing app.path)
+        for entry in userLaunchAgentsIdx.entries where entry.hasSuffix(".plist") {
+            let full = "\(userLaunchAgentsIdx.dir)/\(entry)"
+            let stemLower = String(entry.dropLast(".plist".count)).lowercased()
+            let matchedByBID = allBundleIDsLower.contains { matchesBundleIDBoundary(entryLower: stemLower, bundleIDLower: $0) }
+            if matchedByBID || launchPlistReferencesAppPath(full, normalizedAppPath: primaryNorm) {
+                addIfFound(full, kind: .launchAgent, section: .autoRemove, isSelected: true)
+            }
+        }
+
+        // NativeMessagingHosts/*.json referencing app.path
+        var nmhDirs: [String] = []
+        for entry in appSupportIdx.entries {
+            let level1 = "\(appSupportIdx.dir)/\(entry)"
+            let nmh1 = "\(level1)/NativeMessagingHosts"
+            if pathIsDirectory(nmh1) {
+                nmhDirs.append(nmh1)
+            }
+            if knownBrowserVendorDirs.contains(entry.lowercased()),
+               let subEntries = try? fm.contentsOfDirectory(atPath: level1) {
+                for sub in subEntries {
+                    let nmh2 = "\(level1)/\(sub)/NativeMessagingHosts"
+                    if pathIsDirectory(nmh2) {
+                        nmhDirs.append(nmh2)
+                    }
+                }
+            }
+        }
+        for nmhDir in nmhDirs {
+            guard let files = try? fm.contentsOfDirectory(atPath: nmhDir) else { continue }
+            for file in files where file.hasSuffix(".json") {
+                let full = "\(nmhDir)/\(file)"
+                if nativeMessagingHostReferencesAppPath(full, normalizedAppPath: primaryNorm) {
+                    addIfFound(full, kind: .appSupport, section: .autoRemove, isSelected: true)
+                }
+            }
+        }
+
+        // 2. System Auto-Remove (.systemAuto, isSelected: true)
+        for name in nonGenericVariants {
+            if let p = sysCachesIdx.path(exact: name) {
+                addIfFound(p, kind: .cache, section: .systemAuto, isSelected: true)
+            }
+        }
+        for bid in allBundleIDs {
+            if let p = sysCachesIdx.path(exact: bid) {
+                addIfFound(p, kind: .cache, section: .systemAuto, isSelected: true)
+            }
+            if let p = sysPrefsIdx.path(exact: "\(bid).plist") {
+                addIfFound(p, kind: .preferences, section: .systemAuto, isSelected: true)
+            }
+        }
+        for entry in sysLaunchAgentsIdx.entries where entry.hasSuffix(".plist") {
+            let full = "\(sysLaunchAgentsIdx.dir)/\(entry)"
+            let stemLower = String(entry.dropLast(".plist".count)).lowercased()
+            let matchedByBID = allBundleIDsLower.contains { matchesBundleIDBoundary(entryLower: stemLower, bundleIDLower: $0) }
+            if matchedByBID || launchPlistReferencesAppPath(full, normalizedAppPath: primaryNorm) {
+                addIfFound(full, kind: .launchAgent, section: .systemAuto, isSelected: true)
+            }
+        }
+        for entry in sysLaunchDaemonsIdx.entries where entry.hasSuffix(".plist") {
+            let full = "\(sysLaunchDaemonsIdx.dir)/\(entry)"
+            let stemLower = String(entry.dropLast(".plist".count)).lowercased()
+            let matchedByBID = allBundleIDsLower.contains { matchesBundleIDBoundary(entryLower: stemLower, bundleIDLower: $0) }
+            if matchedByBID || launchPlistReferencesAppPath(full, normalizedAppPath: primaryNorm) {
+                addIfFound(full, kind: .launchAgent, section: .systemAuto, isSelected: true)
+            }
+        }
+        if !allBundleIDsLower.isEmpty {
+            for entry in sysHelperToolsIdx.entries {
+                let lower = entry.lowercased()
+                if allBundleIDsLower.contains(where: { matchesBundleIDBoundary(entryLower: lower, bundleIDLower: $0) }) {
+                    addIfFound("\(sysHelperToolsIdx.dir)/\(entry)", kind: .systemData, section: .systemAuto, isSelected: true)
+                }
+            }
+        }
+        // /Library/Application Support/<exact bid> is app-specific; name matches stay reviewOnly
+        for bid in allBundleIDs {
+            if let p = sysAppSupportIdx.path(exact: bid) {
+                addIfFound(p, kind: .systemData, section: .systemAuto, isSelected: true)
+            }
+        }
+
+        // 3. Personal Data Kept by Default (.personalKept, isSelected: false)
+        for name in exactVariants {
+            if let p = appSupportIdx.path(exact: name) {
+                addIfFound(p, kind: .appSupport, section: .personalKept, isSelected: false)
+            }
+            if let p = prefsIdx.path(exact: "\(name).plist") {
+                addIfFound(p, kind: .preferences, section: .personalKept, isSelected: false)
+            }
+        }
+        // Channel/version-stripped base names only ever land in "More to review" (never auto-removed)
+        for name in strippedVariants {
+            if let p = appSupportIdx.path(exact: name) {
+                addIfFound(p, kind: .appSupport, section: .personalKept, isSelected: false)
+            }
+            if let p = prefsIdx.path(exact: "\(name).plist") {
+                addIfFound(p, kind: .preferences, section: .personalKept, isSelected: false)
+            }
+            if let p = cachesIdx.path(exact: name) {
+                addIfFound(p, kind: .cache, section: .personalKept, isSelected: false)
+            }
+            if let p = logsIdx.path(exact: name) {
+                addIfFound(p, kind: .logs, section: .personalKept, isSelected: false)
+            }
+            if let p = savedStateIdx.path(exact: "\(name).savedState") {
+                addIfFound(p, kind: .savedState, section: .personalKept, isSelected: false)
+            }
+        }
+
+        // Vendor-nested ~/Library/Application Support/<vendor>/<variant|bid>
+        if !validBundleID.isEmpty {
+            let parts = validBundleID.split(separator: ".")
+            if parts.count >= 3 {
+                let vendor = String(parts[1])
+                if vendor.count >= 3,
+                   !genericNames.contains(vendor.lowercased()),
+                   let vendorDir = appSupportIdx.path(exact: vendor) {
+                    let nestedIdx = DirIndex(vendorDir)
+                    for name in nonGenericVariants {
+                        if let p = nestedIdx.path(exact: name) {
+                            addIfFound(p, kind: .appSupport, section: .personalKept, isSelected: false)
+                        }
+                    }
+                    for name in strippedVariants {
+                        if let p = nestedIdx.path(exact: name) {
+                            addIfFound(p, kind: .appSupport, section: .personalKept, isSelected: false)
+                        }
+                    }
+                    for bid in allBundleIDs {
+                        if let p = nestedIdx.path(exact: bid) {
+                            addIfFound(p, kind: .appSupport, section: .personalKept, isSelected: false)
                         }
                     }
                 }
-                addIfFound(kind: .httpStorage, path: "\(self.home)/Library/HTTPStorages/\(bid)")
-                addIfFound(kind: .httpStorage, path: "\(self.home)/Library/HTTPStorages/\(bid).binarycookies")
-                addIfFound(kind: .cookies, path: "\(self.home)/Library/Cookies/\(bid).binarycookies")
-                addIfFound(kind: .appScripts, path: "\(self.home)/Library/Application Scripts/\(bid)")
-                addIfFound(kind: .savedState, path: "\(self.home)/Library/Saved Application State/\(bid).savedState")
+            }
+        }
 
-                let sflDir = "\(self.home)/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments"
-                if let entries = try? self.fm.contentsOfDirectory(atPath: sflDir) {
-                    for e in entries where e.lowercased().hasPrefix(bid.lowercased()) {
-                        addIfFound(kind: .sharedFileList, path: "\(sflDir)/\(e)")
-                    }
-                }
-                let laDir = "\(self.home)/Library/LaunchAgents"
-                if let entries = try? self.fm.contentsOfDirectory(atPath: laDir) {
-                    for e in entries where e.lowercased().contains(bid.lowercased()) {
-                        addIfFound(kind: .launchAgent, path: "\(laDir)/\(e)")
-                    }
-                }
-                addIfFound(kind: .preferences, path: "\(self.home)/Library/Preferences/\(bid).plist")
-                addIfFound(kind: .container, path: "\(self.home)/Library/Containers/\(bid)")
-                let gcDir = "\(self.home)/Library/Group Containers"
-                if let entries = try? self.fm.contentsOfDirectory(atPath: gcDir) {
-                    for e in entries where e.lowercased().contains(bid.lowercased()) {
-                        addIfFound(kind: .groupContainer, path: "\(gcDir)/\(e)")
-                    }
+        for bid in allBundleIDs {
+            if let p = appSupportIdx.path(exact: bid) {
+                addIfFound(p, kind: .appSupport, section: .personalKept, isSelected: false)
+            }
+            if let p = fileProviderIdx.path(exact: bid) {
+                addIfFound(p, kind: .appSupport, section: .personalKept, isSelected: false)
+            }
+            if let p = containersIdx.path(exact: bid) {
+                addIfFound(p, kind: .container, section: .personalKept, isSelected: false)
+            }
+            if let p = prefsIdx.path(exact: "\(bid).plist") {
+                addIfFound(p, kind: .preferences, section: .personalKept, isSelected: false)
+            }
+            if let p = prefsIdx.path(exact: bid) {
+                addIfFound(p, kind: .preferences, section: .personalKept, isSelected: false)
+            }
+            if let p = syncedPrefsIdx.path(exact: "\(bid).plist") {
+                addIfFound(p, kind: .preferences, section: .personalKept, isSelected: false)
+            }
+        }
+
+        if !allBundleIDsLower.isEmpty {
+            let bidSet = Set(allBundleIDsLower)
+            // UUID containers whose .com.apple.containermanagerd.metadata.plist MCMMetadataIdentifier matches
+            for entry in containersIdx.entries where isUUIDString(entry) {
+                let containerPath = "\(containersIdx.dir)/\(entry)"
+                let metaPath = "\(containerPath)/.com.apple.containermanagerd.metadata.plist"
+                if let meta = NSDictionary(contentsOfFile: metaPath),
+                   let ident = (meta["MCMMetadataIdentifier"] as? String)?.lowercased(),
+                   bidSet.contains(ident) {
+                    addIfFound(containerPath, kind: .container, section: .personalKept, isSelected: false)
                 }
             }
 
-            for token in tokens {
-                addIfFound(kind: .cache, path: "\(self.home)/Library/Caches/\(token)")
-                addIfFound(kind: .webKit, path: "\(self.home)/Library/WebKit/\(token)")
-                addIfFound(kind: .logs, path: "\(self.home)/Library/Logs/\(token)")
-            }
-
-            let supportDir = "\(self.home)/Library/Application Support"
-            for candidateName in Set([appName, bid, cleanName].filter { $0.count >= 3 }) {
-                let appSupp = "\(supportDir)/\(candidateName)"
-                if self.fm.fileExists(atPath: appSupp) {
-                    addIfFound(kind: .appSupport, path: appSupp)
+            // Group Containers/* with bundleID boundary match
+            for entry in groupContainersIdx.entries {
+                let lower = entry.lowercased()
+                if allBundleIDsLower.contains(where: { matchesBundleIDBoundary(entryLower: lower, bundleIDLower: $0) }) {
+                    addIfFound("\(groupContainersIdx.dir)/\(entry)", kind: .groupContainer, section: .personalKept, isSelected: false)
                 }
             }
 
-            return items
-        }.value
+            // Preferences/ByHost/<bid>.*.plist
+            for entry in prefsByHostIdx.entries where entry.hasSuffix(".plist") {
+                let lower = entry.lowercased()
+                if allBundleIDsLower.contains(where: { bidLower in
+                    guard lower.hasPrefix("\(bidLower).") else { return false }
+                    let endIdx = lower.index(lower.startIndex, offsetBy: bidLower.count)
+                    return !hasDisallowedChannelSuffix(entryLower: lower, after: endIdx, bundleIDLower: bidLower)
+                }) {
+                    addIfFound("\(prefsByHostIdx.dir)/\(entry)", kind: .preferences, section: .personalKept, isSelected: false)
+                }
+            }
+        }
+
+        // XDG directories (strictly excluding independent CLI roots and generic names)
+        if !xdgVariants.isEmpty {
+            let xdgRoots = ["\(home)/.config", "\(home)/.cache", "\(home)/.local/share"]
+            for root in xdgRoots {
+                let idx = DirIndex(root)
+                for safeName in xdgVariants {
+                    if let p = idx.path(exact: safeName) {
+                        addIfFound(p, kind: .appSupport, section: .personalKept, isSelected: false)
+                    }
+                }
+            }
+        }
+
+        // 4. Review-Only System Leftovers (.reviewOnly, isSelected: false)
+        for name in nonGenericVariants {
+            if let p = sysAppSupportIdx.path(exact: name) {
+                addIfFound(p, kind: .reviewOnly, section: .reviewOnly, isSelected: false)
+            }
+        }
+        if !allBundleIDsLower.isEmpty {
+            for entry in receiptsIdx.entries where entry.hasSuffix(".bom") || entry.hasSuffix(".plist") {
+                let extLen = entry.hasSuffix(".plist") ? ".plist".count : ".bom".count
+                let stemLower = String(entry.dropLast(extLen)).lowercased()
+                if allBundleIDsLower.contains(where: { matchesBundleIDBoundary(entryLower: stemLower, bundleIDLower: $0) }) {
+                    addIfFound("\(receiptsIdx.dir)/\(entry)", kind: .receipts, section: .reviewOnly, isSelected: false)
+                }
+            }
+        }
+
+        return results
     }
 
-    /// Executes real app uninstallation directly via bundled `mo uninstall` (with PTY confirmation and
-    /// native macOS admin password fallback when sudo is needed), honoring user checkbox choices.
+    // MARK: - Fast Native Uninstaller
+
     func uninstallApps(
         _ apps: [InstalledApp],
         passwordProvider: (@Sendable (String, Int) async -> String?)? = nil
     ) async -> UninstallExecutionResult {
-        let promptHandler: @Sendable (String, Int) async -> String? = passwordProvider ?? { appName, attempt in
-            await Self.promptForAdminPassword(appName: appName, attempt: attempt)
+        _ = passwordProvider
+        let uid = getuid()
+        let homePath = self.home
+
+        struct AppPlan: Sendable {
+            let app: InstalledApp
+            let primarySelected: Bool
+            let selectedItems: [AppLeftoverItem]
+            let existedBeforeByNormPath: Set<String>
         }
 
+        let plans: [AppPlan] = apps.map { app in
+            let primaryItem = app.leftovers.first(where: { $0.kind == .application })
+            let primarySelected = primaryItem?.isSelected ?? true
+            let selectedItems = app.leftovers.filter { $0.isSelected && !$0.moleSection.isReviewOnly }
+            var existedBefore = Set<String>()
+            for item in selectedItems where Self.pathExists(item.path) {
+                existedBefore.insert(Self.normalizedPath(item.path))
+            }
+            return AppPlan(
+                app: app,
+                primarySelected: primarySelected,
+                selectedItems: selectedItems,
+                existedBeforeByNormPath: existedBefore
+            )
+        }
+
+        // 1. Pre-identify selected items likely needing admin (root-owned or non-writable parent)
+        //    and prompt BEFORE killing apps, unloading user LaunchAgents, or trashing user files.
+        //    Intentional tradeoff: root-owned .app bundles are removed here before Step 2 quits
+        //    them so cancelling the admin prompt (-128) does not kill running apps.
+        var primaryAppsByLeftoverPath: [String: Set<String>] = [:]
+        for plan in plans where plan.primarySelected {
+            let normApp = Self.normalizedPath(plan.app.path)
+            for item in plan.selectedItems where item.kind != .application {
+                let normItem = Self.normalizedPath(item.path)
+                guard normItem != normApp else { continue }
+                primaryAppsByLeftoverPath[normItem, default: []].insert(normApp)
+            }
+        }
+
+        let preAdminPaths: [String] = await Self.runOffCooperativePool {
+            var paths: [String] = []
+            var seen = Set<String>()
+            for plan in plans {
+                let normApp = Self.normalizedPath(plan.app.path)
+                let includeRootLeftovers = !plan.primarySelected || Self.likelyNeedsAdminRemoval(path: normApp)
+                for item in plan.selectedItems {
+                    if item.kind != .application && !includeRootLeftovers {
+                        continue
+                    }
+                    let norm = Self.normalizedPath(item.path)
+                    guard !seen.contains(norm),
+                          ShellRunner.isSafeRemovalPath(norm),
+                          Self.pathExists(norm),
+                          Self.likelyNeedsAdminRemoval(path: norm) else {
+                        continue
+                    }
+                    seen.insert(norm)
+                    paths.append(norm)
+                }
+            }
+            return Self.sanitizeAdminPaths(paths)
+        }
+
+        var cancelled = false
+        var adminError: String? = nil
+        var usedAdminRemoval = false
+        var attemptedAdminNormPaths = Set<String>()
+        var failedPreAdminAppNormPaths = Set<String>()
+
+        if !preAdminPaths.isEmpty {
+            attemptedAdminNormPaths.formUnion(preAdminPaths)
+            let res = await Self.removeWithSingleAdminPrompt(
+                paths: preAdminPaths,
+                uid: uid,
+                primaryAppsByLeftoverPath: primaryAppsByLeftoverPath
+            )
+            if res.cancelled {
+                return UninstallExecutionResult(
+                    removedCount: 0,
+                    freedBytes: 0,
+                    failedApps: [],
+                    cancelled: true,
+                    usedMole: false,
+                    usedAdminRemoval: false
+                )
+            }
+            if let err = res.errorMessage {
+                adminError = err
+            }
+            let attemptedPreAdminSnapshot = attemptedAdminNormPaths
+            let adminOutcome = await Self.runOffCooperativePool {
+                let removedAny = preAdminPaths.contains { !Self.pathExists($0) }
+                let failedAppPaths = Set(plans.compactMap { plan -> String? in
+                    guard plan.primarySelected else { return nil }
+                    let normApp = Self.normalizedPath(plan.app.path)
+                    return (attemptedPreAdminSnapshot.contains(normApp) && Self.pathExists(normApp)) ? normApp : nil
+                })
+                return (removedAny, failedAppPaths)
+            }
+            if adminOutcome.0 {
+                usedAdminRemoval = true
+            }
+            failedPreAdminAppNormPaths = adminOutcome.1
+        }
+
+        let activePlans = plans.filter { !failedPreAdminAppNormPaths.contains(Self.normalizedPath($0.app.path)) }
+
+        // 2. Gracefully terminate running apps whose primary bundle is selected (by bundleID and path)
+        var bundleIDsToQuit = Set<String>()
+        var appPathsToQuit = Set<String>()
+        for plan in activePlans where plan.primarySelected {
+            if !plan.app.bundleID.isEmpty {
+                bundleIDsToQuit.insert(plan.app.bundleID.lowercased())
+            }
+            appPathsToQuit.insert(Self.normalizedPath(plan.app.path))
+        }
+        if !bundleIDsToQuit.isEmpty || !appPathsToQuit.isEmpty {
+            await Self.terminateAppsGracefully(bundleIDs: bundleIDsToQuit, normAppPaths: appPathsToQuit)
+        }
+
+        // 3. Try trashing non-admin primary .app bundles FIRST before unloading or touching user leftovers
+        let attemptedPrimarySnapshot = attemptedAdminNormPaths
+        let fallbackPrimaryAdminCandidates: [String] = await Self.runOffCooperativePool {
+            var remaining: [String] = []
+            var seenAdmin = Set<String>()
+
+            for plan in activePlans where plan.primarySelected {
+                for item in plan.selectedItems where item.kind == .application {
+                    guard ShellRunner.isSafeRemovalPath(item.path) else { continue }
+                    let norm = Self.normalizedPath(item.path)
+                    guard !attemptedPrimarySnapshot.contains(norm) else { continue }
+                    guard Self.pathExists(item.path) else { continue }
+
+                    _ = ShellRunner.removeItem(atPath: item.path, moveToTrash: true)
+
+                    // Handle dangling symlinks skipped by FileManager.fileExists inside ShellRunner.removeItem
+                    if Self.isSymlink(item.path) {
+                        let fm = FileManager.default
+                        let url = URL(fileURLWithPath: item.path)
+                        if (try? fm.trashItem(at: url, resultingItemURL: nil)) == nil {
+                            try? fm.removeItem(at: url)
+                        }
+                    }
+
+                    if Self.pathExists(item.path) && seenAdmin.insert(norm).inserted {
+                        remaining.append(norm)
+                    }
+                }
+            }
+            return Self.sanitizeAdminPaths(remaining)
+        }
+
+        // 4. Single fallback admin prompt for any failed primary .app bundles
+        if !fallbackPrimaryAdminCandidates.isEmpty {
+            attemptedAdminNormPaths.formUnion(fallbackPrimaryAdminCandidates)
+            let res = await Self.removeWithSingleAdminPrompt(
+                paths: fallbackPrimaryAdminCandidates,
+                uid: uid,
+                primaryAppsByLeftoverPath: primaryAppsByLeftoverPath
+            )
+            cancelled = res.cancelled
+            if let err = res.errorMessage {
+                adminError = err
+            }
+            let removedAny = await Self.runOffCooperativePool {
+                fallbackPrimaryAdminCandidates.contains { !Self.pathExists($0) }
+            }
+            if removedAny {
+                usedAdminRemoval = true
+            }
+        }
+
+        // 5. Only for plans whose primary .app is confirmed gone (or not selected),
+        //    boot out user LaunchAgents and trash user leftovers
+        if !cancelled {
+            let readyPlans: [AppPlan] = await Self.runOffCooperativePool {
+                activePlans.filter { !$0.primarySelected || !Self.pathExists($0.app.path) }
+            }
+
+            let userLaunchAgentsPrefix = "\(homePath)/Library/LaunchAgents/"
+            for plan in readyPlans {
+                for item in plan.selectedItems where
+                    item.kind != .application &&
+                    item.path.hasPrefix(userLaunchAgentsPrefix) &&
+                    item.path.hasSuffix(".plist") &&
+                    ShellRunner.isSafeRemovalPath(item.path) &&
+                    Self.pathExists(item.path) {
+                    _ = await ShellRunner.run(
+                        executable: "/bin/launchctl",
+                        arguments: ["bootout", "gui/\(uid)", item.path],
+                        timeoutSeconds: 4
+                    )
+                }
+            }
+
+            let attemptedLeftoverSnapshot = attemptedAdminNormPaths
+            let fallbackLeftoverAdminCandidates: [String] = await Self.runOffCooperativePool {
+                var remaining: [String] = []
+                var seenAdmin = Set<String>()
+
+                for plan in readyPlans {
+                    for item in plan.selectedItems where item.kind != .application {
+                        guard ShellRunner.isSafeRemovalPath(item.path) else { continue }
+                        let norm = Self.normalizedPath(item.path)
+                        guard !attemptedLeftoverSnapshot.contains(norm) else { continue }
+                        guard Self.pathExists(item.path) else { continue }
+
+                        _ = ShellRunner.removeItem(atPath: item.path, moveToTrash: true)
+
+                        // Handle dangling symlinks skipped by FileManager.fileExists inside ShellRunner.removeItem
+                        if Self.isSymlink(item.path) {
+                            let fm = FileManager.default
+                            let url = URL(fileURLWithPath: item.path)
+                            if (try? fm.trashItem(at: url, resultingItemURL: nil)) == nil {
+                                try? fm.removeItem(at: url)
+                            }
+                        }
+
+                        if Self.pathExists(item.path) && seenAdmin.insert(norm).inserted {
+                            remaining.append(norm)
+                        }
+                    }
+                }
+                return Self.sanitizeAdminPaths(remaining)
+            }
+
+            if !fallbackLeftoverAdminCandidates.isEmpty {
+                attemptedAdminNormPaths.formUnion(fallbackLeftoverAdminCandidates)
+                let res = await Self.removeWithSingleAdminPrompt(
+                    paths: fallbackLeftoverAdminCandidates,
+                    uid: uid,
+                    primaryAppsByLeftoverPath: primaryAppsByLeftoverPath
+                )
+                cancelled = res.cancelled
+                if let err = res.errorMessage {
+                    adminError = err
+                }
+                let removedAny = await Self.runOffCooperativePool {
+                    fallbackLeftoverAdminCandidates.contains { !Self.pathExists($0) }
+                }
+                if removedAny {
+                    usedAdminRemoval = true
+                }
+            }
+        }
+
+        // 6. Compute accurate totals and clean up Homebrew Caskroom records for removed apps
         var removedApps = 0
         var freed: Int64 = 0
         var failedApps: [(name: String, reason: String)] = []
-        var cancelled = false
-        var usedMole = false
+        var removedCaskTokens: [String] = []
 
-        for app in apps {
-            let primarySelected = app.leftovers.first(where: { $0.kind == .application })?.isSelected ?? true
-            let allMandatorySelected = app.leftovers
-                .filter { $0.moleSection.isMandatoryUnderMole && $0.kind != .application }
-                .allSatisfy(\.isSelected)
-
-            if primarySelected, allMandatorySelected, let mo = ShellRunner.moPath, let target = app.moleVerifiedTarget {
-                usedMole = true
-                let personalDefault = Set(
-                    app.leftovers
-                        .filter { $0.moleSection == .personalDefaultRemove }
-                        .map { Self.normalizedPath($0.path) }
-                )
-                let allPersonal = Set(
-                    app.leftovers
-                        .filter { $0.moleSection.isPersonalData }
-                        .map { Self.normalizedPath($0.path) }
-                )
-                let selectedPersonal = Set(
-                    app.leftovers
-                        .filter { $0.moleSection.isPersonalData && $0.isSelected }
-                        .map { Self.normalizedPath($0.path) }
-                )
-
-                var moArgs = ["uninstall"]
-
-                if selectedPersonal == personalDefault {
-                    // Exact Mole default (`own` personal data)
-                } else if !allPersonal.isEmpty && selectedPersonal == allPersonal {
-                    moArgs.append("--with-data")
-                } else if selectedPersonal.isEmpty {
-                    moArgs.append("--keep-data")
-                } else {
-                    // Custom user subset: let Mole handle app, caches, launchd, Dock, and Brew cask,
-                    // then move only the exact user-selected personal paths to Trash.
-                    moArgs.append("--keep-data")
+        for plan in plans {
+            let appGone = !Self.pathExists(plan.app.path)
+            if plan.primarySelected && appGone {
+                removedApps += 1
+                if plan.app.isHomebrewCask, let token = plan.app.moUninstallName {
+                    removedCaskTokens.append(token)
                 }
-                moArgs.append(contentsOf: ["--", target])
+            }
 
-                let runRes = await runMoleUninstall(
-                    moPath: mo,
-                    arguments: moArgs,
-                    expectedAppPath: app.path,
-                    appDisplayName: app.name,
-                    passwordProvider: promptHandler
-                )
-
-                let appRemoved = !fm.fileExists(atPath: app.path)
-                if appRemoved {
-                    // Move any user-selected personal data still on disk (covers both custom subsets and
-                    // Mole `--with-data` holdback paths like Group Containers / browser profiles).
-                    let remainingSelectedPersonal = app.leftovers.filter {
-                        $0.moleSection.isPersonalData && $0.isSelected && fm.fileExists(atPath: $0.path)
-                    }
-                    var failedPersonalCount = 0
-                    for extra in remainingSelectedPersonal {
-                        if !ShellRunner.removeItem(atPath: extra.path, moveToTrash: true) {
-                            failedPersonalCount += 1
-                        }
-                    }
-                    removedApps += 1
-                    for item in app.leftovers where !item.moleSection.isReviewOnly && !fm.fileExists(atPath: item.path) {
-                        freed += item.sizeBytes
-                    }
-                    if failedPersonalCount > 0 {
-                        failedApps.append((app.name, "Removed app, but \(failedPersonalCount) personal data item(s) could not be moved to Trash"))
-                    }
-                } else if runRes.cancelled {
-                    cancelled = true
-                    break
-                } else {
-                    let reason = Self.extractFailureReason(from: runRes.output, exitCode: runRes.exitCode)
-                    failedApps.append((app.name, reason))
+            var failedLeftovers = 0
+            for item in plan.selectedItems {
+                let norm = Self.normalizedPath(item.path)
+                guard plan.existedBeforeByNormPath.contains(norm) else { continue }
+                if !Self.pathExists(item.path) {
+                    freed += item.sizeBytes
+                } else if item.kind != .application {
+                    failedLeftovers += 1
                 }
-            } else {
-                // Fallback when Mole is absent, app was ambiguous, or user unchecked the .app / mandatory items.
-                if primarySelected, !app.bundleID.isEmpty {
-                    await MainActor.run {
-                        for proc in NSRunningApplication.runningApplications(withBundleIdentifier: app.bundleID) {
-                            proc.terminate()
-                        }
-                    }
-                    try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+
+            if !cancelled {
+                if plan.primarySelected && !appGone {
+                    let reason = adminError ?? "Could not remove application (permission denied or in use)"
+                    failedApps.append((plan.app.name, reason))
+                } else if failedLeftovers > 0 {
+                    let msg = plan.primarySelected
+                        ? "Removed app, but \(failedLeftovers) leftover item(s) could not be removed"
+                        : "\(failedLeftovers) selected item(s) could not be removed"
+                    failedApps.append((plan.app.name, msg))
                 }
+            }
+        }
 
-                let targets = app.leftovers.filter { $0.isSelected && !$0.moleSection.isReviewOnly }
-                let fallbackRes = await Task.detached(priority: .userInitiated) { () -> (Bool, Int64) in
-                    var appGone = false
-                    var bytes: Int64 = 0
-                    for item in targets {
-                        if ShellRunner.removeItem(atPath: item.path, moveToTrash: true) {
-                            bytes += item.sizeBytes
-                            if item.kind == .application {
-                                appGone = true
-                            }
-                        }
-                    }
-                    return (appGone, bytes)
-                }.value
-
-                if fallbackRes.0 {
-                    removedApps += 1
-                    freed += fallbackRes.1
-                } else if primarySelected {
-                    failedApps.append((app.name, "Could not move application to Trash"))
-                } else {
-                    freed += fallbackRes.1
+        if !removedCaskTokens.isEmpty {
+            let tokensCopy = removedCaskTokens
+            await Self.runOffCooperativePool {
+                for token in tokensCopy {
+                    Self.trashHomebrewCaskroomRecord(token: token)
                 }
             }
         }
@@ -638,368 +1162,746 @@ final class AppsService: @unchecked Sendable {
             freedBytes: freed,
             failedApps: failedApps,
             cancelled: cancelled,
-            usedMole: usedMole
+            usedMole: false,
+            usedAdminRemoval: usedAdminRemoval
         )
     }
 
-    private struct MoleRunResult: Sendable {
-        let exitCode: Int32
-        let output: String
-        let cancelled: Bool
-    }
-
-    /// Verifies that the live PTY preview printed by `mo uninstall` matches the single expected `.app`
-    /// bundle before sending Enter, preventing TOCTOU or substring-match deletion of unrelated apps.
-    private func livePreviewMatchesExpectedApp(_ text: String, expectedAppPath: String) -> Bool {
-        let expectedNorm = Self.normalizedPath(expectedAppPath)
-        guard text.contains("Remove 1 app") else { return false }
-
-        var inFilesSection = false
-        var appHeaderCount = 0
-        var matchedExpected = false
-
-        for rawLine in text.components(separatedBy: .newlines) {
-            let effectiveLine: String
-            if let lastCR = rawLine.lastIndex(of: "\r") {
-                effectiveLine = String(rawLine[rawLine.index(after: lastCR)...])
-            } else {
-                effectiveLine = rawLine
-            }
-            let trimmed = effectiveLine.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { continue }
-            if trimmed == "Files to be removed:" {
-                inFilesSection = true
-                continue
-            }
-            if trimmed.hasPrefix("Personal data to remove") || trimmed.hasPrefix("Personal data kept") || trimmed.hasPrefix("Remove ") {
-                inFilesSection = false
-                continue
-            }
-            guard inFilesSection else { continue }
-            if trimmed.hasPrefix("✓ ") {
-                let (rawPath, _) = Self.splitMolePathAndSize(String(trimmed.dropFirst("✓ ".count)))
-                let expanded = Self.expandTilde(rawPath, home: home)
-                if Self.normalizedPath(expanded) == expectedNorm {
-                    matchedExpected = true
-                }
-            } else if effectiveLine.hasPrefix("◎ ") {
-                appHeaderCount += 1
-            }
-        }
-        return appHeaderCount == 1 && matchedExpected
-    }
-
-    /// Runs `mo uninstall` inside a macOS PTY via `/usr/bin/script -qF /dev/null` so Mole's TTY confirmation
-    /// and Touch ID / sudo flows operate natively without unsafe `fork()` inside SwiftUI.
-    private func runMoleUninstall(
-        moPath: String,
-        arguments: [String],
-        expectedAppPath: String,
-        appDisplayName: String,
-        passwordProvider: @escaping @Sendable (String, Int) async -> String?,
-        timeoutSeconds: Double = 600
-    ) async -> MoleRunResult {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/script")
-                proc.arguments = ["-qF", "/dev/null", moPath] + arguments
-                proc.environment = ShellRunner.subprocessEnvironment(extra: ["TERM": "dumb"])
-
-                let inPipe = Pipe()
-                let outPipe = Pipe()
-                // Prevent SIGPIPE if child exits right before a PTY write.
-                _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-                proc.standardInput = inPipe
-                proc.standardOutput = outPipe
-                proc.standardError = outPipe
-
-                let lock = NSLock()
-                let writeQueue = DispatchQueue(label: "com.mirix.mole.uninstall.stdin")
-                let eofGroup = DispatchGroup()
-                eofGroup.enter()
-                var eofSignaled = false
-                var inputClosed = false
-                var collected = Data()
-                var confirmScheduled = false
-                var confirmSent = false
-                var previewMismatchAbort = false
-                var passwordInFlight = false
-                var handledPasswordByteOffset = 0
-                var passwordAttempts = 0
-                var userCancelled = false
-                var resumed = false
-
-                let signalEOF: () -> Void = {
-                    let shouldLeave: Bool = lock.withLock {
-                        if eofSignaled { return false }
-                        eofSignaled = true
-                        return true
-                    }
-                    if shouldLeave { eofGroup.leave() }
-                }
-                let writeToStdin: (Data) -> Void = { data in
-                    writeQueue.async {
-                        guard !inputClosed, proc.isRunning else { return }
-                        try? inPipe.fileHandleForWriting.write(contentsOf: data)
-                    }
-                }
-                let writeToStdinSync: (Data) -> Void = { data in
-                    writeQueue.sync {
-                        guard !inputClosed, proc.isRunning else { return }
-                        try? inPipe.fileHandleForWriting.write(contentsOf: data)
-                    }
-                }
-                let closeStdin: () -> Void = {
-                    writeQueue.sync {
-                        guard !inputClosed else { return }
-                        inputClosed = true
-                        try? inPipe.fileHandleForWriting.close()
-                    }
-                }
-                let finish: (MoleRunResult) -> Void = { result in
-                    lock.lock()
-                    defer { lock.unlock() }
-                    guard !resumed else { return }
-                    resumed = true
-                    continuation.resume(returning: result)
-                }
-
-                let timer = DispatchSource.makeTimerSource(queue: .global())
-                var timerSuspended = false
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler {
-                    if proc.isRunning {
-                        proc.terminate()
-                    }
-                }
-                timer.resume()
-
-                outPipe.fileHandleForReading.readabilityHandler = { handle in
-                    let chunk = handle.availableData
-                    if chunk.isEmpty {
-                        handle.readabilityHandler = nil
-                        signalEOF()
-                        return
-                    }
-
-                    var shouldSendConfirm = false
-                    var shouldAbortMismatch = false
-                    var passwordAttemptToRun: Int? = nil
-
-                    lock.lock()
-                    collected.append(chunk)
-                    let chunkText = ShellRunner.stripANSI(String(decoding: chunk, as: UTF8.self))
-
-                    if !confirmScheduled && chunkText.contains("Enter confirm") {
-                        let fullText = ShellRunner.stripANSI(String(decoding: collected, as: UTF8.self))
-                        confirmScheduled = true
-                        if self.livePreviewMatchesExpectedApp(fullText, expectedAppPath: expectedAppPath) {
-                            shouldSendConfirm = true
-                        } else {
-                            previewMismatchAbort = true
-                            shouldAbortMismatch = true
-                        }
-                    } else if !confirmScheduled && collected.count >= 64 {
-                        // Catch `"Enter confirm"` split across two adjacent chunks without regex-scanning the whole buffer.
-                        let tailLen = min(collected.count, 512)
-                        let tailSlice = collected.suffix(tailLen)
-                        let tailText = ShellRunner.stripANSI(String(decoding: tailSlice, as: UTF8.self))
-                        if tailText.contains("Enter confirm") {
-                            let fullText = ShellRunner.stripANSI(String(decoding: collected, as: UTF8.self))
-                            confirmScheduled = true
-                            if self.livePreviewMatchesExpectedApp(fullText, expectedAppPath: expectedAppPath) {
-                                shouldSendConfirm = true
-                            } else {
-                                previewMismatchAbort = true
-                                shouldAbortMismatch = true
-                            }
-                        }
-                    } else if confirmSent && !passwordInFlight && passwordAttempts < 3 && collected.count > handledPasswordByteOffset {
-                        let unseenData = collected.subdata(in: handledPasswordByteOffset..<collected.count)
-                        let unseen = ShellRunner.stripANSI(String(decoding: unseenData, as: UTF8.self))
-                        if Self.looksLikeSudoPasswordPrompt(unseen) {
-                            passwordInFlight = true
-                            passwordAttempts += 1
-                            handledPasswordByteOffset = collected.count
-                            passwordAttemptToRun = passwordAttempts
-                        }
-                    }
-                    lock.unlock()
-
-                    if shouldAbortMismatch {
-                        writeToStdinSync(Data([0x1B]))
-                        if proc.isRunning { proc.terminate() }
-                        return
-                    }
-
-                    if shouldSendConfirm {
-                        // Allow Mole's drain_pending_input (perl 10ms idle drain) to finish before sending Enter.
-                        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) {
-                            guard proc.isRunning else { return }
-                            lock.lock()
-                            confirmSent = true
-                            handledPasswordByteOffset = collected.count
-                            lock.unlock()
-                            writeToStdin(Data("\n".utf8))
-                        }
-                    }
-
-                    if let attempt = passwordAttemptToRun {
-                        Task {
-                            lock.withLock {
-                                if !timerSuspended {
-                                    timer.suspend()
-                                    timerSuspended = true
-                                }
-                            }
-                            let password = await passwordProvider(appDisplayName, attempt)
-                            lock.withLock {
-                                if timerSuspended {
-                                    timer.schedule(deadline: .now() + timeoutSeconds)
-                                    timer.resume()
-                                    timerSuspended = false
-                                }
-                            }
-                            if let password {
-                                // Clear passwordInFlight BEFORE writing so an immediate sudo retry prompt is never missed.
-                                lock.withLock {
-                                    passwordInFlight = false
-                                }
-                                writeToStdin(Data((password + "\n").utf8))
-                            } else {
-                                lock.withLock {
-                                    userCancelled = true
-                                    passwordInFlight = false
-                                }
-                                writeToStdinSync(Data([0x03]))
-                                if proc.isRunning {
-                                    proc.terminate()
-                                }
-                            }
-                        }
-                    }
-                }
-
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                    eofGroup.wait()
-                    lock.withLock {
-                        if timerSuspended {
-                            timer.resume()
-                            timerSuspended = false
-                        }
-                        timer.cancel()
-                    }
-                    outPipe.fileHandleForReading.readabilityHandler = nil
-                    closeStdin()
-
-                    lock.lock()
-                    let rawOutput = ShellRunner.stripANSI(String(decoding: collected, as: UTF8.self))
-                    let output = previewMismatchAbort
-                        ? "Failed: Live Mole preview did not uniquely match \(appDisplayName); uninstall aborted"
-                        : rawOutput
-                    let wasCancelled = userCancelled
-                    lock.unlock()
-
-                    finish(MoleRunResult(exitCode: proc.terminationStatus, output: output, cancelled: wasCancelled))
-                } catch {
-                    outPipe.fileHandleForReading.readabilityHandler = nil
-                    signalEOF()
-                    lock.withLock {
-                        if timerSuspended {
-                            timer.resume()
-                            timerSuspended = false
-                        }
-                        timer.cancel()
-                    }
-                    closeStdin()
-                    finish(MoleRunResult(exitCode: -1, output: error.localizedDescription, cancelled: false))
-                }
-            }
-        }
-    }
-
     @MainActor
-    private static func promptForAdminPassword(appName: String, attempt: Int) -> String? {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "Administrator Privileges Required"
-        alert.informativeText = attempt > 1
-            ? "Incorrect password. Enter your macOS password to uninstall \(appName)."
-            : "Mole needs administrator privileges to uninstall \(appName) and its system files."
-        alert.addButton(withTitle: "Uninstall")
-        alert.addButton(withTitle: "Cancel")
-
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.placeholderString = "Password"
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        defer { field.stringValue = "" }
-
-        let response = alert.runModal()
-        guard response == .alertFirstButtonReturn else { return nil }
-        return field.stringValue
+    private static func matchingRunningApps(bundleIDs: Set<String>, normAppPaths: Set<String>) -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { proc in
+            if let bid = proc.bundleIdentifier?.lowercased(), bundleIDs.contains(bid) {
+                return true
+            }
+            if let urlPath = proc.bundleURL?.path, normAppPaths.contains(Self.normalizedPath(urlPath)) {
+                return true
+            }
+            return false
+        }
     }
 
-    private static func looksLikeSudoPasswordPrompt(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.hasSuffix("Password:")
-    }
+    private static func terminateAppsGracefully(bundleIDs: Set<String>, normAppPaths: Set<String>) async {
+        guard !bundleIDs.isEmpty || !normAppPaths.isEmpty else { return }
 
-    private static func extractFailureReason(from output: String, exitCode: Int32) -> String {
-        for rawLine in output.components(separatedBy: .newlines).reversed() {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            if line.contains("Admin access denied") {
-                return "Administrator authorization denied"
-            }
-            if let range = line.range(of: "Uninstall aborted:", options: .caseInsensitive) {
-                let msg = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-                if !msg.isEmpty { return msg }
-            }
-            if line.localizedCaseInsensitiveContains("requires the official")
-                || line.localizedCaseInsensitiveContains("cannot be removed safely") {
-                return line
-            }
-            if let range = line.range(of: "Failed:", options: .caseInsensitive) {
-                let msg = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-                if !msg.isEmpty { return msg }
-            }
-            if line.localizedCaseInsensitiveContains("still running") {
-                return "Application is still running"
-            }
-            if line.localizedCaseInsensitiveContains("permission denied") {
-                return "Permission denied"
+        await MainActor.run {
+            for proc in Self.matchingRunningApps(bundleIDs: bundleIDs, normAppPaths: normAppPaths) {
+                proc.terminate()
             }
         }
-        return exitCode == 0 ? "Application could not be removed" : "Mole uninstall exited with status \(exitCode)"
+
+        // Wait up to 500 ms for graceful exit
+        for _ in 0..<10 {
+            let anyAlive = await MainActor.run {
+                !Self.matchingRunningApps(bundleIDs: bundleIDs, normAppPaths: normAppPaths).isEmpty
+            }
+            if !anyAlive { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        // Force-terminate any survivors
+        await MainActor.run {
+            for proc in Self.matchingRunningApps(bundleIDs: bundleIDs, normAppPaths: normAppPaths) {
+                proc.forceTerminate()
+            }
+        }
+        try? await Task.sleep(nanoseconds: 150_000_000)
+    }
+
+    private static func sanitizeAdminPaths(_ paths: [String]) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for raw in paths {
+            let norm = normalizedPath(raw)
+            guard norm.hasPrefix("/"),
+                  norm.rangeOfCharacter(from: .controlCharacters) == nil,
+                  norm.rangeOfCharacter(from: .newlines) == nil,
+                  !norm.contains("\0"),
+                  ShellRunner.isSafeRemovalPath(norm),
+                  seen.insert(norm).inserted else {
+                continue
+            }
+            out.append(norm)
+        }
+        return out
+    }
+
+    private static func likelyNeedsAdminRemoval(path: String) -> Bool {
+        let norm = normalizedPath(path)
+        var st = stat()
+        guard lstat(norm, &st) == 0 else { return false }
+        if st.st_uid == 0 && geteuid() != 0 {
+            return true
+        }
+        let parentDir = (norm as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty && access(parentDir, W_OK) != 0 {
+            return true
+        }
+        return false
+    }
+
+    private static func removeWithSingleAdminPrompt(
+        paths: [String],
+        uid: uid_t,
+        primaryAppsByLeftoverPath: [String: Set<String>] = [:]
+    ) async -> (cancelled: Bool, errorMessage: String?) {
+        let cleanPaths = sanitizeAdminPaths(paths)
+        guard !cleanPaths.isEmpty else { return (false, nil) }
+        let cleanPathSet = Set(cleanPaths)
+
+        var commands: [String] = ["rc=0"]
+        for path in cleanPaths where path.hasPrefix("/Library/LaunchDaemons/") && path.hasSuffix(".plist") {
+            let escaped = shellSingleQuote(path)
+            commands.append("/bin/launchctl bootout system \(escaped) 2>/dev/null || true")
+        }
+        for path in cleanPaths where path.hasPrefix("/Library/LaunchAgents/") && path.hasSuffix(".plist") {
+            let escaped = shellSingleQuote(path)
+            commands.append("/bin/launchctl bootout gui/\(uid) \(escaped) 2>/dev/null || true")
+        }
+
+        var ungatedPaths: [String] = []
+        var gatedPaths: [(path: String, owners: [String])] = []
+        for path in cleanPaths {
+            let owners = (primaryAppsByLeftoverPath[path] ?? [])
+                .map { normalizedPath($0) }
+                .filter { $0 != path && cleanPathSet.contains($0) }
+                .sorted()
+            if owners.isEmpty {
+                ungatedPaths.append(path)
+            } else {
+                gatedPaths.append((path: path, owners: owners))
+            }
+        }
+
+        for path in ungatedPaths {
+            let escaped = shellSingleQuote(path)
+            commands.append("/bin/rm -rf -- \(escaped) || rc=1")
+        }
+        for entry in gatedPaths {
+            let escaped = shellSingleQuote(entry.path)
+            let cond = entry.owners
+                .map { owner in
+                    let escapedOwner = shellSingleQuote(owner)
+                    return "[ ! -e \(escapedOwner) ] && [ ! -L \(escapedOwner) ]"
+                }
+                .joined(separator: " && ")
+            commands.append("if \(cond); then /bin/rm -rf -- \(escaped) || rc=1; else rc=1; fi")
+        }
+        commands.append("exit $rc")
+
+        let shellScript = commands.joined(separator: "; ")
+        let asScript = "do shell script \"\(appleScriptEscape(shellScript))\" with administrator privileges with prompt \"Mirix Cleaner needs administrator privileges to remove remaining app files.\""
+
+        let res = await ShellRunner.run(
+            executable: "/usr/bin/osascript",
+            arguments: ["-e", asScript],
+            timeoutSeconds: 180
+        )
+
+        if res.exitCode == 0 {
+            return (false, nil)
+        }
+        let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if err.contains("-128")
+            || err.localizedCaseInsensitiveContains("user canceled")
+            || err.localizedCaseInsensitiveContains("user cancelled") {
+            return (true, nil)
+        }
+        return (false, err.isEmpty ? "Administrator removal failed" : err)
+    }
+
+    private static func trashHomebrewCaskroomRecord(token: String?) {
+        guard let token, isSafeSinglePathComponent(token) else { return }
+        let fm = FileManager.default
+        for root in caskroomRoots {
+            let caskDir = "\(root)/\(token)"
+            let normCaskDir = normalizedPath(caskDir)
+            let caskPrefix = normCaskDir + "/"
+            let binDir = root == "/opt/homebrew/Caskroom" ? "/opt/homebrew/bin" : "/usr/local/bin"
+
+            if ShellRunner.isSafeRemovalPath(caskDir), pathExists(caskDir) {
+                _ = ShellRunner.removeItem(atPath: caskDir, moveToTrash: true)
+            }
+
+            // Clean up broken symlinks in Homebrew bin pointing into the removed Caskroom/<token>/ directory
+            guard !pathExists(caskDir),
+                  let binEntries = try? fm.contentsOfDirectory(atPath: binDir) else {
+                continue
+            }
+            for entry in binEntries {
+                let linkPath = "\(binDir)/\(entry)"
+                guard isSymlink(linkPath),
+                      let rawDest = try? fm.destinationOfSymbolicLink(atPath: linkPath) else {
+                    continue
+                }
+                let resolvedDest = rawDest.hasPrefix("/")
+                    ? rawDest
+                    : (binDir as NSString).appendingPathComponent(rawDest)
+                let normDest = normalizedPath(resolvedDest)
+                if (normDest == normCaskDir || normDest.hasPrefix(caskPrefix))
+                    && !fm.fileExists(atPath: linkPath)
+                    && ShellRunner.isSafeRemovalPath(linkPath) {
+                    try? fm.removeItem(atPath: linkPath)
+                }
+            }
+        }
+    }
+
+    // MARK: - Homebrew Cask Mapping
+
+    private static func buildHomebrewCaskMap() -> HomebrewCaskMap {
+        let fm = FileManager.default
+        var byAppPath: [String: String] = [:]
+        var fallbackByKey: [String: String] = [:]
+
+        for root in caskroomRoots {
+            guard let tokens = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for token in tokens where !token.hasPrefix(".") {
+                let tokenDir = "\(root)/\(token)"
+                var hasLiveAppSymlink = false
+
+                if let versions = try? fm.contentsOfDirectory(atPath: tokenDir) {
+                    for version in versions where !version.hasPrefix(".") {
+                        let versionDir = "\(tokenDir)/\(version)"
+                        guard let entries = try? fm.contentsOfDirectory(atPath: versionDir) else { continue }
+                        for entry in entries where entry.hasSuffix(".app") {
+                            let linkPath = "\(versionDir)/\(entry)"
+                            guard let rawDest = try? fm.destinationOfSymbolicLink(atPath: linkPath) else { continue }
+                            let resolvedDest = rawDest.hasPrefix("/")
+                                ? rawDest
+                                : (versionDir as NSString).appendingPathComponent(rawDest)
+                            let normDest = normalizedPath(resolvedDest)
+                            byAppPath[normDest] = token
+                            if pathExists(normDest) {
+                                hasLiveAppSymlink = true
+                            }
+                        }
+                    }
+                }
+
+                if !hasLiveAppSymlink {
+                    let lower = token.lowercased()
+                    let compact = lower.replacingOccurrences(of: "-", with: "")
+                    if fallbackByKey[lower] == nil { fallbackByKey[lower] = token }
+                    if fallbackByKey[compact] == nil { fallbackByKey[compact] = token }
+                }
+            }
+        }
+
+        return HomebrewCaskMap(byAppPath: byAppPath, fallbackByKey: fallbackByKey)
+    }
+
+    // MARK: - Metadata & Variant Helpers
+
+    private static func probeRecentActivityShallow(
+        home: String,
+        appName: String,
+        rawName: String,
+        bundleID: String,
+        appPath: String
+    ) -> Date? {
+        var latest = spotlightLastUsedDate(for: appPath)
+
+        func bumpDate(_ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return }
+            let ts = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+            let mod = Date(timeIntervalSince1970: ts)
+            if latest == nil || mod > latest! {
+                latest = mod
+            }
+        }
+
+        let candidates = Set([appName, rawName, bundleID].filter { $0.count >= 3 && isSafeToken($0) })
+        for name in candidates {
+            bumpDate("\(home)/Library/Application Support/\(name)")
+            bumpDate("\(home)/Library/Caches/\(name)")
+        }
+
+        if isValidBundleID(bundleID) {
+            bumpDate("\(home)/Library/Preferences/\(bundleID).plist")
+            bumpDate("\(home)/Library/Containers/\(bundleID)")
+            bumpDate("\(home)/Library/Saved Application State/\(bundleID).savedState")
+        }
+
+        return latest
+    }
+
+    private static func collectSiblingAppNames(home: String, excludingNormalizedAppPath: String) -> Set<String> {
+        let fm = FileManager.default
+        let searchDirs = ["/Applications", "\(home)/Applications"]
+        var names = Set<String>()
+
+        func record(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { return }
+            names.insert(trimmed)
+            names.insert(trimmed.replacingOccurrences(of: " ", with: ""))
+            names.insert(trimmed.replacingOccurrences(of: " ", with: "-"))
+            names.insert(trimmed.replacingOccurrences(of: " ", with: "_"))
+        }
+
+        for dir in searchDirs {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for entry in entries where entry.hasSuffix(".app") {
+                let fullPath = "\(dir)/\(entry)"
+                if normalizedPath(fullPath) == excludingNormalizedAppPath { continue }
+                let rawName = URL(fileURLWithPath: fullPath).deletingPathExtension().lastPathComponent
+                record(rawName)
+                if let dict = NSDictionary(contentsOfFile: "\(fullPath)/Contents/Info.plist") {
+                    if let dn = dict["CFBundleDisplayName"] as? String { record(dn) }
+                    if let bn = dict["CFBundleName"] as? String { record(bn) }
+                }
+            }
+        }
+        return names
+    }
+
+    private static func buildNameVariants(
+        displayName: String,
+        rawName: String,
+        cfBundleName: String,
+        bundleID: String,
+        siblingAppNames: Set<String>
+    ) -> (exact: [String], nonGeneric: [String], xdg: [String], stripped: [String]) {
+        var exactSeeds: [String] = []
+        var nonGenericSeeds: [String] = []
+        var strippedSeeds: [String] = []
+        var seenExactSeeds = Set<String>()
+        var seenNonGenericSeeds = Set<String>()
+        var seenStrippedSeeds = Set<String>()
+
+        func pushExact(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isSafeName(trimmed) else { return }
+            guard !ultraGenericExactNames.contains(trimmed.lowercased()) else { return }
+            if seenExactSeeds.insert(trimmed.lowercased()).inserted {
+                exactSeeds.append(trimmed)
+            }
+        }
+
+        func pushNonGeneric(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isSafeName(trimmed), trimmed.count >= 3 else { return }
+            guard !genericNames.contains(trimmed.lowercased()) else { return }
+            if seenNonGenericSeeds.insert(trimmed.lowercased()).inserted {
+                nonGenericSeeds.append(trimmed)
+            }
+            pushExact(trimmed)
+        }
+
+        func normalizedForms(_ value: String) -> [String] {
+            let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return [
+                lower,
+                lower.replacingOccurrences(of: " ", with: ""),
+                lower.replacingOccurrences(of: " ", with: "-"),
+                lower.replacingOccurrences(of: " ", with: "_")
+            ]
+        }
+
+        func pushStripped(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            guard isSafeName(trimmed), trimmed.count >= 3,
+                  !genericNames.contains(lower),
+                  !vendorNames.contains(lower) else {
+                return
+            }
+            // Never include a channel/version-stripped base name that matches another installed sibling app
+            if normalizedForms(trimmed).contains(where: { siblingAppNames.contains($0) }) {
+                return
+            }
+            if seenStrippedSeeds.insert(lower).inserted {
+                strippedSeeds.append(trimmed)
+            }
+        }
+
+        let rawTrimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawMatchesSibling = normalizedForms(rawTrimmed).contains(where: { siblingAppNames.contains($0) })
+        let rawStripped = stripChannelOrVersionSuffix(from: rawTrimmed) ?? stripNumberedSuffix(from: rawTrimmed)
+        let rawStrippedForms = rawStripped.map { Set(normalizedForms($0)) } ?? []
+
+        func shouldRouteOnlyToStripped(_ candidate: String) -> Bool {
+            let candidateForms = normalizedForms(candidate)
+            if let rawStripped,
+               candidate.caseInsensitiveCompare(rawStripped) == .orderedSame
+                || candidateForms.contains(where: { rawStrippedForms.contains($0) }) {
+                return true
+            }
+            if !rawMatchesSibling && candidateForms.contains(where: { siblingAppNames.contains($0) }) {
+                return true
+            }
+            return false
+        }
+
+        for (isDisplayName, seed) in [(true, displayName), (false, rawName)] {
+            let trimmed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isSafeName(trimmed) else { continue }
+            if isDisplayName && shouldRouteOnlyToStripped(trimmed) {
+                pushStripped(trimmed)
+            } else {
+                pushExact(trimmed)
+                if !genericNames.contains(trimmed.lowercased()) && trimmed.count >= 3 {
+                    pushNonGeneric(trimmed)
+                }
+            }
+
+            if let channelStripped = stripChannelOrVersionSuffix(from: trimmed) {
+                pushStripped(channelStripped)
+            }
+
+            if !cfBundleName.isEmpty,
+               let numStripped = stripNumberedSuffix(from: trimmed),
+               numStripped.caseInsensitiveCompare(cfBundleName) == .orderedSame {
+                pushStripped(numStripped)
+            }
+        }
+
+        // CamelCase bundleID leaf (e.g. one.ayugram.AyuGramDesktop -> AyuGramDesktop, AyuGram Desktop)
+        if !bundleID.isEmpty, let leafSub = bundleID.split(separator: ".").last {
+            let leaf = String(leafSub)
+            if isSafeName(leaf), leaf.count >= 3, !genericNames.contains(leaf.lowercased()) {
+                if shouldRouteOnlyToStripped(leaf) {
+                    pushStripped(leaf)
+                } else {
+                    pushNonGeneric(leaf)
+                }
+                let spaced = splitCamelCase(leaf)
+                if spaced != leaf, isSafeName(spaced), !genericNames.contains(spaced.lowercased()) {
+                    if shouldRouteOnlyToStripped(spaced) {
+                        pushStripped(spaced)
+                    } else {
+                        pushNonGeneric(spaced)
+                    }
+                }
+            }
+        }
+
+        func expandForms(_ seeds: [String]) -> [String] {
+            var out: [String] = []
+            var seen = Set<String>()
+            for seed in seeds {
+                let forms = [
+                    seed,
+                    seed.replacingOccurrences(of: " ", with: ""),
+                    seed.replacingOccurrences(of: " ", with: "-"),
+                    seed.replacingOccurrences(of: " ", with: "_")
+                ]
+                for f in forms {
+                    for v in [f, f.lowercased()] {
+                        guard isSafeName(v) else { continue }
+                        if seen.insert(v.lowercased()).inserted {
+                            out.append(v)
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        let exact = expandForms(exactSeeds)
+        let nonGeneric = expandForms(nonGenericSeeds)
+        let exactLowerSet = Set(exact.map { $0.lowercased() })
+        let stripped = expandForms(strippedSeeds).filter { !exactLowerSet.contains($0.lowercased()) }
+
+        var xdg: [String] = []
+        var seenXDG = Set<String>()
+        for seed in nonGenericSeeds {
+            let forms = [
+                seed.lowercased(),
+                seed.lowercased().replacingOccurrences(of: " ", with: ""),
+                seed.lowercased().replacingOccurrences(of: " ", with: "-"),
+                seed.lowercased().replacingOccurrences(of: " ", with: "_")
+            ]
+            for f in forms {
+                guard f.count >= 3,
+                      isSafeName(f),
+                      !genericNames.contains(f),
+                      !independentCLIRoots.contains(f) else { continue }
+                if seenXDG.insert(f).inserted {
+                    xdg.append(f)
+                }
+            }
+        }
+
+        return (exact, nonGeneric, xdg, stripped)
+    }
+
+    private static func stripChannelOrVersionSuffix(from name: String) -> String? {
+        let lower = name.lowercased()
+        for suffix in channelSuffixes {
+            let sl = suffix.lowercased()
+            for sep in [" ", "-", "_"] {
+                let tail = sep + sl
+                if lower.hasSuffix(tail) {
+                    let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_"))
+                    let base = String(name.dropLast(tail.count)).trimmingCharacters(in: trimSet)
+                    if !base.isEmpty { return base }
+                }
+            }
+        }
+        // Strip trailing version number (e.g. "App v2.1", "App 3.0")
+        if let range = name.range(of: #"[\s_-]+v?\d+(?:\.\d+)+$"#, options: [.regularExpression, .caseInsensitive]) {
+            let base = String(name[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !base.isEmpty { return base }
+        }
+        return nil
+    }
+
+    private static func stripNumberedSuffix(from name: String) -> String? {
+        guard let range = name.range(of: #"[\s_-]+\d+$"#, options: .regularExpression) else { return nil }
+        let base = String(name[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return base.isEmpty ? nil : base
+    }
+
+    private static func splitCamelCase(_ text: String) -> String {
+        let step1 = text.replacingOccurrences(of: #"([A-Z]+)([A-Z][a-z])"#, with: "$1 $2", options: .regularExpression)
+        return step1.replacingOccurrences(of: #"([a-z0-9])([A-Z])"#, with: "$1 $2", options: .regularExpression)
+    }
+
+    private static func collectEmbeddedBundleIDs(appPath: String, excluding mainBundleID: String) -> [String] {
+        let fm = FileManager.default
+        let excludeLower = mainBundleID.lowercased()
+        var found: [String] = []
+        var seen = Set<String>()
+
+        let scanSpecs: [(dir: String, suffix: String)] = [
+            ("\(appPath)/Contents/PlugIns", ".appex"),
+            ("\(appPath)/Contents/Library/LoginItems", ".app"),
+            ("\(appPath)/Contents/XPCServices", ".xpc")
+        ]
+
+        for spec in scanSpecs {
+            guard let entries = try? fm.contentsOfDirectory(atPath: spec.dir) else { continue }
+            for entry in entries where entry.hasSuffix(spec.suffix) {
+                let plistPath = "\(spec.dir)/\(entry)/Contents/Info.plist"
+                guard let dict = NSDictionary(contentsOfFile: plistPath),
+                      let bid = dict["CFBundleIdentifier"] as? String,
+                      isValidBundleID(bid) else { continue }
+                let lower = bid.lowercased()
+                if sharedFrameworkBundleIDPrefixes.contains(where: { prefix in
+                    lower.hasPrefix(prefix) && !excludeLower.hasPrefix(prefix)
+                }) {
+                    continue
+                }
+                if lower != excludeLower, seen.insert(lower).inserted {
+                    found.append(bid)
+                }
+            }
+        }
+        return found
+    }
+
+    private static func launchPlistReferencesAppPath(_ plistPath: String, normalizedAppPath: String) -> Bool {
+        var st = stat()
+        guard lstat(plistPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= 256_000 else {
+            return false
+        }
+        guard let dict = NSDictionary(contentsOfFile: plistPath) else { return false }
+        let appPrefix = normalizedAppPath + "/"
+
+        func matches(_ raw: String) -> Bool {
+            guard raw.hasPrefix("/") else { return false }
+            let norm = normalizedPath(raw)
+            return norm == normalizedAppPath || norm.hasPrefix(appPrefix)
+        }
+
+        if let prog = dict["Program"] as? String, matches(prog) {
+            return true
+        }
+        if let args = dict["ProgramArguments"] as? [String], args.contains(where: matches) {
+            return true
+        }
+        return false
+    }
+
+    private static func nativeMessagingHostReferencesAppPath(_ jsonPath: String, normalizedAppPath: String) -> Bool {
+        var st = stat()
+        guard lstat(jsonPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= 64_000 else {
+            return false
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: jsonPath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let targetPath = obj["path"] as? String,
+              !targetPath.isEmpty else {
+            return false
+        }
+        let norm = normalizedPath(targetPath)
+        return norm == normalizedAppPath || norm.hasPrefix(normalizedAppPath + "/")
+    }
+
+    // MARK: - Validation & Matching Helpers
+
+    private static func isValidBundleID(_ bid: String) -> Bool {
+        guard !bid.isEmpty, bid.count >= 3,
+              !bid.hasPrefix("."), !bid.hasSuffix("."),
+              !bid.contains(".."), !bid.contains("/"), !bid.contains("\\"),
+              !bid.contains("*"), !bid.contains("?"), !bid.contains("["), !bid.contains("]"),
+              !bid.contains("\0") else {
+            return false
+        }
+        let segments = bid.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 2, segments.allSatisfy({ !$0.isEmpty }) else { return false }
+        return bid.unicodeScalars.allSatisfy { s in
+            (s.value >= 48 && s.value <= 57)   // 0-9
+                || (s.value >= 65 && s.value <= 90)  // A-Z
+                || (s.value >= 97 && s.value <= 122) // a-z
+                || s == "." || s == "_" || s == "-" || s == "+"
+        }
+    }
+
+    private static func isSafeName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2,
+              trimmed != ".", trimmed != "..",
+              !trimmed.contains("/"), !trimmed.contains("\\"), !trimmed.contains(".."),
+              !trimmed.contains("*"), !trimmed.contains("?"), !trimmed.contains("["), !trimmed.contains("]"),
+              !trimmed.contains("\0") else {
+            return false
+        }
+        return trimmed.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
+    private static func isSafeToken(_ token: String) -> Bool {
+        guard !token.isEmpty, token != ".", token != "..",
+              !token.contains("/"), !token.contains("\\"), !token.contains(".."), !token.contains("\0") else {
+            return false
+        }
+        return token.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
+    private static func isSafeSinglePathComponent(_ token: String) -> Bool {
+        guard !token.isEmpty, !token.hasPrefix("."), token != "..",
+              !token.contains("/"), !token.contains("\\"), !token.contains("\0"),
+              !token.contains("\n"), !token.contains("\r") else {
+            return false
+        }
+        return true
+    }
+
+    private static func isUUIDString(_ value: String) -> Bool {
+        value.count == 36 && UUID(uuidString: value) != nil
+    }
+
+    private static func hasDisallowedChannelSuffix(
+        entryLower: String,
+        after endIndex: String.Index,
+        bundleIDLower: String
+    ) -> Bool {
+        guard endIndex < entryLower.endIndex else { return false }
+        let sep = entryLower[endIndex]
+        guard sep == "." || sep == "-" || sep == "_" else { return false }
+        let afterSep = entryLower.index(after: endIndex)
+        let remainder = entryLower[afterSep...]
+        let nonTLDTokens = bundleIDLower.split(whereSeparator: { $0 == "." || $0 == "-" || $0 == "_" }).dropFirst()
+        for token in channelBundleTokens {
+            guard remainder.hasPrefix(token) else { continue }
+            guard !nonTLDTokens.contains(Substring(token)) else { continue }
+            let tokenEnd = remainder.index(remainder.startIndex, offsetBy: token.count)
+            if tokenEnd == remainder.endIndex {
+                return true
+            }
+            let nextChar = remainder[tokenEnd]
+            if nextChar == "." || nextChar == "-" || nextChar == "_" || nextChar == " " {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func matchesBundleIDBoundary(entryLower: String, bundleIDLower: String) -> Bool {
+        if entryLower == bundleIDLower { return true }
+        let seps: [Character] = [".", "-", "_"]
+        var searchStart = entryLower.startIndex
+        while let range = entryLower.range(of: bundleIDLower, range: searchStart..<entryLower.endIndex) {
+            defer { searchStart = range.upperBound }
+            let validStart: Bool = {
+                if range.lowerBound == entryLower.startIndex { return true }
+                return seps.contains(entryLower[entryLower.index(before: range.lowerBound)])
+            }()
+            let validEnd: Bool = {
+                if range.upperBound == entryLower.endIndex { return true }
+                return seps.contains(entryLower[range.upperBound])
+            }()
+            guard validStart && validEnd else { continue }
+
+            let isPrefix = range.lowerBound == entryLower.startIndex && range.upperBound < entryLower.endIndex
+            let isSuffix = range.lowerBound > entryLower.startIndex && range.upperBound == entryLower.endIndex
+            let isInfix: Bool = {
+                guard range.lowerBound > entryLower.startIndex && range.upperBound < entryLower.endIndex else { return false }
+                let prev = entryLower[entryLower.index(before: range.lowerBound)]
+                let next = entryLower[range.upperBound]
+                return (prev == "." && (next == "." || next == "-"))
+                    || (prev == "-" && next == ".")
+                    || (prev == "_" && next == ".")
+            }()
+            guard isPrefix || isSuffix || isInfix else { continue }
+            if hasDisallowedChannelSuffix(entryLower: entryLower, after: range.upperBound, bundleIDLower: bundleIDLower) {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+
+    private static func matchesBundleIDPrefixBoundary(entryLower: String, bundleIDLower: String) -> Bool {
+        if entryLower == bundleIDLower { return true }
+        guard entryLower.hasPrefix(bundleIDLower) else { return false }
+        let endIdx = entryLower.index(entryLower.startIndex, offsetBy: bundleIDLower.count)
+        guard endIdx < entryLower.endIndex else { return false }
+        let sep = entryLower[endIdx]
+        guard sep == "." || sep == "-" || sep == "_" else { return false }
+        return !hasDisallowedChannelSuffix(entryLower: entryLower, after: endIdx, bundleIDLower: bundleIDLower)
+    }
+
+    private static func matchesNamePrefixBoundary(entryLower: String, prefixLower: String) -> Bool {
+        if entryLower == prefixLower { return true }
+        guard entryLower.hasPrefix(prefixLower) else { return false }
+        let nextIdx = entryLower.index(entryLower.startIndex, offsetBy: prefixLower.count)
+        let nextChar = entryLower[nextIdx]
+        return nextChar == "-" || nextChar == "_" || nextChar == "." || nextChar == " "
+    }
+
+    static func pathExists(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
+
+    private static func isSymlink(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func pathIsDirectory(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
     }
 
     private static func normalizedPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).standardizedFileURL.path
+        var p = URL(fileURLWithPath: path).standardizedFileURL.path
+        while p.count > 1 && p.hasSuffix("/") {
+            p.removeLast()
+        }
+        return p
     }
 
-    private static func expandTilde(_ path: String, home: String) -> String {
-        if path == "~" { return home }
-        if path.hasPrefix("~/") {
-            return home + String(path.dropFirst(1))
-        }
-        return path
+    private static func shellSingleQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private static func splitMolePathAndSize(_ content: String) -> (path: String, bytes: Int64?) {
-        let trimmed = content.trimmingCharacters(in: .whitespaces)
-        if let range = trimmed.range(of: " · ", options: .backwards) {
-            let candidateSize = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-            if let parsed = ShellRunner.parseHumanBytesIfValid(candidateSize) {
-                let path = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-                return (path, parsed)
-            }
+    private static func appleScriptEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    private static func sectionSortRank(_ section: MoleUninstallSection) -> Int {
+        switch section {
+        case .autoRemove: return 0
+        case .personalDefaultRemove: return 1
+        case .systemAuto: return 2
+        case .personalKept: return 3
+        case .reviewOnly: return 4
         }
-        return (trimmed, nil)
     }
 
     private static func classifyLeftoverKind(path: String, moleSection: MoleUninstallSection) -> LeftoverKind {
@@ -1011,18 +1913,69 @@ final class AppsService: @unchecked Sendable {
         if path.contains("/Library/WebKit/") { return .webKit }
         if path.contains("/Library/Logs/DiagnosticReports/") { return .diagnostics }
         if path.contains("/Library/Logs/") { return .logs }
-        if path.contains("/Library/Saved Application State/") { return .savedState }
+        if path.contains("/Library/Saved Application State/") || path.contains("/Library/Autosave Information/") {
+            return .savedState
+        }
         if path.contains("/Library/LaunchAgents/") || path.contains("/Library/LaunchDaemons/") { return .launchAgent }
         if path.contains("/Library/Application Scripts/") { return .appScripts }
         if path.contains("/Library/Group Containers/") { return .groupContainer }
         if path.contains("/Library/Containers/") { return .container }
-        if path.contains("/Library/Preferences/") { return .preferences }
+        if path.contains("/Library/Preferences/") || path.contains("/Library/SyncedPreferences/") {
+            return .preferences
+        }
         if path.contains("/private/var/db/receipts/") || path.contains("/var/db/receipts/") { return .receipts }
         if path.contains("/Library/Application Support/") { return .appSupport }
         if moleSection == .reviewOnly { return .reviewOnly }
         if moleSection == .systemAuto || path.hasPrefix("/Library/") { return .systemData }
         return .appSupport
     }
+
+    // MARK: - Concurrency Helpers
+
+    private static func runOffCooperativePool<R: Sendable>(
+        _ work: @escaping @Sendable () -> R
+    ) async -> R {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    private static func boundedMap<T: Sendable, R: Sendable>(
+        _ items: [T],
+        maxConcurrency: Int,
+        operation: @escaping @Sendable (T) -> R
+    ) async -> [R] {
+        guard !items.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, items.count))
+        var iterator = items.enumerated().makeIterator()
+        var results = Array<R?>(repeating: nil, count: items.count)
+
+        await withTaskGroup(of: (Int, R).self) { group in
+            for _ in 0..<limit {
+                if let (idx, item) = iterator.next() {
+                    group.addTask {
+                        let value = await runOffCooperativePool { operation(item) }
+                        return (idx, value)
+                    }
+                }
+            }
+            while let (idx, value) = await group.next() {
+                results[idx] = value
+                if let (nextIdx, nextItem) = iterator.next() {
+                    group.addTask {
+                        let nextValue = await runOffCooperativePool { operation(nextItem) }
+                        return (nextIdx, nextValue)
+                    }
+                }
+            }
+        }
+
+        return results.compactMap { $0 }
+    }
+
+    // MARK: - Homebrew Updates & Startup Items
 
     func checkHomebrewUpdates() async -> [AppUpdateItem] {
         guard let brew = ShellRunner.brewPath else { return [] }
@@ -1087,16 +2040,18 @@ final class AppsService: @unchecked Sendable {
         }
 
         let runningCopy = runningLabels
-        return await Task.detached(priority: .userInitiated) {
+        let homePath = self.home
+        return await Self.runOffCooperativePool {
+            let fm = FileManager.default
             let locations: [(String, String)] = [
-                ("User", "\(self.home)/Library/LaunchAgents"),
+                ("User", "\(homePath)/Library/LaunchAgents"),
                 ("System", "/Library/LaunchAgents"),
                 ("Daemon", "/Library/LaunchDaemons")
             ]
             var results: [StartupItem] = []
 
             for (scope, dir) in locations {
-                guard let entries = try? self.fm.contentsOfDirectory(atPath: dir) else { continue }
+                guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
                 for entry in entries where entry.hasSuffix(".plist") {
                     let full = "\(dir)/\(entry)"
                     guard let dict = NSDictionary(contentsOfFile: full) else { continue }
@@ -1118,7 +2073,7 @@ final class AppsService: @unchecked Sendable {
                 }
             }
             return results.sorted { $0.label.lowercased() < $1.label.lowercased() }
-        }.value
+        }
     }
 
     func toggleStartupItem(_ item: StartupItem, enable: Bool) async -> Bool {
@@ -1131,7 +2086,7 @@ final class AppsService: @unchecked Sendable {
         return res.exitCode == 0
     }
 
-    private func spotlightLastUsedDate(for path: String) -> Date? {
+    private static func spotlightLastUsedDate(for path: String) -> Date? {
         guard let item = MDItemCreate(kCFAllocatorDefault, path as CFString),
               let value = MDItemCopyAttribute(item, kMDItemLastUsedDate) else {
             return nil

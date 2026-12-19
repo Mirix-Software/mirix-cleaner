@@ -43,6 +43,7 @@ final class CleanScreenController {
     }
 
     func dismiss() {
+        guard !windows.isEmpty || keyMonitor != nil else { return }
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil

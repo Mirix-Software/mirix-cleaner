@@ -3,12 +3,12 @@
 [![CI](https://github.com/aerosstube/mirix-cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/aerosstube/mirix-cleaner/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/aerosstube/mirix-cleaner?color=55D497)](https://github.com/aerosstube/mirix-cleaner/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-222738?logo=apple)](https://github.com/aerosstube/mirix-cleaner/releases)
-[![Powered by Mole](https://img.shields.io/badge/Powered%20by-Mole%20CLI-E6B84C)](https://github.com/tw93/Mole)
+[![Native Swift](https://img.shields.io/badge/Engine-Native%20Swift%20%26%20Darwin-E6B84C)](./AGENTS.md)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 
-**Mirix Cleaner** is a free, open-source, native macOS SwiftUI **GUI for [Mole](https://github.com/tw93/Mole)** (`mo`), the fast open-source macOS cleaner, optimizer, disk analyzer, and live system monitor.
+**Mirix Cleaner** is a free, open-source, 100% native macOS SwiftUI cleaner, optimizer, disk analyzer, and live system monitor.
 
-Mirix Cleaner wraps the open-source **[Mole CLI](https://github.com/tw93/Mole)** directly inside the `.app` bundle (`Contents/Resources/mole`) so it works out of the box with zero extra setup, and pairs it with native macOS APIs (SceneKit 3D planets, in-process AppleSMC IOKit telemetry, `IOPSCopyPowerSourcesByType` accessory battery rings, `IOAccelerator` GPU utilization, Mach `host_statistics64`, `proc_pid_rusage`, `CoreWLAN`, `nettop`, and `networkQuality`).
+Built with zero external cleaner CLI dependencies, Mirix Cleaner runs directly on macOS native APIs - Darwin `getattrlistbulk(2)` parallel APFS scanning, SceneKit 3D planets, in-process AppleSMC IOKit telemetry, `IOPSCopyPowerSourcesByType` accessory battery rings, `IOAccelerator` GPU utilization, Mach `host_statistics64`, `proc_pid_rusage`, `CoreWLAN`, `CoreServices`, `ServiceManagement`, `nettop`, and `networkQuality`.
 
 ---
 
@@ -35,17 +35,17 @@ Mirix Cleaner wraps the open-source **[Mole CLI](https://github.com/tw93/Mole)**
 
 ## Features
 
-- **Clean (Earth)** - Scans caches, logs, developer artifacts, installers, and orphaned leftovers via bundled `mo clean --dry-run`, with category-by-category review and safe Move-to-Trash cleanup. Includes the **AI Tool Cleanup & Care (Moon)** screen for Claude, Codex, Cursor, Antigravity, Gemini CLI, and Ollama caches and old worktrees.
+- **Clean (Earth)** - Scans caches, logs, developer artifacts, installers, and orphaned leftovers natively in Swift/Darwin, with category-by-category review and safe Move-to-Trash or direct cleanup. Includes the **AI Tool Cleanup & Care (Moon)** screen for Claude, Codex, Cursor, Antigravity, Gemini CLI, and Ollama caches and old worktrees.
 - **Apps (Mars)** - Full app uninstaller (`Uninstall`) showing real app bundle sizes, deep data sizes, `App Store` / `Homebrew` badges, live running state, and expandable leftovers (`Ready to remove` and `More to review`). Also includes **Homebrew Cask Updates** (`Updates`) and **Login items / Background services** toggles (`Startup`).
-- **Optimize (Mercury)** - Safe macOS maintenance routines powered by `mo optimize` (DNS cache, QuickLook, LaunchServices, saved states, font caches, Spotlight/system checks).
-- **Analyze (Jupiter)** - Fast whole-disk and per-folder **Squarified Treemap** powered by `mo analyze --json`, with breadcrumb navigation, `This Folder` / `Largest Files` switcher, multi-select `Select` mode, Reveal in Finder, and Move to Trash.
+- **Optimize (Mercury)** - Safe native macOS maintenance routines (DNS cache, QuickLook, LaunchServices, saved states, font caches, Spotlight/system checks).
+- **Analyze (Jupiter)** - Fast whole-disk and per-folder **Squarified Treemap** powered by native Darwin `getattrlistbulk(2)` parallel scanning (`FastDiskScanner`), with breadcrumb navigation, `This Folder` / `Largest Files` switcher, multi-select `Select` mode, Reveal in Finder, and Move to Trash.
 - **Status (Sun)** - Real-time 0.5-second hardware dashboard:
   - **Health** score with system metadata popover (`Chip`, `CPU/GPU Cores`, `Memory`, `macOS` build, `Model Identifier`, `Uptime`).
   - **CPU / GPU / Memory** live per-core E+P bars, `IOAccelerator` GPU sparkline, Mach memory breakdown (`App / Wired / Compressed`), and session peak temperatures (`Max`).
   - **Battery** 0.5s real-time `AppleSMC PSTR` wattage sparkline, adapter telemetry popover, and live circular rings for MacBook + connected Bluetooth accessories (AirPods, charging cases, peripherals via `IOPSCopyPowerSourcesByType`).
   - **Free Space / Network / Fan** disk I/O speeds, dual-line Download + Upload curves, `CoreWLAN` Wi-Fi signal/PHY/band + copyable IPv4 & Public IP, and real `AppleSMC` fan control (`Auto`, `Cool`, `Max`).
   - **Process Table & Inspector** grouped by application using real `phys_footprint`, sortable columns, inline search, pinned rows, 7-action menu, and a full **Process Detail Inspector** modal (parent process tree, threads, open files, disk I/O, executable, command, working directory, child processes).
-- **Quick Tools & Menu Bar** - Animated monochrome menu bar comet-star icon (accelerates with CPU load, pause/flip in Settings), full live Menu Bar popover with toggleable `Memory / % CPU` process sort, **Keep Screen On** (`caffeinate`), **Clean Screen** blackout overlay, **Hide Desktop**, and floating **Network & Speed Test** panel (`nettop` + Apple `networkQuality`).
+- **Quick Tools & Menu Bar** - Animated monochrome menu bar comet-star icon (accelerates with CPU load, pause/flip in Settings), full live Menu Bar popover with toggleable `Memory / % CPU` process sort, **Keep Screen On** (native IOKit `IOPMAssertion`), **Clean Screen** blackout overlay, **Hide Desktop**, and floating **Network & Speed Test** panel (`nettop` + Apple `networkQuality`).
 
 ---
 
@@ -65,7 +65,7 @@ xattr -cr "/Applications/Mirix Cleaner.app"
 
 ### Build from Source
 
-Requires Xcode Command Line Tools (`xcode-select --install`) and [Homebrew](https://brew.sh) (used to stage the open-source `mole` CLI inside the bundle):
+Requires Xcode Command Line Tools (`xcode-select --install`). No external CLI dependencies are required:
 
 ```bash
 git clone https://github.com/aerosstube/mirix-cleaner.git
@@ -86,7 +86,7 @@ APP_VERSION=1.0.0 ./Scripts/package_release.sh
 
 GitHub Actions handles CI and Releases automatically:
 
-- **CI (`.github/workflows/ci.yml`)** runs on every push to `main` and pull request on `macos-15`, staging `mole`, compiling Swift + `mirix-smc`, and verifying bundle integrity and codesigning.
+- **CI (`.github/workflows/ci.yml`)** runs on every push to `main` and pull request on `macos-latest`, compiling Swift + `mirix-smc` and verifying bundle integrity and codesigning.
 - **Release (`.github/workflows/release.yml`)** runs automatically when pushing a version tag:
 
 ```bash
@@ -94,19 +94,18 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-This builds `Mirix Cleaner.app` with the latest open-source `mole` CLI bundled inside, creates `Mirix-Cleaner-1.0.0-arm64.dmg`, `Mirix-Cleaner-1.0.0-arm64.zip`, and `SHA256SUMS.txt`, and publishes a GitHub Release with generated release notes.
+This builds `Mirix Cleaner.app` as a self-contained native macOS binary, creates `Mirix-Cleaner-1.0.0-arm64.dmg`, `Mirix-Cleaner-1.0.0-arm64.zip`, and `SHA256SUMS.txt`, and publishes a GitHub Release with generated release notes.
 
 ---
 
-## Powered by Mole
+## Architecture
 
-Mirix Cleaner is a native macOS GUI built on top of the open-source **[Mole](https://github.com/tw93/Mole)** CLI project created by [tw93](https://github.com/tw93):
+Mirix Cleaner is a pure native Swift + C macOS application with zero bundled third-party cleaner CLIs:
 
-- Upstream Mole CLI repository: **https://github.com/tw93/Mole**
-- Mole project website: **https://mole.fit**
-
-All core cleaning catalogs, system optimization routines, disk analyzer (`analyze-go`), and status telemetry streams are powered by `mo` (bundled verbatim inside `Mirix Cleaner.app/Contents/Resources/mole` under `GPL-3.0-or-later`).
+- **Disk & Cleanup:** `FastDiskScanner` uses parallel Darwin `getattrlistbulk(2)` APFS traversal with hardlink deduplication, `SF_DATALESS` iCloud protection, same-volume guards, and in-memory folder navigation.
+- **Hardware Telemetry:** In-process IOKit (`AppleSMC`, `IOAccelerator`, `IOPSCopyPowerSourcesByType`), Mach (`host_statistics64`, `proc_pid_rusage`), `getifaddrs`, and `CoreWLAN` keep 0.5s telemetry strictly subprocess-free.
+- **Fan Control:** Dedicated native helper binary (`Contents/MacOS/mirix-smc`) for admin-authorized SMC fan preset writes (`Auto`, `Cool`, `Max`).
 
 ## License
 
-Released under the **GNU General Public License v3.0 (GPL-3.0-or-later)** — see [LICENSE](./LICENSE).
+Released under the **GNU General Public License v3.0 (GPL-3.0-or-later)** - see [LICENSE](./LICENSE).
