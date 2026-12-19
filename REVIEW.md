@@ -30,7 +30,7 @@ Code review guide and checklist for human reviewers and independent review agent
 - **File deletion & shell execution:**
   - Respect `moveCachesToTrash` and use `FileManager.trashItem` for app/leftover removal unless explicitly configured otherwise.
   - Never interpolate untrusted file paths, process names, or URLs into shell or AppleScript strings without safe argument arrays or strict escaping.
-  - Never invoke interactive `mo purge` non-interactively.
+  - Keep cleaning, optimization, analysis, and telemetry native (zero external cleaner CLI dependencies).
   - Never print, log, or commit secrets, tokens, `.env`, or user-private data.
 
 ## 3. macOS Process, Memory & Telemetry Correctness
@@ -58,6 +58,6 @@ Code review guide and checklist for human reviewers and independent review agent
 ## 5. Build, Verification & Repository Hygiene
 
 - `./Scripts/build_app.sh` compiles with **0 Swift warnings and 0 errors**; any new Apple framework import is declared in both `Scripts/build_app.sh` and `Package.swift`.
-- `codesign --verify --deep --strict "dist/Mirix Cleaner.app"` passes and bundled `Contents/Resources/mole/mole --version` executes standalone.
-- Diff is scoped strictly to the task with no committed binaries (`Vendor/`, `dist/`, `.build/`), `.DS_Store`, or temporary `/tmp` test files.
+- `codesign --verify --deep --strict "dist/Mirix Cleaner.app"` passes.
+- Diff is scoped strictly to the task with no committed binaries (`dist/`, `.build/`), `.DS_Store`, or temporary `/tmp` test files.
 - Branch name (`<type>/<short-kebab-description>`), commit messages, and PR title satisfy Conventional Commits v1.0.0 (`Scripts/check-git-conventions.sh`) with zero AI co-author trailers.

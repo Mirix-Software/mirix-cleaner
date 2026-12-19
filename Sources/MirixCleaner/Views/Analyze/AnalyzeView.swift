@@ -59,10 +59,30 @@ struct AnalyzeView: View {
                     size: 112,
                     isScanning: state.analyzeIsLoading
                 )
-                Text("\(state.analyzeEntries.count) items · ≥ \(ByteFormatter.format(state.analyzeTotalEntriesBytes))")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.76))
+                if state.analyzeIsLoading && state.analyzeEntries.isEmpty {
+                    Text("Scanning disk...")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.76))
+                } else if state.analyzeIsLoading {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white.opacity(0.65))
+                        Text("Scanning · \(ByteFormatter.formatShort(state.analyzeTotalEntriesBytes))")
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.white.opacity(0.76))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                    }
+                } else {
+                    Text("\(state.analyzeEntries.count) items · ≥ \(ByteFormatter.format(state.analyzeTotalEntriesBytes))")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.white.opacity(0.76))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 2)
@@ -182,27 +202,32 @@ struct AnalyzeView: View {
     private var topInfoBar: some View {
         HStack(spacing: 8) {
             // Breadcrumbs
-            HStack(spacing: 5) {
-                ForEach(Array(breadcrumbSegments.enumerated()), id: \.offset) { idx, seg in
-                    if idx > 0 {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.36))
-                    }
-                    let isLast = idx == breadcrumbSegments.count - 1
-                    Button(seg.label) {
-                        if !isLast {
-                            Task { await state.analyzePath(seg.path) }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(breadcrumbSegments.enumerated()), id: \.offset) { idx, seg in
+                        if idx > 0 {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.36))
                         }
+                        let isLast = idx == breadcrumbSegments.count - 1
+                        Button(seg.label) {
+                            if !isLast {
+                                Task { await state.analyzePath(seg.path) }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12.5, weight: isLast ? .semibold : .regular))
+                        .foregroundStyle(Color.white.opacity(isLast ? 0.94 : 0.56))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .handCursor(!isLast)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12.5, weight: isLast ? .semibold : .regular))
-                    .foregroundStyle(Color.white.opacity(isLast ? 0.94 : 0.56))
-                    .handCursor(!isLast)
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
 
-            Spacer()
+            Spacer(minLength: 8)
 
             // Mini Disk Usage Bar + Refresh
             HStack(spacing: 10) {
@@ -222,6 +247,7 @@ struct AnalyzeView: View {
                 Text("Files ≥ \(ByteFormatter.format(state.analyzeTotalEntriesBytes)) · Used \(ByteFormatter.formatShort(state.analyzeDiskUsed)) / \(ByteFormatter.formatShort(state.analyzeDiskTotal))")
                     .font(.system(size: 11.5))
                     .monospacedDigit()
+                    .lineLimit(1)
                     .foregroundStyle(Color.white.opacity(0.58))
 
                 Button(state.analyzeSelectMode ? "Done" : "Select") {
@@ -247,6 +273,7 @@ struct AnalyzeView: View {
                 .buttonStyle(.plain)
                 .handCursor()
             }
+            .layoutPriority(1)
         }
         .padding(.horizontal, 4)
     }
@@ -282,8 +309,6 @@ struct AnalyzeView: View {
                         Task { await state.trashAnalyzeEntry(entry) }
                     }
                 )
-                .opacity(state.analyzeIsLoading ? 0.55 : 1.0)
-                .animation(.easeInOut(duration: 0.2), value: state.analyzeIsLoading)
             }
         }
     }
@@ -305,7 +330,7 @@ struct AnalyzeView: View {
         if state.analyzeCurrentPath == "/" {
             return result
         }
-        if state.analyzeCurrentPath.hasPrefix(home) {
+        if state.analyzeCurrentPath == home || state.analyzeCurrentPath.hasPrefix(home + "/") {
             result.append((homeName, home))
             let tail = String(state.analyzeCurrentPath.dropFirst(home.count))
             let parts = tail.split(separator: "/").map(String.init)

@@ -12,11 +12,6 @@ APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 BUILD_DIR="$PROJECT_DIR/.build"
 mkdir -p "$BUILD_DIR"
 
-# Ensure open-source Mole CLI is staged inside Vendor/mole before packaging
-if [[ ! -x "$PROJECT_DIR/Vendor/mole/mole" ]]; then
-    "$PROJECT_DIR/Scripts/fetch_mole.sh"
-fi
-
 SWIFTC_FLAGS=(
     -O
     -parse-as-library
@@ -25,6 +20,7 @@ SWIFTC_FLAGS=(
     -framework SwiftUI
     -framework AppKit
     -framework SceneKit
+    -framework CFNetwork
     -framework IOKit
     -framework CoreAudio
     -framework AVFoundation
@@ -75,12 +71,6 @@ fi
 cp "$PROJECT_DIR/Sources/MirixCleaner/Resources/"*.png "$APP_BUNDLE/Contents/Resources/" 2>/dev/null || true
 cp "$PROJECT_DIR/Sources/MirixCleaner/Resources/Textures/"*.jpg "$APP_BUNDLE/Contents/Resources/Textures/" 2>/dev/null || true
 
-# Bundle self-contained open-source Mole CLI inside Contents/Resources/mole
-if [[ -d "$PROJECT_DIR/Vendor/mole" ]]; then
-    cp -R "$PROJECT_DIR/Vendor/mole" "$APP_BUNDLE/Contents/Resources/mole"
-    chmod +x "$APP_BUNDLE/Contents/Resources/mole/mole" "$APP_BUNDLE/Contents/Resources/mole/bin/"* 2>/dev/null || true
-fi
-
 # Generate AppIcon.icns from AppIcon.png
 ICON_PNG="$PROJECT_DIR/Sources/MirixCleaner/Resources/AppIcon.png"
 if [[ -f "$ICON_PNG" ]]; then
@@ -130,5 +120,5 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null || true
+codesign --force --deep --sign - "$APP_BUNDLE"
 echo "==> Done: $APP_BUNDLE"

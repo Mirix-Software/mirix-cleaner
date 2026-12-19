@@ -25,28 +25,38 @@ struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 8.5) {
             // Top Health Header (exact vertical lock: 94 cap at y=22.5..41.5, pills at y=59..66, Row 1 at y=79.5)
             VStack(alignment: .leading, spacing: 8.5) {
-                Button {
-                    state.selectedTab = .status
-                    onOpenMainWindow()
-                } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Image(systemName: "sun.max.fill")
-                            .font(.system(size: 18))
-                            .foregroundStyle(Color(hex: 0x55D394))
-                            .alignmentGuide(.firstTextBaseline) { d in d[.bottom] - 2 }
-                        Text("\(score)")
-                            .font(.system(size: 26, weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.white)
-                        Text(label)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.84))
-                        Spacer()
+                HStack(alignment: .center, spacing: 8) {
+                    Button {
+                        state.selectedTab = .status
+                        onOpenMainWindow()
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Image(systemName: "sun.max.fill")
+                                .font(.system(size: 18))
+                                .foregroundStyle(Color(hex: 0x55D394))
+                                .alignmentGuide(.firstTextBaseline) { d in d[.bottom] - 2 }
+                            Text("\(score)")
+                                .font(.system(size: 26, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.white)
+                            Text(label)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.84))
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .handCursor()
+
+                    Spacer(minLength: 8)
+
+                    if let release = state.availableUpdate {
+                        MenuBarUpdateCapsule(version: release.version) {
+                            state.presentAvailableUpdate()
+                            onOpenMainWindow()
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
-                .handCursor()
 
                 HStack(spacing: 4.5) {
                     ClickableBadgePill(text: chip, rows: state.hardwarePopoverRows(), compact: true)
@@ -299,7 +309,7 @@ struct MenuBarPopoverView: View {
         let total = disk?.total ?? state.analyzeDiskTotal
         let used = disk?.used ?? state.analyzeDiskUsed
         let free = max(0, total - used)
-        let pct = Int((disk?.usedPercent ?? 0).rounded())
+        let pct = Int((disk?.usedPercent ?? (total > 0 ? Double(used) / Double(total) * 100 : 0)).rounded())
         let freeParts = ByteFormatter.formatShort(free).split(separator: " ")
 
         return BentoCard(fill: cardFill, border: cardBorder, cornerRadius: 11, padding: 0, borderWidth: cardBorderWidth) {
@@ -519,10 +529,14 @@ struct MenuBarPopoverView: View {
         let smart = state.batteryTelemetry
         let pct = Int((smart.currentPercent > 0 ? smart.currentPercent : (bat?.percent ?? 100)).rounded())
         let cycles = smart.cycleCount > 0 ? smart.cycleCount : (bat?.cycleCount ?? 0)
+        let cap = bat?.capacity ?? (smart.designCapacityMAh > 0 ? Int((Double(smart.fullChargeCapacityMAh) / Double(smart.designCapacityMAh) * 100.0).rounded()) : 100)
         let ratedWatts = state.adapterWatts > 0 ? state.adapterWatts : smart.adapterRatedWatts
         let statusLine = state.isPluggedIn
-            ? ((smart.fullyCharged || pct >= 100) ? "Charged" : "Charging")
+            ? (smart.isCharging ? "Charging" : ((smart.fullyCharged || pct >= 100) ? "Charged" : "Not Charging"))
             : "On Battery"
+        let macStatusLabel = smart.isCharging
+            ? "Charging"
+            : (state.isPluggedIn ? ((smart.fullyCharged || pct >= 100) ? "Charged" : "Not Charging") : "On Battery")
 
         return BentoCard(fill: cardFill, border: cardBorder, cornerRadius: 11, padding: 0, borderWidth: cardBorderWidth) {
             VStack(alignment: .leading, spacing: 0) {
@@ -537,7 +551,7 @@ struct MenuBarPopoverView: View {
                         .font(.system(size: 10.8))
                         .foregroundStyle(Color.white.opacity(0.58))
                     Spacer()
-                    ClickableBadgePill(text: "\(bat?.capacity ?? 100)% Health", rows: state.batteryPopoverRows(), compact: true)
+                    ClickableBadgePill(text: "\(cap)% Health", rows: state.batteryPopoverRows(), compact: true)
                 }
 
                 HStack(alignment: .center) {
@@ -567,13 +581,13 @@ struct MenuBarPopoverView: View {
                     Spacer()
 
                     HStack(spacing: 7) {
-                        miniDeviceRing(symbol: "laptopcomputer", fraction: Double(pct) / 100.0, showBolt: false, tip: "MacBook · \(pct)%")
+                        miniDeviceRing(symbol: "laptopcomputer", fraction: Double(pct) / 100.0, showBolt: smart.isCharging, tip: "MacBook · \(pct)% · \(macStatusLabel)")
                         ForEach(state.batteryAccessories) { acc in
                             miniDeviceRing(
                                 symbol: acc.symbol,
                                 fraction: Double(acc.percent) / 100.0,
                                 showBolt: acc.isCharging,
-                                tip: "\(acc.name) · \(acc.percent)%"
+                                tip: "\(acc.name) · \(acc.percent)%\(acc.isCharging ? " · Charging" : "")"
                             )
                         }
                     }
@@ -809,5 +823,46 @@ struct MenuBarPopoverView: View {
         }
         let mins = (sec % 3600) / 60
         return hrs > 0 ? "\(hrs) hrs, \(mins) mins" : "\(mins) mins"
+    }
+}
+
+private struct MenuBarUpdateCapsule: View {
+    let version: String
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 8.5, weight: .bold))
+                Text("v\(version)")
+                    .font(.system(size: 10.8, weight: .semibold))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(Color(hex: 0x5BE2A2))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(
+                ZStack {
+                    Capsule()
+                        .fill(Color(hex: 0x161E19).opacity(isHovering ? 0.56 : 0.42))
+                    Capsule()
+                        .fill(Color(hex: 0x5BE2A2).opacity(isHovering ? 0.22 : 0.14))
+                }
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color(hex: 0x5BE2A2).opacity(isHovering ? 0.50 : 0.30), lineWidth: 0.85)
+                )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in isHovering = hovering }
+        .handCursor()
+        .help("Update available: v\(version). Click to install.")
     }
 }

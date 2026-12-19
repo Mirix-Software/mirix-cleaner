@@ -9,13 +9,24 @@ enum CleanPhase: Equatable, Sendable {
     case completed(freedBytes: Int64, removedItems: Int)
 }
 
+enum CleanItemAction: Sendable, Hashable {
+    case removePath
+    case simctlDeleteUnavailable
+    case brewCleanup
+    case dockerPrune
+    case goCleanCache
+    case goCleanModCache
+    case tmutilDelete
+}
+
 struct CleanItem: Identifiable, Hashable, Sendable {
     let id: UUID
     let name: String
     let path: String
     let sizeBytes: Int64
     let detail: String
-    let isMoleManaged: Bool
+    let requiresAdmin: Bool
+    let action: CleanItemAction
     var isSelected: Bool
 
     init(
@@ -24,7 +35,8 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         path: String,
         sizeBytes: Int64,
         detail: String = "",
-        isMoleManaged: Bool = false,
+        requiresAdmin: Bool = false,
+        action: CleanItemAction = .removePath,
         isSelected: Bool = true
     ) {
         self.id = id
@@ -32,7 +44,8 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         self.path = path
         self.sizeBytes = sizeBytes
         self.detail = detail
-        self.isMoleManaged = isMoleManaged
+        self.requiresAdmin = requiresAdmin
+        self.action = action
         self.isSelected = isSelected
     }
 }

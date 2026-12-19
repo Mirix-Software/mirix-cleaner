@@ -5,9 +5,6 @@ dist/
 *.zip
 *.app/
 
-# Bundled third-party CLI fetched via Scripts/fetch_mole.sh
-Vendor/mole/
-
 # macOS & IDE files
 .DS_Store
 .swiftpm/

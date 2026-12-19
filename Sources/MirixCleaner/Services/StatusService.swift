@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CFNetwork
 import CoreAudio
 import CoreWLAN
 import IOKit
@@ -10,6 +11,7 @@ import Darwin
 private func _IOPSCopyPowerSourcesByType(_ type: Int32) -> Unmanaged<CFTypeRef>?
 
 struct SmartBatteryTelemetry: Sendable {
+    var hasInternalBattery: Bool = false
     var cycleCount: Int = 0
     var fullChargeCapacityMAh: Int = 0
     var designCapacityMAh: Int = 0
@@ -23,7 +25,9 @@ struct SmartBatteryTelemetry: Sendable {
     var externalConnected: Bool = false
     var isCharging: Bool = false
     var fullyCharged: Bool = false
+    var permanentFailure: Bool = false
     var currentPercent: Double = 100
+    var timeRemainingMinutes: Int = 0
 }
 
 struct SMCFanReading: Codable, Sendable {
@@ -100,14 +104,29 @@ final class StatusService: @unchecked Sendable {
         return try? JSONDecoder().decode(SMCSnapshot.self, from: data)
     }
 
+    private static func shellSingleQuote(_ value: String) -> String? {
+        if value.contains("\n") || value.contains("\r") || value.contains("\0") {
+            return nil
+        }
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func appleScriptEscape(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
     /// Applies real SMC fan speed mode (`auto`, `cool`, `max`) using macOS native administrator authorization prompt.
     static func applyFanPreset(_ preset: FanPreset) async -> (ok: Bool, message: String) {
         guard let helper = smcHelperPath else {
             return (false, "SMC helper missing")
         }
+        guard let quotedHelper = shellSingleQuote(helper) else {
+            return (false, "Invalid SMC helper path")
+        }
         let mode = preset.rawValue.lowercased()
-        let escaped = helper.replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\\\"\(escaped)\\\" set \(mode)\" with administrator privileges"
+        let shellCommand = "\(quotedHelper) set \(mode)"
+        let script = "do shell script \"\(appleScriptEscape(shellCommand))\" with administrator privileges"
         let res = await ShellRunner.run(executable: "/usr/bin/osascript", arguments: ["-e", script], timeoutSeconds: 60)
         if res.exitCode == 0 {
             switch preset {
@@ -121,94 +140,885 @@ final class StatusService: @unchecked Sendable {
         }
         return (false, "SMC write failed")
     }
-    private var watchProcess: Process?
+    private let collectorQueue = DispatchQueue(label: "com.mirix.status.collector", qos: .utility)
+    private let collector = NativeTelemetryCollector()
+    private var streamTimer: DispatchSourceTimer?
     private let lock = NSLock()
+
+    deinit {
+        stopStreaming()
+    }
 
     func startStreaming(
         intervalSeconds: Int = 2,
         onSnapshot: @escaping @Sendable (StatusSnapshot) -> Void
     ) {
-        stopStreaming()
-        guard let mo = ShellRunner.moPath else { return }
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: mo)
-        proc.arguments = ["status", "--watch", "--interval", "\(max(1, intervalSeconds))s"]
-
-        proc.environment = ShellRunner.subprocessEnvironment()
-
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = Pipe()
-
-        let bufferLock = NSLock()
-        var lineBuffer = Data()
-        let decoder = JSONDecoder()
-
-        pipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
-            bufferLock.lock()
-            lineBuffer.append(chunk)
-            while let nlIndex = lineBuffer.firstIndex(of: 0x0A) {
-                let lineData = lineBuffer.subdata(in: 0..<nlIndex)
-                lineBuffer.removeSubrange(0...nlIndex)
-                if !lineData.isEmpty, let snapshot = try? decoder.decode(StatusSnapshot.self, from: lineData) {
-                    onSnapshot(snapshot)
-                }
-            }
-            bufferLock.unlock()
+        let clampedInterval = max(1, intervalSeconds)
+        let timer = DispatchSource.makeTimerSource(queue: collectorQueue)
+        timer.schedule(deadline: .now(), repeating: .seconds(clampedInterval), leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let snapshot = self.collector.collectSnapshot()
+            onSnapshot(snapshot)
         }
 
         lock.lock()
-        watchProcess = proc
+        let previous = streamTimer
+        streamTimer = timer
         lock.unlock()
 
-        DispatchQueue.global(qos: .utility).async {
-            do {
-                try proc.run()
-            } catch {
-                // Silent fallback handled by caller
-            }
+        previous?.cancel()
+        timer.resume()
+    }
+
+    func startLightweightCPUStreaming(
+        intervalSeconds: Int = 4,
+        onCPUUsage: @escaping @Sendable (Double) -> Void
+    ) {
+        let clampedInterval = max(1, intervalSeconds)
+        let timer = DispatchSource.makeTimerSource(queue: collectorQueue)
+        timer.schedule(deadline: .now(), repeating: .seconds(clampedInterval), leeway: .milliseconds(500))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let cpuUsage = self.collector.collectLightweightCPUUsage()
+            onCPUUsage(cpuUsage)
         }
+
+        lock.lock()
+        let previous = streamTimer
+        streamTimer = timer
+        lock.unlock()
+
+        previous?.cancel()
+        timer.resume()
     }
 
     func fetchSingleSnapshot() async -> StatusSnapshot? {
-        guard let mo = ShellRunner.moPath else { return nil }
-        let res = await ShellRunner.run(executable: mo, arguments: ["status", "--json"], timeoutSeconds: 15)
-        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(StatusSnapshot.self, from: data)
+        let collector = self.collector
+        return await Task.detached(priority: .utility) {
+            collector.collectSnapshot()
+        }.value
     }
 
     func fetchHistoryStats() async -> CleanHistoryStats {
-        var stats = CleanHistoryStats()
-        if let mo = ShellRunner.moPath {
-            let res = await ShellRunner.run(executable: mo, arguments: ["history", "--json"], timeoutSeconds: 10)
-            if res.exitCode == 0, let data = res.stdout.data(using: .utf8),
-               let payload = try? JSONDecoder().decode(MoleHistoryPayload.self, from: data) {
-                stats.totalCleanedBytes = (payload.totalCleanedKB ?? 0) * 1024
-                if let entries = payload.entries {
-                    stats.uninstalledCount = entries.filter { ($0.path ?? "").hasSuffix(".app") }.count
-                }
-            }
-        }
-        let ud = UserDefaults.standard
-        stats.totalCleanedBytes += Int64(ud.integer(forKey: "mirix.extraCleanedBytes"))
-        stats.uninstalledCount += ud.integer(forKey: "mirix.extraUninstalledCount")
-        stats.optimizedCount += ud.integer(forKey: "mirix.optimizedCount")
-        return stats
+        await Task.detached(priority: .utility) {
+            var stats = Self.readLocalMoleHistoryLogs()
+            let ud = UserDefaults.standard
+            let extraCleaned = Int64(ud.integer(forKey: "mirix.extraCleanedBytes"))
+            let (updatedTotal, overflow) = stats.totalCleanedBytes.addingReportingOverflow(extraCleaned)
+            stats.totalCleanedBytes = overflow
+                ? (extraCleaned >= 0 ? Int64.max : Int64.min)
+                : updatedTotal
+            stats.uninstalledCount += ud.integer(forKey: "mirix.extraUninstalledCount")
+            stats.optimizedCount += ud.integer(forKey: "mirix.optimizedCount")
+            return stats
+        }.value
     }
 
     func stopStreaming() {
         lock.lock()
-        defer { lock.unlock() }
-        if let proc = watchProcess {
-            (proc.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
-            if proc.isRunning {
-                proc.terminate()
+        let timer = streamTimer
+        streamTimer = nil
+        lock.unlock()
+        timer?.cancel()
+    }
+
+    // MARK: - In-Process Native macOS Telemetry Engine (Zero Subprocesses)
+
+    private struct CoreTicks {
+        let user: UInt32
+        let system: UInt32
+        let idle: UInt32
+        let nice: UInt32
+    }
+
+    private struct StaticHostProfile: Sendable {
+        let host: String
+        let platform: String
+        let hardware: HardwareInfo
+        let coreCount: Int
+        let logicalCPU: Int
+        let pCoreCount: Int?
+        let eCoreCount: Int?
+        let gpuName: String
+        let gpuCoreCount: Int?
+    }
+
+    private final class NativeTelemetryCollector: @unchecked Sendable {
+        private static let trashRefreshInterval: TimeInterval = 15.0
+
+        private static let staticProfile: StaticHostProfile = {
+            let osv = ProcessInfo.processInfo.operatingSystemVersion
+            let verStr = osv.patchVersion > 0
+                ? "\(osv.majorVersion).\(osv.minorVersion).\(osv.patchVersion)"
+                : "\(osv.majorVersion).\(osv.minorVersion)"
+
+            var memBytes: UInt64 = 0
+            var memLen = MemoryLayout<UInt64>.size
+            sysctlbyname("hw.memsize", &memBytes, &memLen, nil, 0)
+            let ramGB = Int((Double(memBytes) / 1_073_741_824.0).rounded())
+            let totalRAM = ramGB > 0 ? "\(ramGB) GB" : "—"
+
+            let diskCap = StatusService.readRootDiskCapacity()
+            let diskGB = Int((Double(diskCap.total) / 1_000_000_000.0).rounded())
+            let diskSize = diskGB > 0 ? "\(diskGB) GB" : "—"
+
+            let model = StatusService.sysctlString("hw.model")
+            let cpuBrand = StatusService.sysctlString("machdep.cpu.brand_string")
+            let cpuModel = cpuBrand.isEmpty ? "Apple Silicon" : cpuBrand
+
+            let coreCount = StatusService.sysctlInt("hw.physicalcpu")
+                ?? ProcessInfo.processInfo.activeProcessorCount
+            let logicalCPU = StatusService.sysctlInt("hw.logicalcpu") ?? coreCount
+            let pCoreCount = StatusService.sysctlInt("hw.perflevel0.physicalcpu")
+            let eCoreCount = StatusService.sysctlInt("hw.perflevel1.physicalcpu")
+
+            let gpuHW = StatusService.readGPUHardwareInfo()
+            let gpuName = gpuHW.name.isEmpty ? cpuModel : gpuHW.name
+
+            return StaticHostProfile(
+                host: ProcessInfo.processInfo.hostName,
+                platform: "darwin \(verStr)",
+                hardware: HardwareInfo(
+                    model: model.isEmpty ? "Mac" : model,
+                    cpuModel: cpuModel,
+                    totalRAM: totalRAM,
+                    diskSize: diskSize,
+                    osVersion: "macOS \(verStr)",
+                    refreshRate: nil
+                ),
+                coreCount: coreCount,
+                logicalCPU: logicalCPU,
+                pCoreCount: pCoreCount,
+                eCoreCount: eCoreCount,
+                gpuName: gpuName,
+                gpuCoreCount: gpuHW.coreCount
+            )
+        }()
+
+        private let stateLock = NSLock()
+        private let isoFormatter = ISO8601DateFormatter()
+        private var prevCPUTicks: [CoreTicks]?
+        private var prevDiskReadBytes: UInt64 = 0
+        private var prevDiskWriteBytes: UInt64 = 0
+        private var prevDiskSampleTime: TimeInterval = 0
+        private var prevNetRxBytes: UInt64 = 0
+        private var prevNetTxBytes: UInt64 = 0
+        private var prevNetSampleTime: TimeInterval = 0
+        private var cachedTrashSize: Int64 = 0
+        private var lastTrashCheckTime: TimeInterval = 0
+
+        func collectLightweightCPUUsage() -> Double {
+            let current = StatusService.readCPUTicks()
+            guard !current.isEmpty else { return 0 }
+
+            stateLock.lock()
+            let prior = prevCPUTicks
+            prevCPUTicks = current
+            stateLock.unlock()
+
+            guard let prior, prior.count == current.count else {
+                return 0
+            }
+            return StatusService.computeCPUUsage(prev: prior, cur: current).overall
+        }
+
+        func collectSnapshot() -> StatusSnapshot {
+            let profile = Self.staticProfile
+            let nowMono = ProcessInfo.processInfo.systemUptime
+
+            // CPU per-core delta via Mach host_processor_info (E-cores first on Apple Silicon)
+            stateLock.lock()
+            let priorTicks = prevCPUTicks
+            let shouldRefreshTrash = lastTrashCheckTime == 0 || (nowMono - lastTrashCheckTime) >= Self.trashRefreshInterval
+            let prevTrash = cachedTrashSize
+            stateLock.unlock()
+
+            let firstCPUSample = StatusService.readCPUTicks()
+            let prevForDelta: [CoreTicks]
+            let curForDelta: [CoreTicks]
+            if let prior = priorTicks, prior.count == firstCPUSample.count, !firstCPUSample.isEmpty {
+                prevForDelta = prior
+                curForDelta = firstCPUSample
+            } else if !firstCPUSample.isEmpty {
+                // First sample before a prior delta exists: take a brief follow-up sample for real initial bars
+                Thread.sleep(forTimeInterval: 0.08)
+                prevForDelta = firstCPUSample
+                curForDelta = StatusService.readCPUTicks()
+            } else {
+                prevForDelta = []
+                curForDelta = []
+            }
+
+            let cpuDelta = StatusService.computeCPUUsage(prev: prevForDelta, cur: curForDelta)
+            var loads = [Double](repeating: 0, count: 3)
+            let loadCount = getloadavg(&loads, 3)
+
+            let cpuInfo = CPUInfo(
+                usage: cpuDelta.overall,
+                perCore: cpuDelta.perCore,
+                load1: loadCount >= 1 ? loads[0] : 0,
+                load5: loadCount >= 2 ? loads[1] : 0,
+                load15: loadCount >= 3 ? loads[2] : 0,
+                coreCount: profile.coreCount,
+                logicalCPU: profile.logicalCPU,
+                pCoreCount: profile.pCoreCount,
+                eCoreCount: profile.eCoreCount
+            )
+
+            // Trash size throttled to at most once every 15s so regular ticks stay <1 ms
+            let trashSize: Int64
+            if shouldRefreshTrash {
+                trashSize = FastDiskScanner.directorySizeSingleThread(atPath: "\(NSHomeDirectory())/.Trash")
+            } else {
+                trashSize = prevTrash
+            }
+
+            let gpuUsage = StatusService.readLiveGPUUtilization() ?? 0
+            let gpuInfo = GPUInfo(
+                name: profile.gpuName,
+                usage: gpuUsage,
+                memoryUsed: nil,
+                memoryTotal: nil,
+                coreCount: profile.gpuCoreCount,
+                note: nil
+            )
+
+            let mem = StatusService.readMemoryBreakdown()
+            let swap = StatusService.readSwapUsage()
+            let memoryInfo = MemoryInfo(
+                used: mem.usedBytes,
+                total: mem.totalBytes,
+                available: max(0, mem.totalBytes - mem.usedBytes),
+                usedPercent: mem.usedPercent,
+                swapUsed: swap.used,
+                swapTotal: swap.total,
+                cached: nil,
+                pressure: mem.pressureLabel
+            )
+
+            let diskCap = StatusService.readRootDiskCapacity()
+            let diskUsed = max(0, diskCap.total - diskCap.available)
+            let diskUsedPercent = diskCap.total > 0
+                ? min(100.0, max(0.0, Double(diskUsed) / Double(diskCap.total) * 100.0))
+                : 0.0
+            let diskInfo = DiskInfo(
+                mount: "/",
+                device: nil,
+                used: diskUsed,
+                total: diskCap.total,
+                usedPercent: diskUsedPercent,
+                fstype: "apfs",
+                external: false,
+                smartStatus: nil,
+                purgeable: nil
+            )
+
+            let diskTotals = StatusService.readDiskIOTotals()
+            let net = StatusService.readLiveNetworkCounters()
+            let proxy = StatusService.readSystemProxy()
+            let smart = StatusService.readSmartBatteryTelemetry()
+            let smc = NativeSMCReader.shared.readSnapshot()
+            let uptimeSeconds = StatusService.readUptimeSeconds()
+            let uptimeStr = StatusService.formatUptimeCompact(uptimeSeconds)
+            let procCount = max(0, Int(proc_listallpids(nil, 0)))
+
+            // Commit rolling counters and format timestamp under lock
+            let collectedAt: String
+            let diskReadRate: Double
+            let diskWriteRate: Double
+            let netRxRate: Double
+            let netTxRate: Double
+
+            let sampleTime = ProcessInfo.processInfo.systemUptime
+
+            stateLock.lock()
+            if !curForDelta.isEmpty {
+                prevCPUTicks = curForDelta
+            }
+            if shouldRefreshTrash {
+                cachedTrashSize = trashSize
+                lastTrashCheckTime = sampleTime
+            }
+
+            if prevDiskSampleTime > 0 && sampleTime > prevDiskSampleTime {
+                let dt = sampleTime - prevDiskSampleTime
+                let dRead = diskTotals.readBytes >= prevDiskReadBytes ? Double(diskTotals.readBytes - prevDiskReadBytes) : 0
+                let dWrite = diskTotals.writeBytes >= prevDiskWriteBytes ? Double(diskTotals.writeBytes - prevDiskWriteBytes) : 0
+                diskReadRate = dRead / dt / 1_000_000.0
+                diskWriteRate = dWrite / dt / 1_000_000.0
+            } else {
+                diskReadRate = 0
+                diskWriteRate = 0
+            }
+            if sampleTime >= prevDiskSampleTime {
+                prevDiskReadBytes = diskTotals.readBytes
+                prevDiskWriteBytes = diskTotals.writeBytes
+                prevDiskSampleTime = sampleTime
+            }
+
+            if prevNetSampleTime > 0 && sampleTime > prevNetSampleTime {
+                let dt = sampleTime - prevNetSampleTime
+                let dRx = net.rxBytes >= prevNetRxBytes ? Double(net.rxBytes - prevNetRxBytes) : 0
+                let dTx = net.txBytes >= prevNetTxBytes ? Double(net.txBytes - prevNetTxBytes) : 0
+                netRxRate = dRx / dt / 1_000_000.0
+                netTxRate = dTx / dt / 1_000_000.0
+            } else {
+                netRxRate = 0
+                netTxRate = 0
+            }
+            if sampleTime >= prevNetSampleTime {
+                prevNetRxBytes = net.rxBytes
+                prevNetTxBytes = net.txBytes
+                prevNetSampleTime = sampleTime
+            }
+
+            collectedAt = isoFormatter.string(from: Date())
+            stateLock.unlock()
+
+            let batteries: [BatteryInfo]
+            if smart.hasInternalBattery {
+                let status: String
+                if smart.isCharging {
+                    status = "Charging"
+                } else if smart.externalConnected {
+                    status = (smart.fullyCharged || smart.currentPercent >= 99.5) ? "Charged" : "Not Charging"
+                } else {
+                    status = "Discharging"
+                }
+                let timeLeft: String? = {
+                    guard smart.timeRemainingMinutes > 0 else { return nil }
+                    let h = smart.timeRemainingMinutes / 60
+                    let m = smart.timeRemainingMinutes % 60
+                    return h > 0 ? (m > 0 ? "\(h)h \(m)m" : "\(h)h") : "\(m)m"
+                }()
+                let capacity: Int? = smart.designCapacityMAh > 0
+                    ? Int((Double(smart.fullChargeCapacityMAh) / Double(smart.designCapacityMAh) * 100.0).rounded())
+                    : nil
+                let health: String?
+                if smart.permanentFailure {
+                    health = "Service Recommended"
+                } else if let cap = capacity {
+                    if cap < 60 {
+                        health = "Service Recommended"
+                    } else if cap < 80 {
+                        health = "Fair"
+                    } else {
+                        health = "Good"
+                    }
+                } else {
+                    health = nil
+                }
+                batteries = [BatteryInfo(
+                    percent: smart.currentPercent,
+                    status: status,
+                    timeLeft: timeLeft,
+                    health: health,
+                    cycleCount: smart.cycleCount,
+                    capacity: capacity
+                )]
+            } else {
+                batteries = []
+            }
+
+            let cpuTemp = (smc?.cpuTemp ?? 0) > 0 ? smc?.cpuTemp : nil
+            let gpuTemp = (smc?.gpuTemp ?? 0) > 0 ? smc?.gpuTemp : nil
+            let sysPower: Double? = (smc?.systemPower ?? 0) > 0
+                ? smc?.systemPower
+                : (smart.systemPowerW > 0 ? smart.systemPowerW : nil)
+            let thermalInfo = ThermalInfo(
+                cpuTemp: cpuTemp,
+                gpuTemp: gpuTemp,
+                batteryTemp: smart.temperatureC > 0 ? smart.temperatureC : nil,
+                fanSpeed: smc?.averageRPM,
+                fanCount: smc?.fanCount,
+                systemPower: sysPower,
+                adapterPower: smart.externalConnected && smart.inputPowerW > 0 ? smart.inputPowerW : nil,
+                batteryPower: smart.hasInternalBattery ? smart.batteryPowerW : nil
+            )
+
+            let health = StatusService.computeHealthScore(
+                cpuUsage: cpuDelta.overall,
+                memUsedPercent: mem.usedPercent,
+                memPressure: mem.pressureLabel,
+                diskUsedPercent: diskUsedPercent,
+                diskUsedBytes: diskUsed,
+                diskTotalBytes: diskCap.total,
+                cpuTemp: cpuTemp ?? 0,
+                diskReadMBs: diskReadRate,
+                diskWriteMBs: diskWriteRate,
+                batteries: batteries,
+                uptimeSeconds: uptimeSeconds
+            )
+
+            return StatusSnapshot(
+                collectedAt: collectedAt,
+                host: profile.host,
+                platform: profile.platform,
+                uptime: uptimeStr,
+                uptimeSeconds: uptimeSeconds,
+                procs: procCount,
+                hardware: profile.hardware,
+                healthScore: health.score,
+                healthScoreMsg: health.message,
+                cpu: cpuInfo,
+                gpu: [gpuInfo],
+                memory: memoryInfo,
+                disks: [diskInfo],
+                trashSize: trashSize,
+                diskIO: DiskIOInfo(readRate: diskReadRate, writeRate: diskWriteRate),
+                network: [NetworkInfo(
+                    name: "en0",
+                    rxRateMBs: netRxRate,
+                    txRateMBs: netTxRate,
+                    ip: net.ipv4 != "—" ? net.ipv4 : nil
+                )],
+                networkHistory: nil,
+                proxy: proxy,
+                batteries: batteries,
+                thermal: thermalInfo,
+                bluetooth: nil,
+                topProcesses: nil
+            )
+        }
+    }
+
+    private static func sysctlInt(_ name: String) -> Int? {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname(name, &value, &size, nil, 0) == 0, value > 0 else { return nil }
+        return Int(value)
+    }
+
+    private static func readUptimeSeconds() -> Int64 {
+        var boottime = timeval()
+        var size = MemoryLayout<timeval>.size
+        guard sysctlbyname("kern.boottime", &boottime, &size, nil, 0) == 0, boottime.tv_sec > 0 else {
+            return 0
+        }
+        return max(0, Int64(time(nil)) - Int64(boottime.tv_sec))
+    }
+
+    private static func formatUptimeCompact(_ seconds: Int64) -> String {
+        let days = seconds / 86400
+        let hours = (seconds % 86400) / 3600
+        let mins = (seconds % 3600) / 60
+        if days > 0 { return "\(days)d \(hours)h" }
+        if hours > 0 { return "\(hours)h \(mins)m" }
+        return "\(mins)m"
+    }
+
+    private static func readCPUTicks() -> [CoreTicks] {
+        let host = mach_host_self()
+        defer {
+            if host != MACH_PORT_NULL {
+                mach_port_deallocate(mach_task_self_, host)
             }
         }
-        watchProcess = nil
+        var numCPUs: natural_t = 0
+        var cpuInfo: processor_info_array_t?
+        var numCPUInfo: mach_msg_type_number_t = 0
+        let kr = host_processor_info(
+            host,
+            PROCESSOR_CPU_LOAD_INFO,
+            &numCPUs,
+            &cpuInfo,
+            &numCPUInfo
+        )
+        guard kr == KERN_SUCCESS, let info = cpuInfo else { return [] }
+        defer {
+            let byteSize = vm_size_t(Int(numCPUInfo) * MemoryLayout<integer_t>.stride)
+            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: info), byteSize)
+        }
+
+        let stateCount = Int(CPU_STATE_MAX)
+        let cpuCount = Int(numCPUs)
+        guard Int(numCPUInfo) >= cpuCount * stateCount else { return [] }
+
+        var ticks: [CoreTicks] = []
+        ticks.reserveCapacity(cpuCount)
+        for i in 0..<cpuCount {
+            let base = i * stateCount
+            ticks.append(CoreTicks(
+                user: UInt32(bitPattern: info[base + Int(CPU_STATE_USER)]),
+                system: UInt32(bitPattern: info[base + Int(CPU_STATE_SYSTEM)]),
+                idle: UInt32(bitPattern: info[base + Int(CPU_STATE_IDLE)]),
+                nice: UInt32(bitPattern: info[base + Int(CPU_STATE_NICE)])
+            ))
+        }
+        return ticks
+    }
+
+    private static func computeCPUUsage(prev: [CoreTicks], cur: [CoreTicks]) -> (overall: Double, perCore: [Double]) {
+        guard !prev.isEmpty, prev.count == cur.count else { return (0, []) }
+        var perCore: [Double] = []
+        perCore.reserveCapacity(cur.count)
+        var sumBusy = 0.0
+        var sumTotal = 0.0
+
+        for i in 0..<cur.count {
+            let du = Double(cur[i].user &- prev[i].user)
+            let ds = Double(cur[i].system &- prev[i].system)
+            let di = Double(cur[i].idle &- prev[i].idle)
+            let dn = Double(cur[i].nice &- prev[i].nice)
+            let busy = du + ds + dn
+            let total = busy + di
+            let pct = total > 0 ? min(100.0, max(0.0, busy / total * 100.0)) : 0.0
+            perCore.append(pct)
+            sumBusy += busy
+            sumTotal += total
+        }
+
+        let overall = sumTotal > 0 ? min(100.0, max(0.0, sumBusy / sumTotal * 100.0)) : 0.0
+        return (overall, perCore)
+    }
+
+    private static func readGPUHardwareInfo() -> (name: String, coreCount: Int?) {
+        var name = ""
+        var coreCount: Int?
+        for className in ["AGXAccelerator", "IOAccelerator"] {
+            var iterator: io_iterator_t = 0
+            guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(className), &iterator) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(iterator) }
+            while true {
+                let service = IOIteratorNext(iterator)
+                guard service != 0 else { break }
+                defer { IOObjectRelease(service) }
+                var propsRef: Unmanaged<CFMutableDictionary>?
+                guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                      let dict = propsRef?.takeRetainedValue() as? [String: Any] else {
+                    continue
+                }
+                if coreCount == nil, let num = dict["gpu-core-count"] as? NSNumber, num.intValue > 0 {
+                    coreCount = num.intValue
+                }
+                if name.isEmpty {
+                    if let str = dict["model"] as? String, !str.isEmpty {
+                        name = str
+                    } else if let data = dict["model"] as? Data {
+                        let decoded = String(decoding: data.prefix(while: { $0 != 0 }), as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !decoded.isEmpty {
+                            name = decoded
+                        }
+                    }
+                }
+                if coreCount != nil && !name.isEmpty {
+                    return (name, coreCount)
+                }
+            }
+        }
+        return (name, coreCount)
+    }
+
+    private static func readSwapUsage() -> (used: Int64, total: Int64) {
+        var xsw = xsw_usage()
+        var len = MemoryLayout<xsw_usage>.size
+        guard sysctlbyname("vm.swapusage", &xsw, &len, nil, 0) == 0 else { return (0, 0) }
+        return (Int64(xsw.xsu_used), Int64(xsw.xsu_total))
+    }
+
+    private static func readRootDiskCapacity() -> (total: Int64, available: Int64) {
+        let url = URL(fileURLWithPath: "/")
+        let keys: Set<URLResourceKey> = [
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]
+        guard let values = try? url.resourceValues(forKeys: keys) else { return (0, 0) }
+        let total = values.volumeTotalCapacity.map { Int64($0) } ?? 0
+        let available: Int64
+        if let important = values.volumeAvailableCapacityForImportantUsage, important >= 0 {
+            available = important
+        } else if let basic = values.volumeAvailableCapacity {
+            available = Int64(basic)
+        } else {
+            available = 0
+        }
+        return (total, available)
+    }
+
+    private static func readDiskIOTotals() -> (readBytes: UInt64, writeBytes: UInt64) {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS else {
+            return (0, 0)
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var totalRead: UInt64 = 0
+        var totalWrite: UInt64 = 0
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
+            defer { IOObjectRelease(service) }
+            var propsRef: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+                  let dict = propsRef?.takeRetainedValue() as? [String: Any],
+                  let stats = dict["Statistics"] as? [String: Any] else {
+                continue
+            }
+            if let r = stats["Bytes (Read)"] as? NSNumber {
+                totalRead &+= r.uint64Value
+            }
+            if let w = stats["Bytes (Write)"] as? NSNumber {
+                totalWrite &+= w.uint64Value
+            }
+        }
+        return (totalRead, totalWrite)
+    }
+
+    private static func readSystemProxy() -> ProxyInfo {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return ProxyInfo(enabled: false, type: nil, host: nil)
+        }
+        let checks: [(enableKey: String, hostKey: String, portKey: String, type: String)] = [
+            ("HTTPEnable", "HTTPProxy", "HTTPPort", "HTTP"),
+            ("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "HTTPS"),
+            ("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "SOCKS")
+        ]
+        for check in checks {
+            let enabled = ((settings[check.enableKey] as? NSNumber)?.intValue ?? 0) != 0
+            if enabled, let rawHost = settings[check.hostKey] as? String, !rawHost.isEmpty {
+                let port = (settings[check.portKey] as? NSNumber)?.intValue ?? 0
+                let host = port > 0 ? "\(rawHost):\(port)" : rawHost
+                return ProxyInfo(enabled: true, type: check.type, host: host)
+            }
+        }
+        return ProxyInfo(enabled: false, type: nil, host: nil)
+    }
+
+    private static func computeHealthScore(
+        cpuUsage: Double,
+        memUsedPercent: Double,
+        memPressure: String,
+        diskUsedPercent: Double,
+        diskUsedBytes: Int64,
+        diskTotalBytes: Int64,
+        cpuTemp: Double,
+        diskReadMBs: Double,
+        diskWriteMBs: Double,
+        batteries: [BatteryInfo],
+        uptimeSeconds: Int64
+    ) -> (score: Int, message: String) {
+        var score = 100.0
+        var issues: [String] = []
+
+        // 1. CPU (max 30 pts)
+        if cpuUsage > 50.0 {
+            if cpuUsage > 85.0 {
+                score -= (cpuUsage - 50.0) * 30.0 / 50.0
+                issues.append("High CPU")
+            } else {
+                score -= (cpuUsage - 50.0) * 15.0 / 35.0
+            }
+        }
+
+        // 2. Memory usage (max 25 pts) + pressure (5 / 15 pts)
+        if memUsedPercent > 70.0 {
+            if memUsedPercent > 88.0 {
+                score -= (memUsedPercent - 70.0) * 25.0 / 30.0
+                issues.append("High Memory")
+            } else {
+                score -= (memUsedPercent - 70.0) * 12.5 / 18.0
+            }
+        }
+        let pressure = memPressure.lowercased()
+        if pressure == "warn" {
+            score -= 5.0
+            issues.append("Memory Pressure")
+        } else if pressure == "critical" {
+            score -= 15.0
+            issues.append("Critical Memory")
+        }
+
+        // 3. Primary disk (max 20 pts) + critical free space (< 30 GB decimal)
+        if diskUsedPercent > 80.0 {
+            if diskUsedPercent > 93.0 {
+                score -= (diskUsedPercent - 80.0)
+            } else {
+                score -= (diskUsedPercent - 80.0) * 10.0 / 13.0
+            }
+        }
+        let freeBytes = max(0, diskTotalBytes - diskUsedBytes)
+        if diskUsedPercent >= 90.0 && freeBytes < 30_000_000_000 {
+            issues.append("Disk Almost Full")
+        }
+
+        // 4. Thermal (max 15 pts)
+        if cpuTemp > 0.0 {
+            if cpuTemp > 85.0 {
+                score -= 15.0
+                issues.append("Overheating")
+            } else if cpuTemp > 65.0 {
+                score -= (cpuTemp - 65.0) * 15.0 / 20.0
+            }
+        }
+
+        // 5. Disk I/O (max 10 pts)
+        let totalIO = diskReadMBs + diskWriteMBs
+        if totalIO > 150.0 {
+            score -= 10.0
+            issues.append("Heavy Disk IO")
+        } else if totalIO > 50.0 {
+            score -= (totalIO - 50.0) * 10.0 / 100.0
+        }
+
+        // 6. Battery health (worst across batteries: danger -5, warn -2)
+        let serviceStrings: Set<String> = [
+            "replace now", "replace soon", "check battery",
+            "service battery", "service recommended", "permanent battery failure"
+        ]
+        var worstBattery = "ok"
+        for b in batteries {
+            let h = (b.health ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cap = b.capacity ?? 100
+            let cycles = b.cycleCount ?? 0
+            let state: String
+            if serviceStrings.contains(h) || (cap > 0 && cap < 60) {
+                state = "danger"
+            } else if cycles > 1000 || (cap > 0 && cap < 80) {
+                state = "warn"
+            } else {
+                state = "ok"
+            }
+            if state == "danger" {
+                worstBattery = "danger"
+                break
+            }
+            if state == "warn" {
+                worstBattery = "warn"
+            }
+        }
+        if worstBattery == "danger" {
+            score -= 5.0
+            issues.append("Battery Service Soon")
+        } else if worstBattery == "warn" {
+            score -= 2.0
+        }
+
+        // 7. Uptime (> 14d: -3 + advisory, > 7d: -1)
+        if uptimeSeconds > 1_209_600 {
+            score -= 3.0
+            issues.append("Restart Recommended")
+        } else if uptimeSeconds > 604_800 {
+            score -= 1.0
+        }
+
+        score = max(0.0, min(100.0, score))
+        let base: String
+        if score >= 85.0 {
+            base = "Excellent"
+        } else if score >= 65.0 {
+            base = "Good"
+        } else if score >= 45.0 {
+            base = "Fair"
+        } else {
+            base = "Needs Attention"
+        }
+        let message = issues.isEmpty ? base : "\(base): \(issues.joined(separator: ", "))"
+        return (Int(score), message)
+    }
+
+    private static let maxHistoryLogBytes: Int64 = 16 * 1024 * 1024
+
+    private static func readBoundedRegularUTF8File(atPath path: String, maxBytes: Int64 = maxHistoryLogBytes) -> String? {
+        guard maxBytes > 0 else { return nil }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= maxBytes else {
+            close(fd)
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard let count = Int(exactly: maxBytes),
+              let data = try? handle.read(upToCount: count),
+              !data.isEmpty else {
+            return nil
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func readLocalMoleHistoryLogs() -> CleanHistoryStats {
+        let home = NSHomeDirectory()
+        var deletionsBytes: Int64 = 0
+        var uninstalledCount = 0
+
+        for delPath in [
+            "\(home)/Library/Logs/mole/deletions.log.old",
+            "\(home)/Library/Logs/mole/deletions.log"
+        ] {
+            guard let text = readBoundedRegularUTF8File(atPath: delPath) else { continue }
+            for line in text.split(whereSeparator: \.isNewline) {
+                let cols = line.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false)
+                guard cols.count >= 5 else { continue }
+                let status = cols[3].trimmingCharacters(in: .whitespaces)
+                guard status == "ok" else { continue }
+                if let kb = Int64(cols[2].trimmingCharacters(in: .whitespaces)),
+                   kb > 0, kb <= Int64.max / 1024 {
+                    let (sum, overflow) = deletionsBytes.addingReportingOverflow(kb * 1024)
+                    deletionsBytes = overflow ? Int64.max : sum
+                }
+                let path = cols[4].trimmingCharacters(in: .whitespaces)
+                if path.hasSuffix(".app") {
+                    uninstalledCount += 1
+                }
+            }
+        }
+
+        let primaryTexts = [
+            "\(home)/Library/Logs/mole/operations.log.old",
+            "\(home)/Library/Logs/mole/operations.log"
+        ].compactMap { readBoundedRegularUTF8File(atPath: $0) }
+        let opsTexts = primaryTexts.isEmpty
+            ? [readBoundedRegularUTF8File(atPath: "\(home)/.config/mole/operations.log")].compactMap { $0 }
+            : primaryTexts
+
+        var opsCleanedBytes: Int64 = 0
+        for text in opsTexts {
+            for line in text.split(whereSeparator: \.isNewline) {
+                guard line.hasPrefix("# ========== "), line.contains(" session ended at ") else { continue }
+                if line.contains("-dry-run") { continue }
+                guard line.hasPrefix("# ========== clean ") || line.hasPrefix("# ========== uninstall ") else { continue }
+                let stripped = line.replacingOccurrences(of: " ==========", with: "")
+                if let lastComma = stripped.lastIndex(of: ",") {
+                    let sizeToken = stripped[stripped.index(after: lastComma)...].trimmingCharacters(in: .whitespaces)
+                    let (sum, overflow) = opsCleanedBytes.addingReportingOverflow(parseCompactSizeBytes(sizeToken))
+                    opsCleanedBytes = overflow ? Int64.max : sum
+                }
+            }
+        }
+
+        return CleanHistoryStats(
+            totalCleanedBytes: max(deletionsBytes, opsCleanedBytes),
+            uninstalledCount: uninstalledCount,
+            optimizedCount: 0
+        )
+    }
+
+    private static func parseCompactSizeBytes(_ token: String) -> Int64 {
+        let s = token.trimmingCharacters(in: .whitespaces).uppercased()
+        guard !s.isEmpty else { return 0 }
+        let multipliers: [(suffix: String, factor: Double)] = [
+            ("TB", 1_099_511_627_776.0),
+            ("GB", 1_073_741_824.0),
+            ("MB", 1_048_576.0),
+            ("KB", 1_024.0),
+            ("B", 1.0)
+        ]
+        for m in multipliers where s.hasSuffix(m.suffix) {
+            let numStr = s.dropLast(m.suffix.count).trimmingCharacters(in: .whitespaces)
+            guard let val = Double(numStr), val.isFinite, val > 0 else { return 0 }
+            let product = val * m.factor
+            guard product.isFinite, product < Double(Int64.max / 2) else { return 0 }
+            return Int64(product.rounded())
+        }
+        return 0
     }
 
     @MainActor
@@ -276,6 +1086,7 @@ final class StatusService: @unchecked Sendable {
               let dict = propsRef?.takeRetainedValue() as? [String: Any] else {
             return t
         }
+        t.hasInternalBattery = true
 
         t.cycleCount = (dict["CycleCount"] as? Int) ?? 0
         t.fullChargeCapacityMAh = (dict["AppleRawMaxCapacity"] as? Int) ?? 0
@@ -283,6 +1094,16 @@ final class StatusService: @unchecked Sendable {
         t.externalConnected = (dict["ExternalConnected"] as? Bool) ?? false
         t.isCharging = (dict["IsCharging"] as? Bool) ?? false
         t.fullyCharged = (dict["FullyCharged"] as? Bool) ?? false
+        let permanentFailureFlag = (dict["PermanentFailureStatus"] as? Bool)
+            ?? ((dict["PermanentFailureStatus"] as? NSNumber)?.intValue ?? 0 != 0)
+        let batteryHealthRaw = (dict["BatteryHealth"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        t.permanentFailure = permanentFailureFlag
+            || ["replace now", "replace soon", "check battery", "service battery", "service recommended", "permanent battery failure"].contains(batteryHealthRaw)
+        if let tr = dict["TimeRemaining"] as? Int, tr > 0, tr < 65535 {
+            t.timeRemainingMinutes = tr
+        }
         if let cur = dict["CurrentCapacity"] as? Int, let mx = dict["MaxCapacity"] as? Int, mx > 0 {
             t.currentPercent = min(100, max(0, Double(cur) / Double(mx) * 100.0))
         }
@@ -406,12 +1227,10 @@ final class StatusService: @unchecked Sendable {
         }
         defer { IOObjectRelease(iterator) }
 
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
-            defer {
-                IOObjectRelease(service)
-                service = IOIteratorNext(iterator)
-            }
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
+            defer { IOObjectRelease(service) }
             var propsRef: Unmanaged<CFMutableDictionary>?
             if IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
                let dict = propsRef?.takeRetainedValue() as? [String: Any],
@@ -778,15 +1597,22 @@ final class StatusService: @unchecked Sendable {
             out.totalBytes = Int64(memSize)
         }
 
+        let host = mach_host_self()
+        defer {
+            if host != MACH_PORT_NULL {
+                mach_port_deallocate(mach_task_self_, host)
+            }
+        }
+
         var pageSize: vm_size_t = 0
-        host_page_size(mach_host_self(), &pageSize)
+        host_page_size(host, &pageSize)
         let ps = Int64(pageSize > 0 ? pageSize : 16384)
 
         var vmStats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
         let kr = withUnsafeMutablePointer(to: &vmStats) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                host_statistics64(host, HOST_VM_INFO64, rebound, &count)
             }
         }
         if kr == KERN_SUCCESS {
@@ -951,18 +1777,19 @@ final class StatusService: @unchecked Sendable {
                   let dict = descRef.takeUnretainedValue() as? [String: Any] else { continue }
             let type = (dict["Type"] as? String) ?? ""
             guard type == "Accessory Source" else { continue }
+            if let present = dict["Is Present"] as? Bool, !present { continue }
+            guard let pct = dict["Current Capacity"] as? Int else { continue }
             let name = (dict["Name"] as? String) ?? "Accessory"
             let cat = (dict["Accessory Category"] as? String) ?? ""
             let part = (dict["Part Identifier"] as? String) ?? ""
-            let pct = (dict["Current Capacity"] as? Int) ?? 0
-            let isCharging = (dict["Is Charging"] as? Bool) ?? false
+            let isCharging = (dict["Is Charging"] as? Bool) ?? ((dict["Is Charging"] as? Int ?? 0) != 0)
             let idNum = (dict["Power Source ID"] as? Int) ?? found.count
             let lowName = name.lowercased()
             let lowCat = cat.lowercased()
 
             let symbol: String
             if lowCat.contains("case") || part.lowercased() == "case" || lowName.contains("case") {
-                symbol = "iphone.gen1" // crisp compact vertical case silhouette matching Mole's ring icon
+                symbol = "airpodspro.chargingcase.wireless"
             } else if lowName.contains("airpods") || lowCat.contains("headset") {
                 symbol = "airpodspro"
             } else if lowName.contains("iphone") {
@@ -986,10 +1813,10 @@ final class StatusService: @unchecked Sendable {
             ))
         }
 
-        // Order: Cases/iPhones first, then Headsets/AirPods last (matching Mole: Laptop -> Case -> AirPods!)
+        // Order: Case/iPhone/Input first, AirPods/Headset last (matching Mole's 3-ring battery widget layout)
         found.sort { a, b in
-            let aLast = a.symbol == "airpodspro"
-            let bLast = b.symbol == "airpodspro"
+            let aLast = a.symbol == "airpodspro" || a.symbol == "headphones"
+            let bLast = b.symbol == "airpodspro" || b.symbol == "headphones"
             if aLast != bLast { return !aLast }
             return a.id < b.id
         }
@@ -1022,61 +1849,61 @@ final class StatusService: @unchecked Sendable {
         }
 
         for section in arr {
-            let connectedLists = [
-                section["device_connected"] as? [[String: Any]],
-                section["device_not_connected"] as? [[String: Any]]
-            ]
-            for (listIdx, list) in connectedLists.enumerated() {
-                guard let devices = list else { continue }
-                let isConnectedList = (listIdx == 0)
-                for devDict in devices {
-                    for (devName, val) in devDict {
-                        guard let props = val as? [String: Any] else { continue }
-                        let lower = devName.lowercased()
-                        let leftPct = parsePercent(props["device_batteryLevelLeft"])
-                        let rightPct = parsePercent(props["device_batteryLevelRight"])
-                        let casePct = parsePercent(props["device_batteryLevelCase"])
-                        let mainPct = parsePercent(props["device_batteryLevelMain"])
+            guard let devices = section["device_connected"] as? [[String: Any]] else { continue }
+            for devDict in devices {
+                for (devName, val) in devDict {
+                    guard let props = val as? [String: Any] else { continue }
+                    let lower = devName.lowercased()
+                    let leftPct = parsePercent(props["device_batteryLevelLeft"])
+                    let rightPct = parsePercent(props["device_batteryLevelRight"])
+                    let casePct = parsePercent(props["device_batteryLevelCase"])
+                    let mainPct = parsePercent(props["device_batteryLevelMain"])
 
-                        if lower.contains("airpods"), !seenTypes.contains("airpods") {
-                            let best = [leftPct, rightPct, casePct, mainPct].compactMap { $0 }.max()
-                            if let pct = best {
-                                seenTypes.insert("airpods")
-                                found.append(BatteryAccessory(
-                                    id: "airpods_\(devName)",
-                                    name: devName,
-                                    symbol: "airpodspro",
-                                    percent: pct,
-                                    isCharging: casePct != nil && (leftPct ?? 0) >= 95
-                                ))
-                            }
-                        } else if lower.contains("iphone"), isConnectedList, !seenTypes.contains("iphone") {
-                            seenTypes.insert("iphone")
+                    if lower.contains("airpods"), !seenTypes.contains("airpods") {
+                        let best = [leftPct, rightPct, casePct, mainPct].compactMap { $0 }.max()
+                        if let pct = best {
+                            seenTypes.insert("airpods")
                             found.append(BatteryAccessory(
-                                id: "iphone_\(devName)",
+                                id: "airpods_\(devName)",
                                 name: devName,
-                                symbol: "iphone",
-                                percent: mainPct ?? 80,
-                                isCharging: false
-                            ))
-                        } else if isConnectedList, let pct = mainPct, found.count < 2 {
-                            let sym: String
-                            if lower.contains("mouse") { sym = "magicmouse" }
-                            else if lower.contains("keyboard") { sym = "keyboard" }
-                            else if lower.contains("trackpad") { sym = "trackpad" }
-                            else if lower.contains("headphone") || lower.contains("beats") { sym = "headphones" }
-                            else { continue }
-                            found.append(BatteryAccessory(
-                                id: "bt_\(devName)",
-                                name: devName,
-                                symbol: sym,
+                                symbol: "airpodspro",
                                 percent: pct,
                                 isCharging: false
                             ))
                         }
+                    } else if lower.contains("iphone"), !seenTypes.contains("iphone") {
+                        guard let pct = mainPct else { continue }
+                        seenTypes.insert("iphone")
+                        found.append(BatteryAccessory(
+                            id: "iphone_\(devName)",
+                            name: devName,
+                            symbol: "iphone",
+                            percent: pct,
+                            isCharging: false
+                        ))
+                    } else if let pct = mainPct {
+                        let sym: String
+                        if lower.contains("mouse") { sym = "magicmouse" }
+                        else if lower.contains("keyboard") { sym = "keyboard" }
+                        else if lower.contains("trackpad") { sym = "trackpad" }
+                        else if lower.contains("headphone") || lower.contains("beats") { sym = "headphones" }
+                        else { continue }
+                        found.append(BatteryAccessory(
+                            id: "bt_\(devName)",
+                            name: devName,
+                            symbol: sym,
+                            percent: pct,
+                            isCharging: false
+                        ))
                     }
                 }
             }
+        }
+        found.sort { a, b in
+            let aLast = a.symbol == "airpodspro" || a.symbol == "headphones"
+            let bLast = b.symbol == "airpodspro" || b.symbol == "headphones"
+            if aLast != bLast { return !aLast }
+            return a.id < b.id
         }
         return Array(found.prefix(2))
     }

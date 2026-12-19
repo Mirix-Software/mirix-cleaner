@@ -176,59 +176,100 @@ final class AppUpdateService: @unchecked Sendable {
         expectedSize: Int64,
         onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
     ) async throws -> (stagingDir: URL, zipURL: URL) {
+        if Task.isCancelled {
+            throw AppUpdateError.cancelled
+        }
+
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("mirix-update-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         let destZip = stagingDir.appendingPathComponent("Mirix-Cleaner-update.zip")
 
-        return try await withCheckedThrowingContinuation { continuation in
-            var capturedSession: URLSession?
-            let delegate = DownloadProgressDelegate(
-                destinationURL: destZip,
-                expectedSize: expectedSize,
-                onProgress: onProgress
-            ) { [weak self] result in
-                let finishedSession = capturedSession
-                capturedSession = nil
-                if let self {
-                    self.lock.lock()
-                    if let finishedSession, self.activeSession === finishedSession {
-                        self.activeTask = nil
-                        self.activeSession = nil
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let resumeLock = NSLock()
+                var didResume = false
+                let finishContinuation: (Result<(stagingDir: URL, zipURL: URL), Error>) -> Void = { result in
+                    resumeLock.lock()
+                    guard !didResume else {
+                        resumeLock.unlock()
+                        return
                     }
-                    self.lock.unlock()
-                }
-                finishedSession?.finishTasksAndInvalidate()
+                    didResume = true
+                    resumeLock.unlock()
 
-                switch result {
-                case .success(let savedURL):
-                    continuation.resume(returning: (stagingDir, savedURL))
-                case .failure(let err):
-                    try? FileManager.default.removeItem(at: stagingDir)
-                    continuation.resume(throwing: err)
+                    switch result {
+                    case .success(let value):
+                        continuation.resume(returning: value)
+                    case .failure(let err):
+                        try? FileManager.default.removeItem(at: stagingDir)
+                        continuation.resume(throwing: err)
+                    }
                 }
+
+                var capturedSession: URLSession?
+                let delegate = DownloadProgressDelegate(
+                    destinationURL: destZip,
+                    expectedSize: expectedSize,
+                    onProgress: onProgress
+                ) { [weak self] result in
+                    let finishedSession = capturedSession
+                    capturedSession = nil
+                    if let self {
+                        self.lock.lock()
+                        if let finishedSession, self.activeSession === finishedSession {
+                            self.activeTask = nil
+                            self.activeSession = nil
+                        }
+                        self.lock.unlock()
+                    }
+                    finishedSession?.finishTasksAndInvalidate()
+
+                    switch result {
+                    case .success(let savedURL):
+                        finishContinuation(.success((stagingDir, savedURL)))
+                    case .failure(let err):
+                        finishContinuation(.failure(err))
+                    }
+                }
+
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = 30
+                config.timeoutIntervalForResource = 300
+                let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+                capturedSession = session
+
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                req.setValue("Mirix-Cleaner/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+
+                let task = session.downloadTask(with: req)
+                let cancelledBeforeResume: Bool
+                self.lock.lock()
+                if Task.isCancelled {
+                    cancelledBeforeResume = true
+                } else {
+                    self.activeSession = session
+                    self.activeTask = task
+                    cancelledBeforeResume = false
+                }
+                self.lock.unlock()
+
+                if cancelledBeforeResume {
+                    capturedSession = nil
+                    task.cancel()
+                    session.invalidateAndCancel()
+                    finishContinuation(.failure(AppUpdateError.cancelled))
+                    return
+                }
+                task.resume()
             }
-
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 30
-            config.timeoutIntervalForResource = 300
-            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-            capturedSession = session
-
-            var req = URLRequest(url: url)
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            req.setValue("Mirix-Cleaner/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
-
-            let task = session.downloadTask(with: req)
-            self.lock.lock()
-            self.activeSession = session
-            self.activeTask = task
-            self.lock.unlock()
-            task.resume()
+        } onCancel: {
+            self.cancelDownload()
         }
     }
 
-    /// Extracts, verifies codesign + bundled Mole CLI, stages atomic swap script, and relaunches the new app.
+    /// Extracts, verifies codesign and app bundle integrity, stages atomic swap script, and relaunches the new app.
     func verifyAndStageInstall(stagingDir: URL, zipURL: URL) async throws -> URL {
         let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
         try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
@@ -244,20 +285,17 @@ final class AppUpdateService: @unchecked Sendable {
         }
 
         let mainBin = appURL.appendingPathComponent("Contents/MacOS/MirixCleaner")
-        let moleBin = appURL.appendingPathComponent("Contents/Resources/mole/mole")
         let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard FileManager.default.isExecutableFile(atPath: mainBin.path),
-              FileManager.default.isExecutableFile(atPath: moleBin.path),
               let plist = NSDictionary(contentsOf: infoPlistURL) as? [String: Any] else {
-            throw AppUpdateError.invalidBundle("Required binaries or Info.plist missing inside app bundle.")
+            throw AppUpdateError.invalidBundle("Required binary or Info.plist missing inside app bundle.")
         }
 
-        if let expectedBundleID = Bundle.main.bundleIdentifier {
-            guard let extractedBundleID = plist["CFBundleIdentifier"] as? String,
-                  extractedBundleID == expectedBundleID else {
-                let actual = (plist["CFBundleIdentifier"] as? String) ?? "missing"
-                throw AppUpdateError.invalidBundle("Bundle identifier mismatch (\(actual)).")
-            }
+        let expectedBundleID = Bundle.main.bundleIdentifier ?? "com.mirix.cleaner"
+        guard let extractedBundleID = plist["CFBundleIdentifier"] as? String,
+              extractedBundleID == expectedBundleID else {
+            let actual = (plist["CFBundleIdentifier"] as? String) ?? "missing"
+            throw AppUpdateError.invalidBundle("Bundle identifier mismatch (\(actual)).")
         }
         guard let extractedVer = plist["CFBundleShortVersionString"] as? String,
               !extractedVer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -471,6 +509,23 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
         } catch {
             finish(.failure(error))
         }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let validated = AppUpdateService.validatedGitHubURL(request.url?.absoluteString) else {
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        var nextRequest = request
+        nextRequest.url = validated
+        completionHandler(nextRequest)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
