@@ -22,14 +22,24 @@ enum FanPreset: String, CaseIterable, Identifiable {
 @Observable
 final class AppState {
     // Navigation & overlays
-    var selectedTab: NavigationTab = .clean
+    var selectedTab: NavigationTab = .clean {
+        didSet {
+            guard started, oldValue != selectedTab else { return }
+            reconcileTelemetryPowerMode()
+        }
+    }
     var showingAICleanup: Bool = false
     var showingAboutModal: Bool = false
     var showingSettingsModal: Bool = false
     var showingUpdateModal: Bool = false
     var updateState: AppUpdateState = .idle
     var settingsTab: SettingsModalTab = .general
-    var showingNetworkPanel: Bool = false
+    var showingNetworkPanel: Bool = false {
+        didSet {
+            guard started, oldValue != showingNetworkPanel else { return }
+            reconcileTelemetryPowerMode()
+        }
+    }
 
     // Background update discovery
     private static let dismissedUpdateVersionKey = "mirix.dismissedUpdateBannerVersion"
@@ -179,22 +189,41 @@ final class AppState {
     var fanStatusText: String = "Managed by macOS"
     var isApplyingFan: Bool = false
     var historyStats: CleanHistoryStats = CleanHistoryStats()
-    var liveProcesses: [ProcessMetric] = []
+    var liveProcesses: [ProcessMetric] = [] {
+        didSet { recomputeSortedLiveProcesses() }
+    }
     var groupedProcessCount: Int = 0
-    var processSortColumn: ProcessSortColumn = .memory
-    var processSortDescending: Bool = true
-    var processSearchText: String = ""
+    var processSortColumn: ProcessSortColumn = .memory {
+        didSet { recomputeSortedLiveProcesses() }
+    }
+    var processSortDescending: Bool = true {
+        didSet { recomputeSortedLiveProcesses() }
+    }
+    var processSearchText: String = "" {
+        didSet { recomputeSortedLiveProcesses() }
+    }
     var isProcessSearchVisible: Bool = false
-    var pinnedProcessNames: Set<String> = []
+    var pinnedProcessNames: Set<String> = [] {
+        didSet { recomputeSortedLiveProcesses() }
+    }
+    private(set) var sortedLiveProcesses: [ProcessMetric] = []
     var inspectedProcess: ProcessDetailSnapshot? = nil
     var menuBarSortByCPU: Bool = false
     @ObservationIgnored private var processIcons: [String: NSImage] = [:]
-    private var statusTickCounter: Int = 0
+    @ObservationIgnored private var lastProcessPollTime: TimeInterval = 0
+    @ObservationIgnored private var isProcessPollInFlight: Bool = false
     private var fastTelemetryTimer: Timer? = nil
-    private var lastNetRxBytes: UInt64 = 0
-    private var lastNetTxBytes: UInt64 = 0
-    private var lastNetSampleTime: TimeInterval = 0
-    private var fastTickCount: Int = 0
+    @ObservationIgnored private var activeFastTelemetryInterval: TimeInterval? = nil
+    @ObservationIgnored private let fastTelemetryQueue = DispatchQueue(label: "com.mirix.fast-telemetry", qos: .utility)
+    @ObservationIgnored private let fastTelemetryGate = FastTelemetryGate()
+    @ObservationIgnored private var lastSmartBatterySampleTime: TimeInterval = 0
+    @ObservationIgnored private var lastCoreWLANSampleTime: TimeInterval = 0
+    @ObservationIgnored private var lastAccessorySampleTime: TimeInterval = 0
+    @ObservationIgnored private var lastBluetoothFallbackSampleTime: TimeInterval = 0
+    @ObservationIgnored private var lastNetProcRefreshTime: TimeInterval = 0
+    @ObservationIgnored private var lastNetRxBytes: UInt64 = 0
+    @ObservationIgnored private var lastNetTxBytes: UInt64 = 0
+    @ObservationIgnored private var lastNetSampleTime: TimeInterval = 0
 
     // UI Visibility & Telemetry Power Mode
     private enum StreamingMode {
@@ -202,9 +231,43 @@ final class AppState {
         case full
         case lightweightCPU
     }
+    private final class FastTelemetryGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var inFlight: Bool = false
+
+        func tryBegin() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !inFlight else { return false }
+            inFlight = true
+            return true
+        }
+
+        func end() {
+            lock.lock()
+            inFlight = false
+            lock.unlock()
+        }
+    }
+    private struct FastTelemetryBatch: Sendable {
+        let smc: SMCSnapshot?
+        let smartBattery: SmartBatteryTelemetry?
+        let powerAdapter: (isPluggedIn: Bool, adapterWatts: Int)?
+        let gpuUtilization: Double?
+        let memory: MemoryBreakdown
+        let network: (rxBytes: UInt64, txBytes: UInt64, ipv4: String, vpnActive: Bool)
+        let wifi: WiFiDetails?
+        let accessories: [BatteryAccessory]?
+        let sampleTime: TimeInterval
+        let shouldRefreshNetProcesses: Bool
+        let shouldRefreshBluetoothFallback: Bool
+    }
     var isMainWindowVisible: Bool = true
+    var isMainWindowFocused: Bool = true
     var isMenuBarPanelVisible: Bool = false
     var isAnyUIVisible: Bool { isMainWindowVisible || isMenuBarPanelVisible }
+    var needsLiveTelemetry: Bool { isMenuBarPanelVisible || (isMainWindowVisible && (selectedTab == .status || showingNetworkPanel)) }
+    private var isTelemetryForeground: Bool { isMenuBarPanelVisible || isMainWindowFocused }
     private var streamingMode: StreamingMode = .stopped
     private var activeStatusIntervalSeconds: Int? = nil
     @ObservationIgnored private var backgroundCPUUsage: Double? = nil
@@ -221,10 +284,12 @@ final class AppState {
     private var activeDownloadRelease: AppReleaseInfo? = nil
     private var navigateObserver: NSObjectProtocol? = nil
     private var started = false
+    private var isShutDown: Bool = false
 
     func startOnLaunch() {
         guard !started else { return }
         started = true
+        isShutDown = false
 
         // Refresh disk capacity immediately
         let cap = analyzeService.diskCapacity()
@@ -380,6 +445,7 @@ final class AppState {
     }
 
     func shutdown() {
+        isShutDown = true
         if let observer = navigateObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             navigateObserver = nil
@@ -395,6 +461,7 @@ final class AppState {
         menuBarTimer = nil
         fastTelemetryTimer?.invalidate()
         fastTelemetryTimer = nil
+        activeFastTelemetryInterval = nil
         analyzeGeneration &+= 1
         analyzeTask?.cancel()
         analyzeTask = nil
@@ -526,7 +593,7 @@ final class AppState {
             MainActor.assumeIsolated {
                 guard let self, !self.menuBarAnimationPaused else { return }
                 tick += 1
-                let cpu: Double = self.isAnyUIVisible
+                let cpu: Double = self.needsLiveTelemetry
                     ? (self.statusSnapshot?.cpu?.usage ?? self.backgroundCPUUsage ?? 10.0)
                     : (self.backgroundCPUUsage ?? self.statusSnapshot?.cpu?.usage ?? 10.0)
                 // Calm smooth glide at idle (~3.5 fps), brisk energetic glide under load (~7 fps)
@@ -1240,19 +1307,31 @@ final class AppState {
     // MARK: - Status Module
 
     func setMainWindowVisible(_ visible: Bool) {
-        guard isMainWindowVisible != visible else { return }
-        let wasAnyVisible = isAnyUIVisible
+        updateWindowActivity(visible: visible, focused: visible)
+    }
+
+    func updateWindowActivity(visible: Bool, focused: Bool, releaseAnalyzeCache: Bool = false) {
+        let resolvedFocused = visible && focused
+        let stateChanged = isMainWindowVisible != visible || isMainWindowFocused != resolvedFocused
+
+        if releaseAnalyzeCache {
+            analyzeService.releaseCachedTrees()
+        }
+
+        guard stateChanged else { return }
+
         isMainWindowVisible = visible
-        if started && wasAnyVisible != isAnyUIVisible {
+        isMainWindowFocused = resolvedFocused
+
+        if started {
             reconcileTelemetryPowerMode()
         }
     }
 
     func setMenuBarPanelVisible(_ visible: Bool) {
         guard isMenuBarPanelVisible != visible else { return }
-        let wasAnyVisible = isAnyUIVisible
         isMenuBarPanelVisible = visible
-        if started && wasAnyVisible != isAnyUIVisible {
+        if started {
             reconcileTelemetryPowerMode()
         }
     }
@@ -1262,26 +1341,33 @@ final class AppState {
     }
 
     private func reconcileTelemetryPowerMode(forceRestartFull: Bool = false) {
-        if isAnyUIVisible {
+        guard !isShutDown else { return }
+        if needsLiveTelemetry {
+            let targetStatusInterval = isTelemetryForeground
+                ? statusIntervalSeconds
+                : max(statusIntervalSeconds, 4)
             let needsFullStream = forceRestartFull
                 || streamingMode != .full
-                || activeStatusIntervalSeconds != statusIntervalSeconds
+                || activeStatusIntervalSeconds != targetStatusInterval
             if needsFullStream {
-                let interval = statusIntervalSeconds
                 streamingMode = .full
-                activeStatusIntervalSeconds = interval
-                statusService.startStreaming(intervalSeconds: interval) { [weak self] snapshot in
+                activeStatusIntervalSeconds = targetStatusInterval
+                statusService.startStreaming(intervalSeconds: targetStatusInterval) { [weak self] snapshot in
                     Task { @MainActor [weak self] in
                         self?.ingestStatusSnapshot(snapshot)
                     }
                 }
             }
-            if fastTelemetryTimer == nil {
-                startFastTelemetryLoop()
+
+            let targetFastInterval: TimeInterval = isTelemetryForeground ? 1.0 : 2.5
+            let targetTolerance: TimeInterval = isTelemetryForeground ? 0.15 : 0.4
+            if fastTelemetryTimer == nil || activeFastTelemetryInterval != targetFastInterval {
+                startFastTelemetryLoop(interval: targetFastInterval, tolerance: targetTolerance)
             }
         } else {
             fastTelemetryTimer?.invalidate()
             fastTelemetryTimer = nil
+            activeFastTelemetryInterval = nil
             if menuBarAnimationPaused {
                 if streamingMode != .stopped {
                     statusService.stopStreaming()
@@ -1301,46 +1387,128 @@ final class AppState {
     }
 
     private func applyLightweightBackgroundCPU(_ cpuUsage: Double) {
-        guard !isAnyUIVisible, !menuBarAnimationPaused else { return }
+        guard !isShutDown, !needsLiveTelemetry, !menuBarAnimationPaused else { return }
         backgroundCPUUsage = cpuUsage
     }
 
-    /// 0.5-second native IOKit / Mach / BSD telemetry loop (<0.4% CPU, zero subprocesses) for ultra-responsive Mole-speed charts.
-    private func startFastTelemetryLoop() {
+    /// Focus-aware native IOKit / Mach / BSD telemetry loop executed off `@MainActor` on a utility queue.
+    private func startFastTelemetryLoop(interval: TimeInterval, tolerance: TimeInterval) {
+        let wasStopped = (fastTelemetryTimer == nil)
         fastTelemetryTimer?.invalidate()
-        sampleFastHardwareTelemetry()
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        activeFastTelemetryInterval = interval
+        if wasStopped {
+            dispatchFastTelemetrySample()
+        }
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isAnyUIVisible else { return }
-                self.sampleFastHardwareTelemetry()
+                guard let self, !self.isShutDown, self.needsLiveTelemetry else { return }
+                self.dispatchFastTelemetrySample()
             }
         }
-        timer.tolerance = 0.1
+        timer.tolerance = tolerance
         fastTelemetryTimer = timer
     }
 
-    private func sampleFastHardwareTelemetry() {
-        fastTickCount += 1
+    private func dispatchFastTelemetrySample() {
+        guard !isShutDown, needsLiveTelemetry else { return }
+        guard fastTelemetryGate.tryBegin() else { return }
 
-        // 1. Live in-process AppleSMC (PSTR updates continuously in hardware, <0.15ms, ZERO subprocesses!)
-        if let smc = NativeSMCReader.shared.readSnapshot() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let shouldSampleBattery = lastSmartBatterySampleTime == 0 || (now - lastSmartBatterySampleTime) >= 1.0
+        let shouldSampleWiFi = lastCoreWLANSampleTime == 0 || (now - lastCoreWLANSampleTime) >= 5.0
+        let shouldSampleAccessories = lastAccessorySampleTime == 0 || (now - lastAccessorySampleTime) >= 2.0
+        let shouldSampleNetProcs = showingNetworkPanel && (lastNetProcRefreshTime == 0 || (now - lastNetProcRefreshTime) >= 2.0)
+        let shouldSampleBluetoothFallback = shouldSampleAccessories
+            && (lastBluetoothFallbackSampleTime == 0 || (now - lastBluetoothFallbackSampleTime) >= 30.0)
+
+        let existingWiFi = wifiDetails
+        let currentProxy = statusSnapshot?.proxy
+        let gate = fastTelemetryGate
+
+        fastTelemetryQueue.async { [weak self] in
+            defer { gate.end() }
+
+            let smc = NativeSMCReader.shared.readSnapshot()
+
+            let smartBat: SmartBatteryTelemetry?
+            let powerAdapter: (isPluggedIn: Bool, adapterWatts: Int)?
+            if shouldSampleBattery {
+                let bat = StatusService.readSmartBatteryTelemetry()
+                smartBat = bat
+                if bat.hasInternalBattery {
+                    powerAdapter = bat.externalConnected && bat.adapterRatedWatts <= 0
+                        ? StatusService.readPowerAdapterInfo()
+                        : nil
+                } else {
+                    powerAdapter = StatusService.readPowerAdapterInfo()
+                }
+            } else {
+                smartBat = nil
+                powerAdapter = nil
+            }
+
+            let gpuUtil = StatusService.readLiveGPUUtilization()
+            let mem = StatusService.readMemoryBreakdown()
+            let net = StatusService.readLiveNetworkCounters()
+
+            let wifi: WiFiDetails? = shouldSampleWiFi
+                ? StatusService.readCoreWLANDetails(
+                    existing: existingWiFi,
+                    ipv4: net.ipv4,
+                    vpnActive: net.vpnActive,
+                    proxy: currentProxy
+                )
+                : nil
+
+            let accessories: [BatteryAccessory]? = shouldSampleAccessories
+                ? StatusService.readAccessoryBatteries()
+                : nil
+
+            let batch = FastTelemetryBatch(
+                smc: smc,
+                smartBattery: smartBat,
+                powerAdapter: powerAdapter,
+                gpuUtilization: gpuUtil,
+                memory: mem,
+                network: net,
+                wifi: wifi,
+                accessories: accessories,
+                sampleTime: ProcessInfo.processInfo.systemUptime,
+                shouldRefreshNetProcesses: shouldSampleNetProcs,
+                shouldRefreshBluetoothFallback: shouldSampleBluetoothFallback && (accessories?.isEmpty ?? false)
+            )
+
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.applyFastTelemetryBatch(batch)
+                }
+            }
+        }
+    }
+
+    private func applyFastTelemetryBatch(_ batch: FastTelemetryBatch) {
+        guard !isShutDown, fastTelemetryTimer != nil, needsLiveTelemetry else { return }
+
+        let now = batch.sampleTime
+
+        // 1. Live AppleSMC snapshot
+        if let smc = batch.smc {
             smcSnapshot = smc
             if smc.cpuTemp > maxCPUTemp { maxCPUTemp = smc.cpuTemp }
             if smc.gpuTemp > maxGPUTemp { maxGPUTemp = smc.gpuTemp }
             if let af = smc.airflowTemp, af > maxAirflowTemp { maxAirflowTemp = af }
         }
 
-        // 2. Live SmartBattery (every 1s) — single source of truth for power state (supports both laptops and desktop Macs)
-        if fastTickCount == 1 || fastTickCount % 2 == 0 {
-            let smartBat = StatusService.readSmartBatteryTelemetry()
+        // 2. SmartBattery + power adapter state
+        if let smartBat = batch.smartBattery {
+            lastSmartBatterySampleTime = now
             batteryTelemetry = smartBat
             if smartBat.hasInternalBattery {
                 isPluggedIn = smartBat.externalConnected
                 adapterWatts = smartBat.externalConnected
-                    ? (smartBat.adapterRatedWatts > 0 ? smartBat.adapterRatedWatts : StatusService.readPowerAdapterInfo().adapterWatts)
+                    ? (smartBat.adapterRatedWatts > 0 ? smartBat.adapterRatedWatts : (batch.powerAdapter?.adapterWatts ?? 0))
                     : 0
-            } else {
-                let powerInfo = StatusService.readPowerAdapterInfo()
+            } else if let powerInfo = batch.powerAdapter {
                 isPluggedIn = powerInfo.isPluggedIn
                 adapterWatts = powerInfo.isPluggedIn ? powerInfo.adapterWatts : 0
             }
@@ -1351,34 +1519,33 @@ final class AppState {
             : (batteryTelemetry.systemPowerW > 0.3 ? batteryTelemetry.systemPowerW : (batteryTelemetry.inputPowerW > 0.3 ? batteryTelemetry.inputPowerW : 8.0))
         appendSample(powerSample, to: &powerHistory, capacity: 60, growNaturally: true)
 
-        // 3. Live GPU utilization via IOAccelerator every 0.5s -> 60-point GPU sparkline
-        if let liveGPU = StatusService.readLiveGPUUtilization() {
+        // 3. GPU utilization sparkline
+        if let liveGPU = batch.gpuUtilization {
             appendSample(liveGPU, to: &gpuHistory, capacity: 60, growNaturally: true)
         }
 
-        // 4. Live Memory breakdown via Mach host_statistics64 every 0.5s -> 60-point Memory sparkline
-        let mem = StatusService.readMemoryBreakdown()
-        memoryBreakdown = mem
-        if mem.totalBytes > 0 {
-            appendSample(mem.usedPercent, to: &memHistory, capacity: 60, growNaturally: true)
+        // 4. Memory breakdown sparkline
+        memoryBreakdown = batch.memory
+        if batch.memory.totalBytes > 0 {
+            appendSample(batch.memory.usedPercent, to: &memHistory, capacity: 60, growNaturally: true)
         }
 
-        // 5. Live Network RX/TX delta + IPv4 + VPN via getifaddrs every 0.5s -> smooth dual sparkline
-        let now = ProcessInfo.processInfo.systemUptime
-        let net = StatusService.readLiveNetworkCounters()
+        // 5. Network RX/TX delta + IPv4 + VPN dual sparkline
+        let net = batch.network
         if lastNetSampleTime > 0 && now > lastNetSampleTime {
             let dt = now - lastNetSampleTime
-            let dRx = net.rxBytes >= lastNetRxBytes ? Double(net.rxBytes - lastNetRxBytes) : 0
-            let dTx = net.txBytes >= lastNetTxBytes ? Double(net.txBytes - lastNetTxBytes) : 0
-            let rawRx = (dRx / dt) / 1_000_000.0
-            let rawTx = (dTx / dt) / 1_000_000.0
-            // Light exponential smoothing produces smooth rolling waves matching Mole's Network graph
-            let smoothRx = liveNetRxMBs * 0.35 + rawRx * 0.65
-            let smoothTx = liveNetTxMBs * 0.35 + rawTx * 0.65
-            liveNetRxMBs = rawRx
-            liveNetTxMBs = rawTx
-            appendSample(smoothRx, to: &netRxHistory, capacity: 50, growNaturally: false)
-            appendSample(smoothTx, to: &netTxHistory, capacity: 50, growNaturally: false)
+            if dt <= 10.0 {
+                let dRx = net.rxBytes >= lastNetRxBytes ? Double(net.rxBytes - lastNetRxBytes) : 0
+                let dTx = net.txBytes >= lastNetTxBytes ? Double(net.txBytes - lastNetTxBytes) : 0
+                let rawRx = (dRx / dt) / 1_000_000.0
+                let rawTx = (dTx / dt) / 1_000_000.0
+                let smoothRx = liveNetRxMBs * 0.35 + rawRx * 0.65
+                let smoothTx = liveNetTxMBs * 0.35 + rawTx * 0.65
+                liveNetRxMBs = rawRx
+                liveNetTxMBs = rawTx
+                appendSample(smoothRx, to: &netRxHistory, capacity: 50, growNaturally: false)
+                appendSample(smoothTx, to: &netTxHistory, capacity: 50, growNaturally: false)
+            }
         } else {
             appendSample(0, to: &netRxHistory, capacity: 50, growNaturally: false)
             appendSample(0, to: &netTxHistory, capacity: 50, growNaturally: false)
@@ -1387,36 +1554,41 @@ final class AppState {
         lastNetTxBytes = net.txBytes
         lastNetSampleTime = now
 
-        // Refresh per-process network list every 2s while floating Network panel is open
-        if showingNetworkPanel && (fastTickCount % 4 == 0) {
+        if batch.shouldRefreshNetProcesses && showingNetworkPanel {
+            lastNetProcRefreshTime = now
             Task { await self.refreshNetProcesses() }
         }
 
-        // Refresh CoreWLAN every 5 seconds
-        if fastTickCount == 1 || fastTickCount % 10 == 0 {
-            wifiDetails = StatusService.readCoreWLANDetails(
-                existing: wifiDetails,
-                ipv4: net.ipv4,
-                vpnActive: net.vpnActive,
-                proxy: statusSnapshot?.proxy
-            )
+        // 6. CoreWLAN fields (preserve async public IP / location / ISP fields)
+        if let wifi = batch.wifi {
+            lastCoreWLANSampleTime = now
+            wifiDetails.ipv4 = wifi.ipv4
+            wifiDetails.vpnActive = wifi.vpnActive
+            wifiDetails.proxy = wifi.proxy
+            wifiDetails.rssi = wifi.rssi
+            wifiDetails.txRateMbps = wifi.txRateMbps
+            wifiDetails.phyMode = wifi.phyMode
+            wifiDetails.band = wifi.band
         }
 
-        // Refresh IOKit accessory battery rings (AirPods Case, AirPods, etc.) every 2 seconds (<0.2ms!)
-        // When IOKit returns empty, preserve periodically refreshed Bluetooth fallback (refreshed every 30s).
-        if fastTickCount == 1 || fastTickCount % 4 == 0 {
-            let direct = StatusService.readAccessoryBatteries()
+        // 7. Accessory battery rings (preserve Bluetooth fallback when IOKit returns empty)
+        if let direct = batch.accessories {
+            lastAccessorySampleTime = now
             if !direct.isEmpty {
                 batteryAccessories = direct
                 bluetoothFallbackAccessories = []
             } else {
                 batteryAccessories = bluetoothFallbackAccessories
-                if fastTickCount % 60 == 0 {
+                if batch.shouldRefreshBluetoothFallback {
+                    lastBluetoothFallbackSampleTime = now
                     Task { [weak self] in
                         let fallback = await StatusService.fetchBluetoothAccessories()
+                        let hasDirect = await Task.detached(priority: .utility) {
+                            !StatusService.readAccessoryBatteries().isEmpty
+                        }.value
                         guard let self else { return }
-                        self.bluetoothFallbackAccessories = fallback
-                        if StatusService.readAccessoryBatteries().isEmpty {
+                        if !hasDirect {
+                            self.bluetoothFallbackAccessories = fallback
                             self.batteryAccessories = fallback
                         }
                     }
@@ -1443,20 +1615,30 @@ final class AppState {
     }
 
     private func ingestStatusSnapshot(_ snapshot: StatusSnapshot) {
+        guard !isShutDown, streamingMode == .full, needsLiveTelemetry else { return }
+        let wasLiveEmpty = liveProcesses.isEmpty
         statusSnapshot = snapshot
-        guard isAnyUIVisible else { return }
+        if wasLiveEmpty && !(snapshot.topProcesses?.isEmpty ?? true) {
+            recomputeSortedLiveProcesses()
+        }
         isMicrophoneInUse = StatusService.isMicrophoneInUse()
 
         let cpuVal = snapshot.cpu?.usage ?? 0
         appendSample(cpuVal, to: &cpuHistory, capacity: 60)
 
-        // Poll grouped phys_footprint table every tick on Status tab, or every 3rd tick in background (saves CPU!)
-        statusTickCounter += 1
-        let shouldPollProcesses = (selectedTab == .status) || liveProcesses.isEmpty || (statusTickCounter % 3 == 0)
+        // Throttle grouped /bin/ps polls: 3s foreground/popover, 6s visible unfocused, never when hidden/other tab
+        let now = ProcessInfo.processInfo.systemUptime
+        let processPollInterval: TimeInterval = isTelemetryForeground ? 3.0 : 6.0
+        let shouldPollProcesses = !isProcessPollInFlight
+            && (wasLiveEmpty || lastProcessPollTime == 0 || (now - lastProcessPollTime) >= processPollInterval)
         if shouldPollProcesses {
-            Task {
+            lastProcessPollTime = now
+            isProcessPollInFlight = true
+            Task { [weak self] in
                 let res = await StatusService.fetchRichTopProcesses(limit: 300)
-                guard self.isAnyUIVisible else { return }
+                guard let self else { return }
+                self.isProcessPollInFlight = false
+                guard !self.isShutDown, self.streamingMode == .full, self.needsLiveTelemetry else { return }
                 let liveKeys = Set(res.processes.map { "\($0.pid ?? 0)|\($0.name ?? "")" })
                 self.processIcons = self.processIcons.filter { liveKeys.contains($0.key) }
                 for p in res.processes.prefix(35) {
@@ -1484,7 +1666,7 @@ final class AppState {
         }
     }
 
-    var sortedLiveProcesses: [ProcessMetric] {
+    private func recomputeSortedLiveProcesses() {
         var source = liveProcesses.isEmpty ? (statusSnapshot?.topProcesses ?? []) : liveProcesses
         let q = processSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !q.isEmpty {
@@ -1494,7 +1676,7 @@ final class AppState {
                 || "\($0.pid ?? 0)".contains(q)
             }
         }
-        return source.sorted { a, b in
+        sortedLiveProcesses = source.sorted { a, b in
             let aPinned = pinnedProcessNames.contains(a.name ?? "")
             let bPinned = pinnedProcessNames.contains(b.name ?? "")
             if aPinned != bPinned { return aPinned }
