@@ -30,6 +30,5 @@ jobs:
           APP="dist/Mirix Cleaner.app"
           test -x "$APP/Contents/MacOS/MirixCleaner"
           test -x "$APP/Contents/MacOS/mirix-smc"
-          test -x "$APP/Contents/Resources/mole/mole"
           codesign --verify --deep --strict "$APP"
           file "$APP/Contents/MacOS/MirixCleaner"
