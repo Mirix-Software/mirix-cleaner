@@ -36,7 +36,7 @@ Always build through the shell scripts rather than raw `swift build`:
 codesign --verify --deep --strict "dist/Mirix Cleaner.app"
 
 # Build full release artifacts (.dmg, .zip, SHA256SUMS.txt)
-APP_VERSION=1.0.4 ./Scripts/package_release.sh
+APP_VERSION=1.1.0 ./Scripts/package_release.sh
 ```
 
 Notes for agents:
@@ -46,7 +46,7 @@ Notes for agents:
 
 ## Architecture & Performance Rules
 
-- **Zero subprocesses in fast loops.** The adaptive fast telemetry loop in `AppState.sampleFastHardwareTelemetry()` (`1.0s` focused / `2.5s` unfocused, paused when telemetry views are hidden or on non-Status tabs) runs off `@MainActor` on a serial utility queue and must only call fast in-process C/IOKit/Mach/BSD APIs (`NativeSMCReader`, `IOAccelerator`, `host_statistics64`, `getifaddrs`, `IOPSCopyPowerSourcesByType`). Never spawn shell commands inside this loop.
+- **Zero subprocesses in fast loops.** The adaptive fast telemetry loop in `AppState.dispatchFastTelemetrySample()` (`1.0s` focused / `2.5s` unfocused, paused when telemetry views are hidden or on non-Status tabs) runs off `@MainActor` on a serial utility queue and must only call fast in-process C/IOKit/Mach/BSD APIs (`NativeSMCReader`, `IOAccelerator`, `host_statistics64`, `getifaddrs`, `IOPSCopyPowerSourcesByType`). Never spawn shell commands inside this loop.
 - **Pure native Swift/Darwin engines.** All cleaning (`CleanService`), optimization (`OptimizeService`), app discovery/leftovers/uninstallation (`AppsService`), disk analysis (`AnalyzeService`), and telemetry (`StatusService`) run natively via Swift/Darwin/IOKit/Mach APIs (`FastDiskScanner` with `getattrlistbulk(2)`) with zero external cleaner CLI dependencies. Privileged maintenance or uninstall steps prompt via macOS GUI authorization only after explicit user action.
 - **Process grouping.** Group helper subprocesses AND launchd-hosted macOS XPC services (`Virtualization.VirtualMachine`, WebKit, AutoFill, Open/Save panels) under their responsible host app via `responsibility_get_pid_responsible_for_pid` (never swallow `.regular` activation-policy foreground GUI apps into another app) and outer `.app` bundle path resolution.
 - **Byte formatting.** Use `ByteFormatter.format` / `formatShort` (decimal 1000-base) for disk space, clean sizes, and app bundles. Use `ByteFormatter.formatMemory` / `formatMemoryShort` (binary 1024-base) for RAM and process memory so `36 GB` matches macOS Activity Monitor.
@@ -63,7 +63,7 @@ Notes for agents:
   - `codesign --verify --deep --strict "dist/Mirix Cleaner.app"` passes.
   - Layout fits cleanly at default (`1101x864`), minimum (`920x610`), and Menu Bar (`340x836`) sizes.
   - Menu bar icon animates smoothly, detail popovers open strictly below badges (`arrowEdge: .bottom`), and settled idle CPU stays low.
-- Before opening or merging a PR, review changes against [REVIEW.md](./REVIEW.md).
+- Before opening or merging a PR, structure the PR body per `.github/PULL_REQUEST_TEMPLATE.md` (`Problem`, `Change`, `Three bug questions` + `Prevention` for bug fixes, and concrete `Verification` evidence - never bare "Tests pass") and run an in-house code review against [REVIEW.md](./REVIEW.md) (no CodeRabbit or external SaaS review bots), publishing the structured **Code Review Summary** comment and any line-anchored inline comments directly onto the GitHub PR via `gh`.
 
 ## Releases & Git Conventions
 

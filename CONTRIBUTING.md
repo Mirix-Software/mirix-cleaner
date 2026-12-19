@@ -1,6 +1,6 @@
 # Contributing to Mirix Cleaner
 
-Thank you for contributing to **Mirix Cleaner**! To keep history, changelogs, and CI clean, this repository enforces **Conventional Commits** and **structured branch names** both locally (via `.githooks`) and in GitHub Actions.
+Thank you for contributing to **Mirix Cleaner**! To keep history, changelogs, PRs, and CI high-signal, this repository enforces **Conventional Commits**, **structured branch names**, **evidence-based PR descriptions**, and **in-house code reviews** (both locally via `.githooks` and in GitHub Actions).
 
 ## Local Setup
 
@@ -29,7 +29,7 @@ Examples:
 - `fix/updater-atomic-swap`
 - `refactor/status-metric-rows`
 - `docs/contributing-guide`
-- `release/v1.0.2`
+- `release/v1.1.0`
 
 ## Commit Messages (Conventional Commits)
 
@@ -61,6 +61,27 @@ Examples:
 - `ci: enforce Conventional Commits and branch naming`
 - `docs: add security policy and contributing guide`
 
+## Pull Request Standard
+
+Keep PRs focused on one problem and follow `.github/PULL_REQUEST_TEMPLATE.md`:
+
+- **Problem:** Describe exact symptoms, root cause, or baseline numbers.
+- **Change:** Summarize per-file/per-module changes and preserved invariants.
+- **Three bug questions (for bug fixes and regressions):**
+  1. Why it happened.
+  2. Why tests, checks, and review missed it.
+  3. Where else it occurs.
+- **Prevention (when applicable):** Explain the guard, check, or regression test that stops this bug class from returning (and confirm it fails on revert).
+- **Verification:** Provide concrete proof - before/after measurements, build & signature verification, and screenshots or videos for UI changes. "Tests pass" alone is not evidence. Use neutral mock data in screenshots; never expose personal host data.
+
+## In-House Code Review (No External SaaS Bots)
+
+We do **not** run third-party SaaS review bots (such as CodeRabbit, Greptile, or cloud bot connectors) on this repository. Every pull request is reviewed directly by maintainers against [REVIEW.md](./REVIEW.md):
+
+- A structured **Code Review Summary** comment (Verdict, Merge Risk, review checks table, collapsible Walkthrough, Pre-merge Checks, Security & Architecture Risk, and Findings) is posted directly on the PR.
+- Actionable findings are posted as line-anchored inline review comments on the PR diff.
+- Every `Blocker` and `Major` finding must be fixed or answered and re-verified on the latest commit before merge.
+
 ## Before Opening a Pull Request
 
 Build and verify the macOS app bundle locally:
@@ -68,5 +89,4 @@ Build and verify the macOS app bundle locally:
 ```sh
 ./Scripts/build_app.sh
 codesign --verify --deep --strict "dist/Mirix Cleaner.app"
-"dist/Mirix Cleaner.app/Contents/Resources/mole/mole" --version
 ```
