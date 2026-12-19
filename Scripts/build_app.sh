@@ -71,6 +71,16 @@ fi
 cp "$PROJECT_DIR/Sources/MirixCleaner/Resources/"*.png "$APP_BUNDLE/Contents/Resources/" 2>/dev/null || true
 cp "$PROJECT_DIR/Sources/MirixCleaner/Resources/Textures/"*.jpg "$APP_BUNDLE/Contents/Resources/Textures/" 2>/dev/null || true
 
+# Temporary legacy updater compatibility stub so v1.0.6's in-app updater accepts v1.0.8.
+# Contains zero Mole code and is never executed by Mirix Cleaner; removed in follow-up cleanup PR.
+mkdir -p "$APP_BUNDLE/Contents/Resources/mole"
+cat > "$APP_BUNDLE/Contents/Resources/mole/mole" <<'SH'
+#!/bin/sh
+# Legacy updater compatibility stub for Mirix Cleaner v1.0.6 upgrades.
+exit 0
+SH
+chmod 755 "$APP_BUNDLE/Contents/Resources/mole/mole"
+
 # Generate AppIcon.icns from AppIcon.png
 ICON_PNG="$PROJECT_DIR/Sources/MirixCleaner/Resources/AppIcon.png"
 if [[ -f "$ICON_PNG" ]]; then
