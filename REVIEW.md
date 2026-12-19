@@ -114,7 +114,7 @@ Post inline findings via GitHub Pull Request Review API (`event: "COMMENT"`, `si
 
 ## 3. macOS Process, Memory & Telemetry Correctness
 
-- **Zero subprocesses in the fast telemetry loop:** `AppState.sampleFastHardwareTelemetry()` (`1.0s` focused / `2.5s` unfocused, paused when telemetry UI is inactive) must run off `@MainActor` and stay strictly in-process (`NativeSMCReader`, `IOAccelerator`, `host_statistics64`, `getifaddrs`, `IOPSCopyPowerSourcesByType`).
+- **Zero subprocesses in the fast telemetry loop:** `AppState.dispatchFastTelemetrySample()` (`1.0s` focused / `2.5s` unfocused, paused when telemetry UI is inactive) must run off `@MainActor` and stay strictly in-process (`NativeSMCReader`, `IOAccelerator`, `host_statistics64`, `getifaddrs`, `IOPSCopyPowerSourcesByType`).
 - **Memory & byte units:** Decimal (1000-base `ByteFormatter.format` / `formatShort`) for disk, clean categories, and app sizes; binary (1024-base `ByteFormatter.formatMemory` / `formatMemoryShort`) for RAM and process `phys_footprint`.
 - **Process grouping (`StatusService.swift`):**
   - Cycle-safe `responsiblePID` and `ppid` walks with bounded hop counts.

@@ -44,7 +44,7 @@ Requires macOS 14.0 or newer on Apple Silicon.
 
 - **Clean** finds system caches, app logs, developer artifacts, installers, and orphaned files. Review categories before deleting, and choose between Trash and direct removal. Includes a separate AI Tool Cleanup view for Claude, Codex, Cursor, Antigravity, Gemini CLI, and Ollama caches.
 - **Apps** uninstalls macOS apps along with their leftover support files, shows bundle and data sizes, tracks Homebrew Cask updates, and toggles login items and background services.
-- **Optimize** runs safe macOS maintenance tasks including DNS cache flush, QuickLook reset, LaunchServices rebuild, font cache refresh, and Spotlight checks.
+- **Optimize** runs safe macOS maintenance tasks including DNS cache flush, QuickLook and icon cache reset, corrupted preference repair, SQLite database vacuuming, and Spotlight checks.
 - **Analyze** scans the whole disk or any folder into an interactive treemap with breadcrumb navigation, a Largest Files view, multi-select, Reveal in Finder, and Move to Trash.
 - **Status** monitors CPU, GPU, memory, disk space, network throughput, Wi-Fi details, fan speeds, battery wattage, and connected Bluetooth accessory levels in real time. Includes a grouped process table, a process inspector modal, and native fan presets.
 - **Menu Bar and Quick Tools** adds an animated menu bar status icon with a live hardware popover, Keep Screen On, Clean Screen blackout mode, Hide Desktop, and a floating Network and Speed Test panel.
