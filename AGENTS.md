@@ -63,7 +63,7 @@ Notes for agents:
   - `codesign --verify --deep --strict "dist/Mirix Cleaner.app"` passes.
   - Layout fits cleanly at default (`1101x864`), minimum (`920x610`), and Menu Bar (`340x836`) sizes.
   - Menu bar icon animates smoothly, detail popovers open strictly below badges (`arrowEdge: .bottom`), and settled idle CPU stays low.
-- Before opening or merging a PR, review changes against [REVIEW.md](./REVIEW.md).
+- Before opening or merging a PR, structure the PR body per `.github/PULL_REQUEST_TEMPLATE.md` (`Problem`, `Change`, `Three bug questions` + `Prevention` for bug fixes, and concrete `Verification` evidence - never bare "Tests pass") and run an in-house code review against [REVIEW.md](./REVIEW.md) (no CodeRabbit or external SaaS review bots), publishing the structured **Code Review Summary** comment and any line-anchored inline comments directly onto the GitHub PR via `gh`.
 
 ## Releases & Git Conventions
 

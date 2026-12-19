@@ -1,17 +1,96 @@
 # REVIEW.md
 
-Code review guide and checklist for human reviewers and independent review agents evaluating pull requests in **Mirix Cleaner**.
+Code review policy, checklist, and GitHub PR review format for **Mirix Cleaner**.
 
-## Review Process & Output Format
+## In-House Review Policy (No External SaaS Bots)
+
+Mirix Cleaner does **not** use external SaaS review bots (such as CodeRabbit, Greptile, or third-party cloud review apps). All pull request reviews are performed directly by the maintainer's review workflow following this guide and published onto the GitHub PR under the maintainer's GitHub account via `gh`:
+
+1. A structured top-level **Code Review Summary** comment on the PR.
+2. Line-anchored **inline review comments** on specific diff lines whenever actionable findings exist.
+
+Keep all PR descriptions, review summaries, and inline comments clean - no external SaaS banners, no marketing footers, and no AI co-author trailers.
+
+## Review Process
 
 1. Inspect the full PR diff against `main`, reading surrounding context in every modified file rather than isolated hunks.
-2. Check every category below systematically; verify claims directly against source code and build/test output.
-3. Classify each finding by severity:
+2. Verify PR structure and evidence against `.github/PULL_REQUEST_TEMPLATE.md`:
+   - `Problem` states concrete symptoms, root cause, or baseline cost.
+   - `Change` explains exact per-file/per-module changes and preserved invariants.
+   - Bug fixes and regressions answer the **Three bug questions** (why it happened, why tests/checks/review missed it, where else it occurs) and document **Prevention** when applicable.
+   - `Verification` includes real proof (build + strict codesign, measured before/after numbers, screenshots/video for UI changes) - never bare "Tests pass".
+3. Audit every technical category in Sections 1-5 below against the source code and build/test output.
+4. Classify each finding by severity:
    - **Blocker** - Crash, data loss, security flaw, broken build/codesign, race condition, or regression of a core invariant. Must be fixed before merge.
    - **Major** - Significant behavioral bug, UI overlap/clipping, noticeable performance/CPU regression, or broken edge case. Should be fixed before merge.
    - **Minor** - Small edge case, maintainability issue, or suboptimal error handling.
    - **Nit** - Pure style/naming suggestion (non-blocking).
-4. Report exact file paths and line numbers, concrete failure scenario, and minimal fix for every finding. If no issues are found, explicitly state what was verified.
+5. Post inline comments on exact diff lines (`POST /repos/Mirix-Software/mirix-cleaner/pulls/<N>/reviews` with `event: "COMMENT"`) and a single structured top-level summary comment (`gh pr comment <N>`).
+6. **Resolution loop:** Every `Blocker` and `Major` finding must be fixed (or explicitly answered with rationale on its GitHub thread). After new commits are pushed, re-review the updated HEAD commit and post a follow-up verification comment confirming each prior finding is `CLOSED` with `0` unresolved blockers/majors before merge.
+
+## GitHub PR Review Comment Format
+
+### 1. Top-Level Summary Comment Template
+
+```markdown
+## Code Review Summary
+
+**Verdict:** `APPROVED` | `CHANGES REQUESTED` · **Merge Risk:** `Low` | `Medium` | `High` · **Reviewed Commit:** `<sha7>` · **Unresolved Findings:** `<N>`
+
+| Review Check | Status | Commit | Notes |
+| :--- | :--- | :--- | :--- |
+| Code & Correctness Review | Passed / Findings | `<sha7>` | ... |
+| Security & Safety Review | Passed / Findings | `<sha7>` | ... |
+| Architecture & Performance Review | Passed / Findings | `<sha7>` | ... |
+| PR Format, Scope & Verification | Passed / Warnings | `<sha7>` | ... |
+
+<details>
+<summary><strong>Walkthrough</strong></summary>
+
+| Layer / File(s) | Summary |
+| :--- | :--- |
+| `path/to/File.swift` | Concise summary of behavioral change. |
+
+</details>
+
+<details>
+<summary><strong>Pre-merge Checks</strong></summary>
+
+| Check | Status | Explanation |
+| :--- | :--- | :--- |
+| Title & Branch Conventions | Passed / Failed | Matches Conventional Commits v1.0.0 and summarizes primary change. |
+| Description & Verification | Passed / Warning | Has Problem, Change, concrete Verification evidence (and Three bug questions for bug fixes). |
+| Out-of-Scope Changes | Passed / Warning | Diff is scoped strictly to the PR goal with zero binaries, secrets, or stray edits. |
+| Build & Signature | Passed / Failed | `./Scripts/build_app.sh` (0 warnings) and `codesign --verify --deep --strict`. |
+
+</details>
+
+<details>
+<summary><strong>Security & Architecture Risk</strong></summary>
+
+- **Blast Radius:** ...
+- **Trust Boundaries & Controls:** ...
+- **Concurrency & Memory Safety:** ...
+- **Rollout & Rollback:** ...
+
+</details>
+
+### Findings
+
+- None (or list grouped by `Blocker` / `Major` / `Minor` / `Nit` with `file:line`, failure scenario, and minimal fix).
+```
+
+### 2. Inline Diff Comment Template
+
+Post inline findings via GitHub Pull Request Review API (`event: "COMMENT"`, `side: "RIGHT"`) using this concise structure:
+
+```markdown
+**[Major] Concurrency & Lifecycle - <short title>**
+
+<Concrete failure scenario referencing exact symbols/lines.>
+
+**Fix:** <Minimal concrete change, or a GitHub `suggestion` block when exact.>
+```
 
 ## 1. Concurrency, Lifecycle & Thread Safety
 

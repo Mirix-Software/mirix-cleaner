@@ -10,7 +10,8 @@ Read `@AGENTS.md` for full repository architecture, module map, runtime flows, a
 
 ## Hard Safety & Build Rules
 - Build through `./Scripts/build_app.sh` and verify `codesign --verify --deep --strict "dist/Mirix Cleaner.app"`.
-- Never commit binaries in `Vendor/mole/` or `dist/`, secrets, `.env`, or `.DS_Store`.
-- Keep zero subprocesses inside the 0.5s telemetry loop (`sampleFastHardwareTelemetry`) and avoid interactive `mo purge`.
+- Never commit binaries in `dist/` or `.build/`, secrets, `.env`, or `.DS_Store`.
+- Keep zero subprocesses inside the adaptive background telemetry loop (`sampleFastHardwareTelemetry`) and zero external Mole CLI dependencies.
 - Preserve HTTPS + GitHub domain allowlist, symlink rejection, bundle identifier validation, and atomic rollback in `AppUpdateService.swift`.
 - Follow Conventional Commits (`<type>(<optional-scope>): <description>`) for commits and PR titles, and `<type>/<short-kebab-description>` for branch names.
+- Format every PR per `.github/PULL_REQUEST_TEMPLATE.md` (`Problem`, `Change`, `Three bug questions` + `Prevention` for bug fixes, concrete `Verification`) and publish in-house reviews directly to the GitHub PR per `REVIEW.md` instead of external bots like CodeRabbit.
