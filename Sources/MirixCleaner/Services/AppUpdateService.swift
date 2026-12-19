@@ -53,7 +53,7 @@ enum AppUpdateError: LocalizedError {
 
 /// Checks GitHub Releases for new Mirix Cleaner versions and performs verified in-place self-updates.
 final class AppUpdateService: @unchecked Sendable {
-    static let repoSlug = "aerosstube/mirix-cleaner"
+    static let repoSlug = "Mirix-Software/mirix-cleaner"
     static let latestReleaseAPI = URL(string: "https://api.github.com/repos/\(repoSlug)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(repoSlug)/releases")!
 

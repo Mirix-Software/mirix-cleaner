@@ -1,8 +1,8 @@
 # Mirix Cleaner
 
-[![CI](https://github.com/aerosstube/mirix-cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/aerosstube/mirix-cleaner/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/aerosstube/mirix-cleaner?color=55D497)](https://github.com/aerosstube/mirix-cleaner/releases/latest)
-[![Platform](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-222738?logo=apple)](https://github.com/aerosstube/mirix-cleaner/releases)
+[![CI](https://github.com/Mirix-Software/mirix-cleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/Mirix-Software/mirix-cleaner/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Mirix-Software/mirix-cleaner?color=55D497)](https://github.com/Mirix-Software/mirix-cleaner/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-222738?logo=apple)](https://github.com/Mirix-Software/mirix-cleaner/releases)
 [![Native Swift](https://img.shields.io/badge/Engine-Native%20Swift%20%26%20Darwin-E6B84C)](./AGENTS.md)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 
@@ -53,7 +53,7 @@ Built with zero external cleaner CLI dependencies, Mirix Cleaner runs directly o
 
 ### Download a Prebuilt Release (Recommended)
 
-1. Go to the [Releases](https://github.com/aerosstube/mirix-cleaner/releases/latest) page and download `Mirix-Cleaner-<version>-arm64.dmg` (or `.zip`).
+1. Go to the [Releases](https://github.com/Mirix-Software/mirix-cleaner/releases/latest) page and download `Mirix-Cleaner-<version>-arm64.dmg` (or `.zip`).
 2. Open the `.dmg` and drag **Mirix Cleaner.app** into `/Applications`.
 3. Because releases are ad-hoc signed (without paid Apple Developer notarization), clear the quarantine attribute once if macOS shows a security warning on first launch:
 
@@ -68,7 +68,7 @@ xattr -cr "/Applications/Mirix Cleaner.app"
 Requires Xcode Command Line Tools (`xcode-select --install`). No external CLI dependencies are required:
 
 ```bash
-git clone https://github.com/aerosstube/mirix-cleaner.git
+git clone https://github.com/Mirix-Software/mirix-cleaner.git
 cd mirix-cleaner
 ./Scripts/build_app.sh
 open "dist/Mirix Cleaner.app"
