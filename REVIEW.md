@@ -35,7 +35,7 @@ Code review guide and checklist for human reviewers and independent review agent
 
 ## 3. macOS Process, Memory & Telemetry Correctness
 
-- **Zero subprocesses in the 0.5s telemetry loop:** `AppState.sampleFastHardwareTelemetry()` must stay strictly in-process (`NativeSMCReader`, `IOAccelerator`, `host_statistics64`, `getifaddrs`, `IOPSCopyPowerSourcesByType`).
+- **Zero subprocesses in the fast telemetry loop:** `AppState.sampleFastHardwareTelemetry()` (`1.0s` focused / `2.5s` unfocused, paused when telemetry UI is inactive) must run off `@MainActor` and stay strictly in-process (`NativeSMCReader`, `IOAccelerator`, `host_statistics64`, `getifaddrs`, `IOPSCopyPowerSourcesByType`).
 - **Memory & byte units:** Decimal (1000-base `ByteFormatter.format` / `formatShort`) for disk, clean categories, and app sizes; binary (1024-base `ByteFormatter.formatMemory` / `formatMemoryShort`) for RAM and process `phys_footprint`.
 - **Process grouping (`StatusService.swift`):**
   - Cycle-safe `responsiblePID` and `ppid` walks with bounded hop counts.
@@ -46,7 +46,7 @@ Code review guide and checklist for human reviewers and independent review agent
 ## 4. SceneKit, GPU & UI/UX Fidelity
 
 - **Planet rendering (`PlanetSceneView.swift`):**
-  - Driven via `SCNSceneRendererDelegate` with ProMotion-aware refresh scaling (`60...120` FPS active, `60` FPS calm visible, paused on window occlusion).
+  - Driven via `SCNSceneRendererDelegate` with `ImageIO`-downsampled textures (`1024px` hero / `512px` compact) and ProMotion-aware refresh scaling (`60...120` FPS active, `24...30` FPS calm focused, `8` FPS visible unfocused, paused on occlusion/hidden).
   - Never attach SwiftUI `.shadow()` or `.clipShape()` directly to a live Metal `SCNView` (causes per-frame offscreen CoreAnimation passes).
 - **Menu Bar popover (`MenuBarPanelController.swift`, `MenuBarPopoverView.swift`):**
   - Panel centers beneath the clicked status icon, anchors strictly below the macOS menu bar (`visibleFrame.maxY - 6`), never pulls the main window forward, and keeps open while interacting with child `.popover(arrowEdge: .bottom)` cards.

@@ -27,6 +27,7 @@ SWIFTC_FLAGS=(
     -framework CoreServices
     -framework ServiceManagement
     -framework CoreWLAN
+    -framework ImageIO
 )
 
 # Handle stale macOS CLT duplicate module.modulemap without modifying system files

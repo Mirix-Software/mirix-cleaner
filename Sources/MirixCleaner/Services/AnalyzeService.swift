@@ -3,13 +3,15 @@ import CoreGraphics
 import os
 
 final class AnalyzeService: @unchecked Sendable {
-    private static let maxTreeDepth = 6
+    private static let maxTreeDepth = 3
+    private static let maxCachedFolderIndexes = 3
     private static let progressIntervalMs = 150
 
     private struct ScannerState {
         var treeIndex = DiskTreeIndex(maxTreeDepth: maxTreeDepth)
         var wholeDiskScanned = false
         var folderIndexes: [String: DiskTreeIndex] = [:]
+        var folderIndexOrder: [String] = []
         var activeCancellation: DiskScanCancellation? = nil
         var activeIndex: DiskTreeIndex? = nil
         var activeScanID: UInt64 = 0
@@ -67,7 +69,8 @@ final class AnalyzeService: @unchecked Sendable {
             state.treeIndex = freshIndex
             state.wholeDiskScanned = false
             if forceRefresh {
-                state.folderIndexes.removeAll(keepingCapacity: true)
+                state.folderIndexes.removeAll(keepingCapacity: false)
+                state.folderIndexOrder.removeAll(keepingCapacity: false)
             }
             return (id, cancel, freshIndex)
         }
@@ -110,7 +113,8 @@ final class AnalyzeService: @unchecked Sendable {
                 state.activeIndex = nil
                 if !wasCancelled {
                     state.wholeDiskScanned = true
-                    state.folderIndexes.removeAll(keepingCapacity: true)
+                    state.folderIndexes.removeAll(keepingCapacity: false)
+                    state.folderIndexOrder.removeAll(keepingCapacity: false)
                 }
             }
         }
@@ -147,6 +151,9 @@ final class AnalyzeService: @unchecked Sendable {
                 let prefix = normPath == "/" ? "/" : normPath + "/"
                 state.folderIndexes = state.folderIndexes.filter { key, _ in
                     key != normPath && !key.hasPrefix(prefix)
+                }
+                state.folderIndexOrder.removeAll { key in
+                    key == normPath || key.hasPrefix(prefix)
                 }
             }
             return (id, cancel, freshIndex)
@@ -186,6 +193,12 @@ final class AnalyzeService: @unchecked Sendable {
                 state.activeIndex = nil
                 if !wasCancelled {
                     state.folderIndexes[normPath] = targetIndex
+                    state.folderIndexOrder.removeAll { $0 == normPath }
+                    state.folderIndexOrder.append(normPath)
+                    while state.folderIndexOrder.count > Self.maxCachedFolderIndexes {
+                        let oldest = state.folderIndexOrder.removeFirst()
+                        state.folderIndexes.removeValue(forKey: oldest)
+                    }
                 }
             }
         }
@@ -199,6 +212,17 @@ final class AnalyzeService: @unchecked Sendable {
             state.activeCancellation?.cancel()
             state.activeCancellation = nil
             state.activeIndex = nil
+        }
+    }
+
+    /// Releases heavy in-memory DiskTreeIndex graphs while keeping lightweight UI arrays intact.
+    func releaseCachedTrees() {
+        stateLock.withLock { state in
+            guard state.activeCancellation == nil else { return }
+            state.treeIndex = DiskTreeIndex(maxTreeDepth: Self.maxTreeDepth)
+            state.folderIndexes.removeAll(keepingCapacity: false)
+            state.folderIndexOrder.removeAll(keepingCapacity: false)
+            state.wholeDiskScanned = false
         }
     }
 
@@ -246,21 +270,35 @@ final class AnalyzeService: @unchecked Sendable {
 
     func cachedFolderSnapshot(for path: String) -> DiskFolderViewSnapshot? {
         let normPath = DiskTreeIndex.normalize(path)
-        let (exactFolder, enclosingFolders, mainTree) = stateLock.withLock { state -> (DiskTreeIndex?, [DiskTreeIndex], DiskTreeIndex?) in
+        let (exactKey, exactFolder, enclosingFolders, mainTree) = stateLock.withLock { state -> (String?, DiskTreeIndex?, [(String, DiskTreeIndex)], DiskTreeIndex?) in
             let exact = state.folderIndexes[normPath]
             let enclosing = state.folderIndexes
                 .filter { $0.key != normPath && normPath.hasPrefix($0.key == "/" ? "/" : $0.key + "/") }
                 .sorted { $0.key.count > $1.key.count }
-                .map(\.value)
+                .map { ($0.key, $0.value) }
             let main = state.wholeDiskScanned ? state.treeIndex : nil
-            return (exact, enclosing, main)
+            return (exact != nil ? normPath : nil, exact, enclosing, main)
         }
 
         if let exactFolder, let snap = exactFolder.folderSnapshot(for: normPath) {
+            if let exactKey {
+                stateLock.withLock { state in
+                    if state.folderIndexes[exactKey] != nil {
+                        state.folderIndexOrder.removeAll { $0 == exactKey }
+                        state.folderIndexOrder.append(exactKey)
+                    }
+                }
+            }
             return snap
         }
-        for index in enclosingFolders {
+        for (key, index) in enclosingFolders {
             if let snap = index.folderSnapshot(for: normPath) {
+                stateLock.withLock { state in
+                    if state.folderIndexes[key] != nil {
+                        state.folderIndexOrder.removeAll { $0 == key }
+                        state.folderIndexOrder.append(key)
+                    }
+                }
                 return snap
             }
         }

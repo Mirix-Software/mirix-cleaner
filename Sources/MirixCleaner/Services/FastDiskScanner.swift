@@ -83,6 +83,8 @@ final class DiskTreeIndex: @unchecked Sendable {
         }
     }
 
+    private static let maxStoredDirectFilesPerNode = 250
+
     private let lock = OSAllocatedUnfairLock()
     private var nodes: [String: Node] = [:]
     private var largeFiles: [FileRecord] = []
@@ -93,17 +95,17 @@ final class DiskTreeIndex: @unchecked Sendable {
     private let maxTreeDepth: Int
     private let largeFileThreshold: Int64
 
-    init(maxTreeDepth: Int = 6, largeFileThreshold: Int64 = 20_000_000) {
+    init(maxTreeDepth: Int = 3, largeFileThreshold: Int64 = 20_000_000) {
         self.maxTreeDepth = maxTreeDepth
         self.largeFileThreshold = largeFileThreshold
     }
 
     func reset() {
         lock.withLock {
-            nodes.removeAll(keepingCapacity: true)
-            largeFiles.removeAll(keepingCapacity: true)
-            largeFilePaths.removeAll(keepingCapacity: true)
-            scannedRoots.removeAll(keepingCapacity: true)
+            nodes.removeAll(keepingCapacity: false)
+            largeFiles.removeAll(keepingCapacity: false)
+            largeFilePaths.removeAll(keepingCapacity: false)
+            scannedRoots.removeAll(keepingCapacity: false)
             scannedFilesCount = 0
             scannedDirsCount = 0
         }
@@ -140,14 +142,54 @@ final class DiskTreeIndex: @unchecked Sendable {
         directFiles: [FileRecord],
         foundLargeFiles: [FileRecord]
     ) {
+        let compactDirs: [(name: String, path: String)]?
+        let compactFiles: [FileRecord]?
+        if depth < maxTreeDepth {
+            if !directSubdirs.isEmpty {
+                // Copy into a fresh exact-sized array so nodes never retain oversized worker buffers via COW
+                var dirs: [(name: String, path: String)] = []
+                dirs.reserveCapacity(directSubdirs.count)
+                dirs.append(contentsOf: directSubdirs)
+                compactDirs = dirs
+            } else {
+                compactDirs = nil
+            }
+            if !directFiles.isEmpty {
+                if directFiles.count > Self.maxStoredDirectFilesPerNode {
+                    let topFiles = directFiles
+                        .filter { $0.size > 0 }
+                        .sorted { $0.size > $1.size }
+                        .prefix(Self.maxStoredDirectFilesPerNode)
+                    if !topFiles.isEmpty {
+                        var files: [FileRecord] = []
+                        files.reserveCapacity(topFiles.count)
+                        files.append(contentsOf: topFiles)
+                        compactFiles = files
+                    } else {
+                        compactFiles = nil
+                    }
+                } else {
+                    var files: [FileRecord] = []
+                    files.reserveCapacity(directFiles.count)
+                    files.append(contentsOf: directFiles)
+                    compactFiles = files
+                }
+            } else {
+                compactFiles = nil
+            }
+        } else {
+            compactDirs = nil
+            compactFiles = nil
+        }
+
         lock.withLock {
             scannedFilesCount += fileCount
             scannedDirsCount += 1
 
             if depth < maxTreeDepth, let node = nodes[dirPath] {
-                if !directSubdirs.isEmpty {
-                    node.childDirs = directSubdirs
-                    for sub in directSubdirs {
+                if let compactDirs {
+                    node.childDirs = compactDirs
+                    for sub in compactDirs {
                         if nodes[sub.path] == nil {
                             nodes[sub.path] = Node(
                                 path: sub.path,
@@ -158,8 +200,8 @@ final class DiskTreeIndex: @unchecked Sendable {
                         }
                     }
                 }
-                if !directFiles.isEmpty {
-                    node.childFiles = directFiles
+                if let compactFiles {
+                    node.childFiles = compactFiles
                 }
             }
 
@@ -702,7 +744,7 @@ enum FastDiskScanner {
     static func scanRoots(
         _ roots: [String],
         into index: DiskTreeIndex,
-        maxTreeDepth: Int = 6,
+        maxTreeDepth: Int = 3,
         largeFileThreshold: Int64 = 20_000_000,
         workerCount: Int? = nil,
         cancellation: DiskScanCancellation? = nil,
@@ -800,10 +842,6 @@ enum FastDiskScanner {
                         var directBytes: Int64 = 0
                         var fileCount: Int64 = 0
                         var cancelledDuringDir = false
-                        nextWork.removeAll(keepingCapacity: true)
-                        directSubdirs.removeAll(keepingCapacity: true)
-                        directFiles.removeAll(keepingCapacity: true)
-                        foundLarge.removeAll(keepingCapacity: true)
 
                         while true {
                             if cancellation?.isCancelled == true {
@@ -968,6 +1006,12 @@ enum FastDiskScanner {
                                 queue.push(nextWork)
                             }
                         }
+
+                        // Release worker scratch buffers that grew past normal size on a large directory
+                        nextWork.removeAll(keepingCapacity: nextWork.capacity <= 512)
+                        directSubdirs.removeAll(keepingCapacity: directSubdirs.capacity <= 512)
+                        directFiles.removeAll(keepingCapacity: directFiles.capacity <= 512)
+                        foundLarge.removeAll(keepingCapacity: foundLarge.capacity <= 512)
                     }
 
                     queue.finishOne()

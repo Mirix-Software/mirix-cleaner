@@ -1,6 +1,7 @@
 import SwiftUI
 import SceneKit
 import AppKit
+import ImageIO
 import simd
 
 /// Thread-safe SceneKit render-loop motion controller driven directly by Metal/CVDisplayLink VSync.
@@ -106,7 +107,7 @@ private final class PlanetMotionController: NSObject, SCNSceneRendererDelegate, 
 
         let dt: Float
         if lastRenderTime > 0 && time > lastRenderTime {
-            dt = Float(min(max(time - lastRenderTime, 1.0 / 240.0), 0.05))
+            dt = Float(min(max(time - lastRenderTime, 1.0 / 240.0), 0.2))
         } else {
             dt = 1.0 / 60.0
         }
@@ -166,10 +167,11 @@ private final class PlanetMotionController: NSObject, SCNSceneRendererDelegate, 
 }
 
 /// Custom SCNView enabling silky 3D quaternion trackball rotation with display-synced inertia,
-/// circular hit-testing, open/closed hand cursor feedback, ProMotion refresh scaling (up to 120 FPS
-/// during scan/drag/inertia, 60 FPS calm visible), and automatic pause when window is occluded.
+/// circular hit-testing, open/closed hand cursor feedback, and adaptive refresh scaling (up to 120 FPS
+/// during scan/drag/inertia, 24/30 FPS calm active, 8 FPS visible inactive, paused when hidden/occluded).
 private final class InteractivePlanetSCNView: SCNView {
     let motionController = PlanetMotionController()
+    var isCompactPlanet: Bool = false
 
     var interactiveDrag: Bool = true {
         didSet {
@@ -202,6 +204,7 @@ private final class InteractivePlanetSCNView: SCNView {
     private var velocityPitch: Float = 0
     private var trackingArea: NSTrackingArea?
     private var windowObservers: [NSObjectProtocol] = []
+    private var lastLayoutSize: CGSize = .zero
 
     override var mouseDownCanMoveWindow: Bool {
         !interactiveDrag
@@ -216,9 +219,24 @@ private final class InteractivePlanetSCNView: SCNView {
         }
     }
 
+    override func layout() {
+        super.layout()
+        if bounds.size != lastLayoutSize {
+            lastLayoutSize = bounds.size
+            updateRenderCadence()
+        }
+    }
+
     func updateRenderCadence() {
-        let isVisible = (window != nil)
-            && (window?.occlusionState.contains(.visible) == true)
+        guard let window else {
+            isPlaying = false
+            rendersContinuously = false
+            motionController.resetClock()
+            return
+        }
+
+        let isVisible = window.occlusionState.contains(.visible)
+            && !window.isMiniaturized
             && !isHiddenOrHasHiddenAncestor
 
         if !isVisible {
@@ -228,9 +246,17 @@ private final class InteractivePlanetSCNView: SCNView {
             return
         }
 
-        let displayHz = max(60, min(120, window?.screen?.maximumFramesPerSecond ?? 60))
         let highMotion = isFastSpinning || isDragging || motionController.hasActiveInertia
-        let targetFPS = highMotion ? displayHz : 60
+        let targetFPS: Int
+        if highMotion {
+            targetFPS = max(60, min(120, window.screen?.maximumFramesPerSecond ?? 60))
+        } else if NSApp.isActive && (window.isKeyWindow || window.isMainWindow) {
+            let minDimension = min(bounds.width, bounds.height)
+            let isSmall = minDimension > 0 ? minDimension <= 130 : isCompactPlanet
+            targetFPS = isSmall ? 24 : 30
+        } else {
+            targetFPS = 8
+        }
 
         if preferredFramesPerSecond != targetFPS {
             preferredFramesPerSecond = targetFPS
@@ -265,9 +291,10 @@ private final class InteractivePlanetSCNView: SCNView {
         super.viewWillMove(toWindow: newWindow)
         removeWindowObservers()
         if newWindow == nil {
-            cancelInteraction()
+            cancelInteraction(updateCadence: false)
             isPlaying = false
             rendersContinuously = false
+            motionController.resetClock()
         }
     }
 
@@ -277,20 +304,29 @@ private final class InteractivePlanetSCNView: SCNView {
         guard let window else {
             isPlaying = false
             rendersContinuously = false
+            motionController.resetClock()
             return
         }
         let nc = NotificationCenter.default
         windowObservers = [
+            nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.updateRenderCadence()
+            },
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.cancelInteraction(updateCadence: false)
+                self?.updateRenderCadence()
+            },
             nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 self?.updateRenderCadence()
             },
             nc.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
-                self?.cancelInteraction()
-            },
-            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.cancelInteraction()
+                self?.cancelInteraction(updateCadence: false)
+                self?.updateRenderCadence()
             },
             nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
+                self?.updateRenderCadence()
+            },
+            nc.addObserver(forName: NSWindow.didMiniaturizeNotification, object: window, queue: .main) { [weak self] _ in
                 self?.updateRenderCadence()
             },
             nc.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: window, queue: .main) { [weak self] _ in
@@ -455,14 +491,16 @@ private final class InteractivePlanetSCNView: SCNView {
         SCNTransaction.commit()
     }
 
-    func cancelInteraction() {
+    func cancelInteraction(updateCadence: Bool = true) {
         let ownedCursor = isDragging || isHoveringPlanet
         isDragging = false
         isHoveringPlanet = false
         velocityYaw = 0
         velocityPitch = 0
         motionController.cancelInteraction()
-        updateRenderCadence()
+        if updateCadence {
+            updateRenderCadence()
+        }
         if ownedCursor {
             NSCursor.arrow.set()
         }
@@ -472,8 +510,10 @@ private final class InteractivePlanetSCNView: SCNView {
         removeWindowObservers()
         motionController.setOnInertiaSettled(nil)
         motionController.cancelInteraction()
+        stop(nil)
         isPlaying = false
         rendersContinuously = false
+        pointOfView = nil
         delegate = nil
         scene = nil
     }
@@ -504,22 +544,23 @@ struct PlanetSceneView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> SCNView {
+        let isCompact = Self.isCompactPlanet(planet)
         let view = InteractivePlanetSCNView(frame: .zero)
+        view.isCompactPlanet = isCompact
         view.interactiveDrag = interactiveDrag
         view.isFastSpinning = isFastSpinning
         view.backgroundColor = .clear
         view.wantsLayer = true
         view.layer?.isOpaque = false
         view.layer?.backgroundColor = NSColor.clear.cgColor
-        view.antialiasingMode = .multisampling2X
+        view.antialiasingMode = isCompact ? .none : .multisampling2X
         view.autoenablesDefaultLighting = false
         view.allowsCameraControl = false
-        view.rendersContinuously = true
-        view.preferredFramesPerSecond = isFastSpinning ? 120 : 60
+        view.rendersContinuously = false
+        view.isPlaying = false
         view.attachMotionDelegate()
 
         buildScene(for: planet, in: view, coordinator: context.coordinator)
-        view.isPlaying = true
         return view
     }
 
@@ -545,7 +586,20 @@ struct PlanetSceneView: NSViewRepresentable {
         }
     }
 
+    private static func isCompactPlanet(_ planet: PlanetKind) -> Bool {
+        switch planet {
+        case .moon, .sun, .jupiter:
+            return true
+        case .earth, .mars, .mercury:
+            return false
+        }
+    }
+
     private func buildScene(for planet: PlanetKind, in view: InteractivePlanetSCNView, coordinator: Coordinator) {
+        let isCompact = Self.isCompactPlanet(planet)
+        view.isCompactPlanet = isCompact
+        view.antialiasingMode = isCompact ? .none : .multisampling2X
+
         let scene = SCNScene()
         scene.background.contents = NSColor.clear
 
@@ -572,14 +626,15 @@ struct PlanetSceneView: NSViewRepresentable {
         )
         dragNode.addChildNode(tiltNode)
 
-        // Primary planet sphere (72 segments matches 96 visually at 2x Retina while cutting vertex cost ~44%)
+        // Primary planet sphere (48 segments for compact planets, 64 for hero planets)
         let sphere = SCNSphere(radius: 1.0)
-        sphere.segmentCount = 72
+        sphere.segmentCount = isCompact ? 48 : 64
 
         let material = SCNMaterial()
         material.lightingModel = planet == .sun ? .constant : .blinn
 
-        let texImage = loadTexture(named: planet.textureFilename)
+        let maxWidth = isCompact ? 512 : 1024
+        let texImage = Self.loadScaledTexture(named: planet.textureFilename, maxWidth: maxWidth)
         if let texImage {
             material.diffuse.contents = texImage
             if planet == .sun {
@@ -620,9 +675,9 @@ struct PlanetSceneView: NSViewRepresentable {
 
         // Crisp alpha-masked cloud layer for Earth (pure white clouds with luminance alpha -> zero dark rim!)
         var cloudNode: SCNNode?
-        if planet == .earth, let cloudsImg = loadCloudAlphaTexture() {
+        if planet == .earth, let cloudsImg = Self.loadCloudAlphaTexture() {
             let cloudSphere = SCNSphere(radius: 1.004)
-            cloudSphere.segmentCount = 72
+            cloudSphere.segmentCount = 64
             let cloudMat = SCNMaterial()
             cloudMat.diffuse.contents = cloudsImg
             cloudMat.blendMode = .alpha
@@ -684,29 +739,76 @@ struct PlanetSceneView: NSViewRepresentable {
         view.updateRenderCadence()
     }
 
-    private static func loadTexture(named name: String) -> NSImage? {
-        if let img = ResourceLoader.image(named: name, ext: "jpg", subdirectory: "Textures") {
-            return img
+    private static let textureCache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.countLimit = 4
+        return cache
+    }()
+
+    private static func textureURL(named name: String) -> URL? {
+        var bundles: [Bundle] = [Bundle.main]
+        #if SWIFT_PACKAGE
+        bundles.append(Bundle.module)
+        #endif
+        for bundle in bundles {
+            if let url = bundle.url(forResource: name, withExtension: "jpg", subdirectory: "Textures") {
+                return url
+            }
+            if let url = bundle.url(forResource: name, withExtension: "jpg") {
+                return url
+            }
         }
-        return ResourceLoader.image(named: name, ext: "jpg")
+        return nil
     }
 
-    private func loadTexture(named name: String) -> NSImage? {
-        Self.loadTexture(named: name)
+    private static func decodeScaledCGImage(named name: String, maxWidth: Int) -> CGImage? {
+        guard let url = textureURL(named: name) else {
+            return nil
+        }
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxWidth,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
     }
 
-    private static let cachedCloudAlphaTexture: CGImage? = makeCloudAlphaTexture()
-
-    private func loadCloudAlphaTexture() -> CGImage? {
-        Self.cachedCloudAlphaTexture
+    private static func loadScaledTexture(named name: String, maxWidth: Int) -> CGImage? {
+        let key = "\(name)_\(maxWidth)" as NSString
+        if let cached = textureCache.object(forKey: key) {
+            return cached
+        }
+        guard let image = decodeScaledCGImage(named: name, maxWidth: maxWidth) else {
+            return nil
+        }
+        textureCache.setObject(image, forKey: key)
+        return image
     }
 
-    /// Converts grayscale JPEG earth_clouds into premultiplied white-RGB + luminance-alpha CGImage
-    /// using CoreGraphics-owned buffers (no dangling stack/array pointers) so cloudless areas have
+    private static func loadCloudAlphaTexture() -> CGImage? {
+        let key = "earth_clouds_alpha_1024" as NSString
+        if let cached = textureCache.object(forKey: key) {
+            return cached
+        }
+        guard let image = makeCloudAlphaTexture(maxWidth: 1024) else {
+            return nil
+        }
+        textureCache.setObject(image, forKey: key)
+        return image
+    }
+
+    /// Converts grayscale JPEG earth_clouds into a downsampled premultiplied white-RGB + luminance-alpha
+    /// CGImage using CoreGraphics-owned buffers (no dangling stack/array pointers) so cloudless areas have
     /// alpha == 0 and never leave a black outline outside Earth's silhouette.
-    private static func makeCloudAlphaTexture() -> CGImage? {
-        guard let img = loadTexture(named: "earth_clouds"),
-              let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    private static func makeCloudAlphaTexture(maxWidth: Int) -> CGImage? {
+        guard let cg = decodeScaledCGImage(named: "earth_clouds", maxWidth: maxWidth) else {
             return nil
         }
         let w = cg.width

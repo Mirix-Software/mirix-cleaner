@@ -720,23 +720,77 @@ final class StatusService: @unchecked Sendable {
         return (Int64(xsw.xsu_used), Int64(xsw.xsu_total))
     }
 
+    private static let rootDiskCapacityCacheInterval: TimeInterval = 15.0
+    private final class RootDiskCapacityCache: @unchecked Sendable {
+        let lock = NSLock()
+        var lastRefreshTime: TimeInterval = 0
+        var cachedPurgeableDelta: Int64 = 0
+    }
+    private static let rootDiskCapacityCache = RootDiskCapacityCache()
+
     private static func readRootDiskCapacity() -> (total: Int64, available: Int64) {
+        var fs = statfs()
+        let hasStatFS = statfs("/", &fs) == 0
+        let statfsTotal: Int64
+        let statfsAvailable: Int64
+        if hasStatFS {
+            let blockSize = UInt64(max(0, Int64(fs.f_bsize)))
+            let (rawTotal, totOverflow) = fs.f_blocks.multipliedReportingOverflow(by: blockSize)
+            let (rawAvail, availOverflow) = fs.f_bavail.multipliedReportingOverflow(by: blockSize)
+            statfsTotal = totOverflow ? Int64.max : Int64(clamping: rawTotal)
+            statfsAvailable = availOverflow ? Int64.max : Int64(clamping: rawAvail)
+        } else {
+            statfsTotal = 0
+            statfsAvailable = 0
+        }
+
+        let nowMono = ProcessInfo.processInfo.systemUptime
+        let cache = rootDiskCapacityCache
+        cache.lock.lock()
+        let shouldRefresh = cache.lastRefreshTime == 0 || (nowMono - cache.lastRefreshTime) >= rootDiskCapacityCacheInterval
+        let cachedDelta = cache.cachedPurgeableDelta
+        cache.lock.unlock()
+
+        if !shouldRefresh && hasStatFS {
+            let (combined, overflow) = statfsAvailable.addingReportingOverflow(cachedDelta)
+            let available = min(statfsTotal, overflow ? Int64.max : max(0, combined))
+            return (statfsTotal, available)
+        }
+
         let url = URL(fileURLWithPath: "/")
         let keys: Set<URLResourceKey> = [
             .volumeTotalCapacityKey,
             .volumeAvailableCapacityForImportantUsageKey,
             .volumeAvailableCapacityKey
         ]
-        guard let values = try? url.resourceValues(forKeys: keys) else { return (0, 0) }
-        let total = values.volumeTotalCapacity.map { Int64($0) } ?? 0
+        guard let values = try? url.resourceValues(forKeys: keys) else {
+            if hasStatFS {
+                cache.lock.lock()
+                cache.lastRefreshTime = nowMono
+                cache.lock.unlock()
+                let (combined, overflow) = statfsAvailable.addingReportingOverflow(cachedDelta)
+                let available = min(statfsTotal, overflow ? Int64.max : max(0, combined))
+                return (statfsTotal, available)
+            }
+            return (statfsTotal, statfsAvailable)
+        }
+        let total = values.volumeTotalCapacity.map { Int64($0) } ?? statfsTotal
+        let basic = values.volumeAvailableCapacity.map { Int64($0) } ?? statfsAvailable
         let available: Int64
+        let delta: Int64
         if let important = values.volumeAvailableCapacityForImportantUsage, important >= 0 {
             available = important
-        } else if let basic = values.volumeAvailableCapacity {
-            available = Int64(basic)
+            delta = max(0, important - basic)
         } else {
-            available = 0
+            available = basic
+            delta = 0
         }
+
+        cache.lock.lock()
+        cache.cachedPurgeableDelta = delta
+        cache.lastRefreshTime = nowMono
+        cache.lock.unlock()
+
         return (total, available)
     }
 
