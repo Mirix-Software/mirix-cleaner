@@ -16,7 +16,7 @@ struct AnalyzeView: View {
             VStack(spacing: 10) {
                 topInfoBar
                 treemapArea
-                if state.analyzeSelectMode && !state.analyzeSelectedPaths.isEmpty {
+                if showsSelectionBar {
                     HStack(spacing: 12) {
                         Text("\(state.analyzeSelectedPaths.count) selected · \(ByteFormatter.format(state.analyzeSelectedTotalBytes))")
                             .font(.system(size: 12.5, weight: .medium))
@@ -36,8 +36,10 @@ struct AnalyzeView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.24)))
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: showsSelectionBar)
         }
         .padding(.horizontal, 26)
         .padding(.top, 12)
@@ -45,6 +47,14 @@ struct AnalyzeView: View {
         .onAppear {
             state.loadAnalyzeIfNeeded()
         }
+    }
+
+    private var showsSelectionBar: Bool {
+        state.analyzeSelectMode && !state.analyzeSelectedPaths.isEmpty
+    }
+
+    private var showsScanPlaceholder: Bool {
+        state.analyzeIsLoading && state.analyzeEntries.isEmpty
     }
 
     private var leftSidebar: some View {
@@ -280,7 +290,7 @@ struct AnalyzeView: View {
 
     private var treemapArea: some View {
         ZStack {
-            if state.analyzeIsLoading && state.analyzeEntries.isEmpty {
+            if showsScanPlaceholder {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color.white.opacity(0.03))
                     .overlay(
@@ -291,6 +301,7 @@ struct AnalyzeView: View {
                                 .foregroundStyle(Color.white.opacity(0.58))
                         }
                     )
+                    .transition(.phaseSwap)
             } else {
                 TreemapView(
                     entries: state.analyzeTreemapEntries.isEmpty ? state.analyzeEntries : state.analyzeTreemapEntries,
@@ -309,8 +320,12 @@ struct AnalyzeView: View {
                         Task { await state.trashAnalyzeEntry(entry) }
                     }
                 )
+                // Tiles are laid out anew on every scan snapshot, animating them makes them slide over each other.
+                .transaction { $0.animation = nil }
+                .transition(.phaseSwap)
             }
         }
+        .animation(.easeInOut(duration: 0.25), value: showsScanPlaceholder)
     }
 
     private func sidebarIcon(for entry: AnalyzeEntry) -> String {

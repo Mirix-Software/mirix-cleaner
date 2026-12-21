@@ -1,9 +1,26 @@
 import SwiftUI
 import AppKit
 
+/// Holds the updater sheet. It is a separate view so download progress re-renders only the sheet, and it passes the
+/// update state by value so a closing sheet keeps its last content instead of jumping back to "Checking for Updates".
+struct UpdateModalLayer: View {
+    @Bindable var state: AppState
+
+    var body: some View {
+        ZStack {
+            if state.showingUpdateModal {
+                UpdateModalView(state: state, updateState: state.updateState)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.20), value: state.showingUpdateModal)
+    }
+}
+
 /// Frosted dark GitHub Releases updater sheet matching Mirix Cleaner's About & Settings modals.
 struct UpdateModalView: View {
     @Bindable var state: AppState
+    let updateState: AppUpdateState
 
     var body: some View {
         ZStack {
@@ -26,12 +43,17 @@ struct UpdateModalView: View {
 
                             Text(headerSubtitle)
                                 .font(.system(size: 12.5))
+                                .monospacedDigit()
                                 .foregroundStyle(Color.white.opacity(0.62))
                         }
+                        .id(updateState.stage)
+                        .transition(.phaseSwap)
                     }
                     .padding(.trailing, 34)
 
                     bodyContent
+                        .id(updateState.stage)
+                        .transition(.phaseSwap)
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 26)
@@ -39,9 +61,11 @@ struct UpdateModalView: View {
                 if canDismiss {
                     DismissCircleButton { state.dismissUpdateModal() }
                         .padding(16)
+                        .transition(.opacity)
                 }
             }
             .frame(width: 464)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             .background(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .fill(
@@ -57,6 +81,8 @@ struct UpdateModalView: View {
                     )
                     .shadow(color: .black.opacity(0.48), radius: 34, y: 14)
             )
+            .geometryGroup()
+            .animation(.spring(response: 0.34, dampingFraction: 0.88), value: updateState.stage)
             .onExitCommand {
                 if canDismiss { state.dismissUpdateModal() }
             }
@@ -64,12 +90,12 @@ struct UpdateModalView: View {
     }
 
     private var canDismiss: Bool {
-        if case .installing = state.updateState { return false }
+        if case .installing = updateState { return false }
         return true
     }
 
     private var headerTitle: String {
-        switch state.updateState {
+        switch updateState {
         case .idle, .checking:
             return "Checking for Updates"
         case .upToDate:
@@ -86,7 +112,7 @@ struct UpdateModalView: View {
     }
 
     private var headerSubtitle: String {
-        switch state.updateState {
+        switch updateState {
         case .idle, .checking:
             return "Current version v\(AppUpdateService.currentVersion)"
         case .upToDate(let current, _, _):
@@ -107,7 +133,7 @@ struct UpdateModalView: View {
 
     @ViewBuilder
     private var bodyContent: some View {
-        switch state.updateState {
+        switch updateState {
         case .idle, .checking:
             HStack(spacing: 12) {
                 ProgressView()
@@ -192,9 +218,7 @@ struct UpdateModalView: View {
 
         case .downloading(_, let progress, _, _):
             VStack(alignment: .leading, spacing: 14) {
-                ProgressView(value: progress, total: 1.0)
-                    .progressViewStyle(.linear)
-                    .tint(Color(hex: 0x5BE2A2))
+                GlideProgressBar(value: progress, tint: Color(hex: 0x5BE2A2))
 
                 HStack {
                     Text("\(Int((progress * 100).rounded()))%")

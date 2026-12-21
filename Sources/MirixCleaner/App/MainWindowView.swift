@@ -113,11 +113,8 @@ struct MainWindowView: View {
             }
 
             // GitHub Releases Self-Update modal
-            if state.showingUpdateModal {
-                UpdateModalView(state: state)
-                    .transition(.opacity)
-                    .zIndex(32)
-            }
+            UpdateModalLayer(state: state)
+                .zIndex(32)
         }
         .frame(minWidth: 920, idealWidth: 1101, minHeight: 610, idealHeight: 864)
         .animation(.spring(response: 0.34, dampingFraction: 0.84), value: state.shouldShowUpdateToast)
@@ -126,7 +123,6 @@ struct MainWindowView: View {
         .animation(.easeInOut(duration: 0.18), value: state.inspectedProcess != nil)
         .animation(.easeInOut(duration: 0.20), value: state.showingAboutModal)
         .animation(.easeInOut(duration: 0.20), value: state.showingSettingsModal)
-        .animation(.easeInOut(duration: 0.20), value: state.showingUpdateModal)
         .onAppear {
             state.startOnLaunch()
         }

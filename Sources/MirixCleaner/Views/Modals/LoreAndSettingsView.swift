@@ -226,7 +226,7 @@ struct SettingsModalView: View {
             }
             rowDivider
 
-            settingRow(title: "Cache removal", subtitle: "Move to Trash removes selected items safely; Delete permanently removes them directly") {
+            settingRow(title: "Cache removal", subtitle: "Items wait in Trash only while the Trash row is unchecked in Clean") {
                 styledCapsuleMenu(title: state.moveCachesToTrash ? "Move to Trash" : "Delete permanently") {
                     Button("Move to Trash") { state.moveCachesToTrash = true }
                     Button("Delete permanently") { state.moveCachesToTrash = false }

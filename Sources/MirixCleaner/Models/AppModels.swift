@@ -23,7 +23,7 @@ enum AppNoticeSeverity: Sendable {
     case error
 }
 
-struct AppNotice: Sendable {
+struct AppNotice: Equatable, Sendable {
     let message: String
     let severity: AppNoticeSeverity
 }

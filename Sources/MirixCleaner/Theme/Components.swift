@@ -195,6 +195,42 @@ struct DismissCircleButton: View {
     }
 }
 
+extension AnyTransition {
+    /// The old content fades out before the new one fades in, so two texts never overlap when a screen changes phase.
+    static var phaseSwap: AnyTransition {
+        .asymmetric(
+            insertion: .opacity.animation(.easeOut(duration: 0.18).delay(0.09)),
+            removal: .opacity.animation(.easeOut(duration: 0.09))
+        )
+    }
+}
+
+/// Progress bar that keeps up with frequent updates. The native linear `ProgressView` glides for about half a second
+/// per change without retargeting, so on a fast download it stood at 61% while the label already said 100%.
+struct GlideProgressBar: View {
+    let value: Double
+    var tint: Color = .white
+    var glide: Double = 0.08
+
+    private var fraction: Double { min(max(value, 0), 1) }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.12))
+                Capsule()
+                    .fill(tint)
+                    .frame(width: max(geo.size.height, geo.size.width * fraction))
+            }
+        }
+        .frame(height: 6)
+        .animation(.linear(duration: glide), value: fraction)
+        .accessibilityElement()
+        .accessibilityLabel("Progress")
+        .accessibilityValue(Text(fraction, format: .percent.precision(.fractionLength(0))))
+    }
+}
+
 struct BentoCard<Content: View>: View {
     var fill: Color = Color(hex: 0x221E14).opacity(0.55)
     var border: Color = Color.white.opacity(0.08)

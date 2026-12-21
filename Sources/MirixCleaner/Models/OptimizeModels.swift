@@ -5,6 +5,18 @@ enum OptimizePhase: Equatable, Sendable {
     case reviewing
     case running(currentTask: String, completed: Int, total: Int)
     case completed(completedCount: Int, summary: String)
+
+    /// The phase without its payload, so progress ticks do not count as a phase change for animations.
+    enum Stage: Hashable { case idle, reviewing, running, completed }
+
+    var stage: Stage {
+        switch self {
+        case .idle: return .idle
+        case .reviewing: return .reviewing
+        case .running: return .running
+        case .completed: return .completed
+        }
+    }
 }
 
 enum OptimizeTaskStatus: Equatable, Sendable {

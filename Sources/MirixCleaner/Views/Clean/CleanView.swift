@@ -91,6 +91,8 @@ struct CleanView: View {
                 .padding(.bottom, 34)
 
                 statusSection
+                    .id(state.cleanPhase.stage)
+                    .transition(.phaseSwap)
                     .frame(minHeight: 132)
 
                 if needsFullDiskAccess {
@@ -102,6 +104,7 @@ struct CleanView: View {
                 Spacer(minLength: 36)
             }
             .padding(.horizontal, 40)
+            .animation(.easeInOut(duration: 0.25), value: state.cleanPhase.stage)
         }
     }
 
@@ -135,6 +138,7 @@ struct CleanView: View {
                     .monospacedDigit()
                     .foregroundStyle(Color.white)
                     .contentTransition(.numericText())
+                    .animation(.snappy(duration: 0.25), value: bytesFound)
 
                 HStack(spacing: 6) {
                     ProgressView()
@@ -154,7 +158,7 @@ struct CleanView: View {
                     .foregroundStyle(Color.white)
 
                 HStack(spacing: 6) {
-                    Text("\(state.totalCleanItemsCount) items in \(state.cleanCategories.count) categories")
+                    Text("\(state.totalCleanItemsCount) items in \(state.cleanCategoriesWithItemsCount) categories")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.56))
                     Text("·")
@@ -187,9 +191,7 @@ struct CleanView: View {
                     .foregroundStyle(Color.white.opacity(0.58))
                     .lineLimit(1)
 
-                ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                    .tint(palette.accent)
+                GlideProgressBar(value: progress, tint: palette.accent, glide: 0.2)
                     .frame(width: 240)
             }
 
@@ -241,7 +243,7 @@ private struct CleanReviewView: View {
                     Text("Clean Review")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundStyle(Color.white)
-                    Text("\(state.cleanCategories.count) categories, \(ByteFormatter.format(state.totalCleanBytes)) in all")
+                    Text("\(state.cleanCategoriesWithItemsCount) categories, \(ByteFormatter.format(state.totalCleanBytes)) in all")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.55))
                 }
@@ -379,9 +381,11 @@ private struct CleanCategoryCard: View {
                     Text(category.title)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.92))
-                    Text(ByteFormatter.format(category.totalBytes))
-                        .font(AppTheme.monoFont(size: 11.5))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                    if !category.items.isEmpty {
+                        Text(ByteFormatter.format(category.totalBytes))
+                            .font(AppTheme.monoFont(size: 11.5))
+                            .foregroundStyle(Color.white.opacity(0.48))
+                    }
                 }
                 Spacer()
                 Text(category.safetyNote)
@@ -405,9 +409,11 @@ private struct CleanCategoryCard: View {
                             Text(category.title)
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(Color.white)
-                            Text("\(category.selectedCount)/\(category.items.count) selected")
-                                .font(AppTheme.monoFont(size: 11.5))
-                                .foregroundStyle(Color.white.opacity(0.45))
+                            if !category.items.isEmpty {
+                                Text("\(category.selectedCount)/\(category.items.count) selected")
+                                    .font(AppTheme.monoFont(size: 11.5))
+                                    .foregroundStyle(Color.white.opacity(0.45))
+                            }
                         }
                         Text(category.subtitle)
                             .font(.system(size: 12))
@@ -417,27 +423,32 @@ private struct CleanCategoryCard: View {
 
                     Spacer()
 
-                    Text(ByteFormatter.format(category.selectedBytes > 0 ? category.selectedBytes : category.totalBytes))
+                    Text(category.items.isEmpty
+                        ? category.emptyLabel
+                        : ByteFormatter.format(category.selectedBytes > 0 ? category.selectedBytes : category.totalBytes))
                         .font(AppTheme.monoFont(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.88))
+                        .foregroundStyle(Color.white.opacity(category.items.isEmpty ? 0.45 : 0.88))
 
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.45))
-                        .rotationEffect(.degrees(category.isExpanded ? 180 : 0))
-                        .animation(.easeOut(duration: 0.18), value: category.isExpanded)
+                    if !category.items.isEmpty {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.45))
+                            .rotationEffect(.degrees(category.isExpanded ? 180 : 0))
+                            .animation(.easeOut(duration: 0.18), value: category.isExpanded)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 13)
                 .contentShape(Rectangle())
-                .handCursor()
+                .handCursor(!category.items.isEmpty)
                 .onTapGesture {
+                    guard !category.items.isEmpty else { return }
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                         onToggleExpand()
                     }
                 }
 
-                if category.isExpanded {
+                if category.isExpanded && !category.items.isEmpty {
                     let displayedItems = showAllItems ? category.items : Array(category.items.prefix(initialVisibleLimit))
                     let hiddenCount = max(0, category.items.count - displayedItems.count)
 

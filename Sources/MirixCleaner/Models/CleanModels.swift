@@ -7,6 +7,20 @@ enum CleanPhase: Equatable, Sendable {
     case reviewing
     case cleaning(currentItem: String, progress: Double)
     case completed(freedBytes: Int64, removedItems: Int)
+
+    /// The phase without its payload, so progress ticks do not count as a phase change for animations.
+    enum Stage: Hashable { case idle, scanning, found, reviewing, cleaning, completed }
+
+    var stage: Stage {
+        switch self {
+        case .idle: return .idle
+        case .scanning: return .scanning
+        case .found: return .found
+        case .reviewing: return .reviewing
+        case .cleaning: return .cleaning
+        case .completed: return .completed
+        }
+    }
 }
 
 enum CleanItemAction: Sendable, Hashable {
@@ -58,6 +72,10 @@ struct CleanCategory: Identifiable, Sendable {
     let iconName: String
     var items: [CleanItem]
     var isExpanded: Bool = false
+    /// Checkbox state while the row has no items. Only Trash stays visible empty, because the cleanup itself fills it.
+    var isSelectedWhenEmpty: Bool = false
+    /// Shown instead of a size while the row has no items.
+    var emptyLabel: String = "Empty"
 
     var totalBytes: Int64 {
         items.reduce(0) { $0 + $1.sizeBytes }
@@ -72,7 +90,7 @@ struct CleanCategory: Identifiable, Sendable {
     }
 
     var allSelected: Bool {
-        !items.isEmpty && items.allSatisfy(\.isSelected)
+        items.isEmpty ? isSelectedWhenEmpty : items.allSatisfy(\.isSelected)
     }
 
     var partiallySelected: Bool {
