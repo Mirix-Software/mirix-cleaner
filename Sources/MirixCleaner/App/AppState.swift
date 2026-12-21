@@ -674,6 +674,10 @@ final class AppState {
         cleanCategories.reduce(0) { $0 + $1.items.count }
     }
 
+    var cleanCategoriesWithItemsCount: Int {
+        cleanCategories.filter { !$0.items.isEmpty }.count
+    }
+
     var selectedCleanBytes: Int64 {
         cleanCategories.reduce(0) { $0 + $1.selectedBytes }
     }
@@ -701,6 +705,7 @@ final class AppState {
     func toggleCleanCategory(_ categoryID: String) {
         guard let idx = cleanCategories.firstIndex(where: { $0.id == categoryID }) else { return }
         let nextState = !cleanCategories[idx].allSelected
+        cleanCategories[idx].isSelectedWhenEmpty = nextState
         for i in cleanCategories[idx].items.indices {
             cleanCategories[idx].items[i].isSelected = nextState
         }
@@ -742,12 +747,20 @@ final class AppState {
         for idx in cleanCategories.indices {
             cleanCategories[idx].items.removeAll { removedPaths.contains($0.path) && !AppsService.pathExists($0.path) }
         }
-        cleanCategories.removeAll { $0.items.isEmpty }
+        dropEmptyCleanCategories()
 
         if result.freedBytes > 0 {
             recordCleaned(bytes: result.freedBytes)
         }
         cleanPhase = .completed(freedBytes: result.freedBytes, removedItems: result.removedCount)
+    }
+
+    /// Trash stays while anything else is left to clean, because the next cleanup may fill it again.
+    private func dropEmptyCleanCategories() {
+        cleanCategories.removeAll { $0.items.isEmpty && $0.id != "trash" }
+        if cleanCategories.allSatisfy(\.items.isEmpty) {
+            cleanCategories.removeAll()
+        }
     }
 
     func emptyTrashNow() async {
@@ -763,17 +776,12 @@ final class AppState {
 
         if let idx = cleanCategories.firstIndex(where: { $0.id == "trash" }) {
             cleanCategories[idx].items.removeAll { !AppsService.pathExists($0.path) }
-            if cleanCategories[idx].items.isEmpty {
-                cleanCategories.remove(at: idx)
-            }
+            dropEmptyCleanCategories()
         }
 
         let updatedTrash = await Task.detached(priority: .utility) {
             FastDiskScanner.directorySizeSingleThread(atPath: "\(NSHomeDirectory())/.Trash")
         }.value
-        if updatedTrash == 0 {
-            cleanCategories.removeAll { $0.id == "trash" }
-        }
         let cachedTrashBeforeOverride = statusSnapshot?.trashSize
         trashEmptyOverride = (
             expiresAt: ProcessInfo.processInfo.systemUptime + 16.0,

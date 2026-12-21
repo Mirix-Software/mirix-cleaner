@@ -58,6 +58,10 @@ struct CleanCategory: Identifiable, Sendable {
     let iconName: String
     var items: [CleanItem]
     var isExpanded: Bool = false
+    /// Checkbox state while the row has no items. Only Trash stays visible empty, because the cleanup itself fills it.
+    var isSelectedWhenEmpty: Bool = false
+    /// Shown instead of a size while the row has no items.
+    var emptyLabel: String = "Empty"
 
     var totalBytes: Int64 {
         items.reduce(0) { $0 + $1.sizeBytes }
@@ -72,7 +76,7 @@ struct CleanCategory: Identifiable, Sendable {
     }
 
     var allSelected: Bool {
-        !items.isEmpty && items.allSatisfy(\.isSelected)
+        items.isEmpty ? isSelectedWhenEmpty : items.allSatisfy(\.isSelected)
     }
 
     var partiallySelected: Bool {

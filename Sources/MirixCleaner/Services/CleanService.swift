@@ -55,13 +55,18 @@ final class CleanService: @unchecked Sendable {
         await withTaskGroup(of: Phase1Result.self) { group in
             group.addTask(priority: .userInitiated) {
                 let items = await Self.scanTrash(home: homePath)
-                let cat = items.isEmpty ? nil : CleanCategory(
+                let isDenied = Self.isTrashAccessDenied(home: homePath)
+                let cat = CleanCategory(
                     id: "trash",
                     title: "Trash",
-                    subtitle: "Items currently waiting in ~/.Trash",
+                    subtitle: isDenied
+                        ? "Full Disk Access is needed to empty what is already inside"
+                        : "Emptied last, so nothing removed by this cleanup stays here",
                     safetyNote: "Permanently emptied when cleaned",
                     iconName: "trash",
-                    items: items
+                    items: items,
+                    isSelectedWhenEmpty: true,
+                    emptyLabel: isDenied ? "No access" : "Empty"
                 )
                 reportCategory("Trash", items)
                 return .trash(cat)
@@ -246,7 +251,8 @@ final class CleanService: @unchecked Sendable {
 
     /// Executes cleanup honoring `moveToTrash`, re-verifying all 5 `SafeDeleteGuard` layers immediately
     /// before removal, batching root-owned paths into a single `osascript` administrator prompt, and
-    /// emptying Trash strictly last.
+    /// emptying Trash strictly last. With the Trash row checked, items are deleted right away: moving them to
+    /// Trash first would leave them there on Macs where the app cannot read `~/.Trash`.
     func executeClean(
         categories: [CleanCategory],
         moveToTrash: Bool,
@@ -258,7 +264,8 @@ final class CleanService: @unchecked Sendable {
         let homePath = self.home
         let snapshot = await RunningAppSnapshot.capture()
         let guardEngine = SafeDeleteGuard(home: homePath)
-        let trashCategoryFullySelected = categories.first(where: { $0.id == "trash" })?.allSelected == true
+        let emptiesTrash = categories.first(where: { $0.id == "trash" })?.allSelected == true
+        let keepsInTrash = moveToTrash && !emptiesTrash
 
         var nonTrashUserItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool)] = []
         var trashUserItems: [CleanItem] = []
@@ -323,7 +330,7 @@ final class CleanService: @unchecked Sendable {
         var completedWork = 0
         var totalFreed: Int64 = 0
         var totalRemoved = 0
-        var newlyTrashedPaths: [String] = []
+        var trashedInstallerPaths = Set<String>()
 
         // 1. Non-Trash user-writable path removals run first.
         if !nonTrashUserItems.isEmpty {
@@ -349,12 +356,12 @@ final class CleanService: @unchecked Sendable {
                         continue
                     }
 
-                    let shouldTrash = entry.isInstaller ? true : moveToTrash
+                    let shouldTrash = entry.isInstaller ? true : keepsInTrash
                     let outcome = ShellRunner.removeItemReturningTrashedPath(atPath: norm, moveToTrash: shouldTrash)
                     if !Self.lstatExists(norm) {
                         freed += item.sizeBytes
                         removed += 1
-                        if !entry.isInstaller, let trashedPath = outcome.trashedPath {
+                        if entry.isInstaller, let trashedPath = outcome.trashedPath {
                             trashed.append(trashedPath)
                         }
                     }
@@ -364,7 +371,7 @@ final class CleanService: @unchecked Sendable {
 
             totalFreed += userResult.0
             totalRemoved += userResult.1
-            newlyTrashedPaths.append(contentsOf: userResult.2)
+            trashedInstallerPaths.formUnion(userResult.2.map { Self.normalizePath($0).lowercased() })
             completedWork += nonTrashUserItems.count
         }
 
@@ -387,12 +394,12 @@ final class CleanService: @unchecked Sendable {
             if !validatedAdminItems.isEmpty {
                 let adminResult = await Self.removeAdminItemsBatched(
                     validatedAdminItems,
-                    moveToTrash: moveToTrash,
+                    moveToTrash: keepsInTrash,
                     home: homePath
                 )
                 totalFreed += adminResult.freedBytes
                 totalRemoved += adminResult.removedCount
-                newlyTrashedPaths.append(contentsOf: adminResult.trashedPaths)
+                trashedInstallerPaths.formUnion(adminResult.trashedInstallerPaths.map { Self.normalizePath($0).lowercased() })
             }
             completedWork += 1
         }
@@ -408,16 +415,26 @@ final class CleanService: @unchecked Sendable {
             completedWork += 1
         }
 
-        // 4. Trash emptying runs strictly last so newly trashed items can be purged when Trash is fully selected.
-        if !trashUserItems.isEmpty || !trashAdminItems.isEmpty || (trashCategoryFullySelected && !newlyTrashedPaths.isEmpty) {
+        // 4. Trash emptying runs strictly last. A checked row means the whole Trash as it is now, not as it was
+        //    during the scan; only installers moved by this run stay there for recovery.
+        if emptiesTrash {
+            let current = await Self.scanTrash(home: homePath).filter {
+                !trashedInstallerPaths.contains(Self.normalizePath($0.path).lowercased())
+            }
+            trashUserItems = current.filter { !$0.requiresAdmin }
+            trashAdminItems = current.filter(\.requiresAdmin)
+        }
+        if !trashUserItems.isEmpty || !trashAdminItems.isEmpty {
+            let pendingUserItems = trashUserItems
+            let workDone = completedWork
             let trashResult = await Task.detached(priority: .userInitiated) {
                 var freed: Int64 = 0
                 var removed = 0
                 var failedAdminTargets: [CleanItem] = []
 
-                for (idx, item) in trashUserItems.enumerated() {
+                for (idx, item) in pendingUserItems.enumerated() {
                     let norm = Self.normalizePath(item.path)
-                    onProgress(item.name, Double(completedWork + idx) / Double(totalWork))
+                    onProgress(item.name, min(Double(workDone + idx) / Double(totalWork), 1))
                     guard Self.isSafeTrashChild(norm, home: homePath) else { continue }
                     _ = ShellRunner.removeItem(atPath: norm, moveToTrash: false)
                     if !Self.lstatExists(norm) {
@@ -428,23 +445,7 @@ final class CleanService: @unchecked Sendable {
                     }
                 }
 
-                var newlyTrashedAdminPaths: [String] = []
-                if trashCategoryFullySelected {
-                    var seenPurge = Set<String>()
-                    for rawTrashed in newlyTrashedPaths {
-                        let norm = Self.normalizePath(rawTrashed)
-                        guard seenPurge.insert(norm.lowercased()).inserted,
-                              Self.isSafeTrashChild(norm, home: homePath) else {
-                            continue
-                        }
-                        _ = ShellRunner.removeItem(atPath: norm, moveToTrash: false)
-                        if Self.lstatExists(norm) {
-                            newlyTrashedAdminPaths.append(norm)
-                        }
-                    }
-                }
-
-                return (freed, removed, failedAdminTargets, newlyTrashedAdminPaths)
+                return (freed, removed, failedAdminTargets)
             }.value
 
             totalFreed += trashResult.0
@@ -452,11 +453,12 @@ final class CleanService: @unchecked Sendable {
             completedWork += trashUserItems.count
 
             let pendingAdminTrashItems = trashAdminItems + trashResult.2
-            let extraAdminPaths = trashResult.3
-            if !pendingAdminTrashItems.isEmpty || !extraAdminPaths.isEmpty {
-                onProgress("Emptying remaining Trash items...", Double(completedWork) / Double(totalWork))
-                let combinedPaths = pendingAdminTrashItems.map { Self.normalizePath($0.path) } + extraAdminPaths
-                let removedSet = await Self.removeAdminTrashItemsBatched(combinedPaths, home: homePath)
+            if !pendingAdminTrashItems.isEmpty {
+                onProgress("Emptying remaining Trash items...", min(Double(completedWork) / Double(totalWork), 1))
+                let removedSet = await Self.removeAdminTrashItemsBatched(
+                    pendingAdminTrashItems.map { Self.normalizePath($0.path) },
+                    home: homePath
+                )
                 for item in pendingAdminTrashItems {
                     if removedSet.contains(Self.normalizePath(item.path)) {
                         totalFreed += item.sizeBytes
@@ -3962,7 +3964,7 @@ final class CleanService: @unchecked Sendable {
         _ items: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool)],
         moveToTrash: Bool,
         home: String
-    ) async -> (freedBytes: Int64, removedCount: Int, trashedPaths: [String]) {
+    ) async -> (freedBytes: Int64, removedCount: Int, trashedInstallerPaths: [String]) {
         let uid = getuid()
         let gid = getgid()
         var planned: [(item: CleanItem, norm: String, dest: String?, isInstaller: Bool)] = []
@@ -4006,17 +4008,17 @@ final class CleanService: @unchecked Sendable {
         // Verify actual removals directly on disk rather than trusting exit code alone.
         var freed: Int64 = 0
         var removed = 0
-        var trashedPaths: [String] = []
+        var trashedInstallerPaths: [String] = []
         for entry in planned {
             if !lstatExists(entry.norm) {
                 freed += entry.item.sizeBytes
                 removed += 1
-                if !entry.isInstaller, let dest = entry.dest, lstatExists(dest) {
-                    trashedPaths.append(dest)
+                if entry.isInstaller, let dest = entry.dest, lstatExists(dest) {
+                    trashedInstallerPaths.append(dest)
                 }
             }
         }
-        return (freed, removed, trashedPaths)
+        return (freed, removed, trashedInstallerPaths)
     }
 
     private static func removeAdminTrashItemsBatched(_ rawPaths: [String], home: String) async -> Set<String> {
@@ -4239,7 +4241,7 @@ final class CleanService: @unchecked Sendable {
                 }
                 uniqueItems.append(item)
             }
-            if !uniqueItems.isEmpty {
+            if !uniqueItems.isEmpty || cat.id == "trash" {
                 cat.items = uniqueItems.sorted { $0.sizeBytes > $1.sizeBytes }
                 out.append(cat)
             }
