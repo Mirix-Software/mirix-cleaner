@@ -45,6 +45,19 @@ struct DiskFolderViewSnapshot: Sendable {
     let entries: [AnalyzeEntry]
     let largeFiles: [AnalyzeEntry]
     let totalSize: Int64
+    let isLargeFilesComplete: Bool
+
+    init(
+        entries: [AnalyzeEntry],
+        largeFiles: [AnalyzeEntry],
+        totalSize: Int64,
+        isLargeFilesComplete: Bool = true
+    ) {
+        self.entries = entries
+        self.largeFiles = largeFiles
+        self.totalSize = totalSize
+        self.isLargeFilesComplete = isLargeFilesComplete
+    }
 }
 
 /// Snapshot of Whole Disk overview (sidebar roots, expanded treemap, and global largest files).
@@ -84,11 +97,15 @@ final class DiskTreeIndex: @unchecked Sendable {
     }
 
     private static let maxStoredDirectFilesPerNode = 250
+    private static let largeFilesTrimTriggerCount = 4000
+    private static let maxRetainedLargeFiles = 2000
 
     private let lock = OSAllocatedUnfairLock()
     private var nodes: [String: Node] = [:]
     private var largeFiles: [FileRecord] = []
     private var largeFilePaths: Set<String> = []
+    private var minRetainedLargeFileSize: Int64 = 0
+    private var largeFilesWereTrimmed: Bool = false
     private var scannedRoots: Set<String> = []
     private var scannedFilesCount: Int64 = 0
     private var scannedDirsCount: Int64 = 0
@@ -105,6 +122,8 @@ final class DiskTreeIndex: @unchecked Sendable {
             nodes.removeAll(keepingCapacity: false)
             largeFiles.removeAll(keepingCapacity: false)
             largeFilePaths.removeAll(keepingCapacity: false)
+            minRetainedLargeFileSize = 0
+            largeFilesWereTrimmed = false
             scannedRoots.removeAll(keepingCapacity: false)
             scannedFilesCount = 0
             scannedDirsCount = 0
@@ -220,10 +239,13 @@ final class DiskTreeIndex: @unchecked Sendable {
                     largeFiles.append(lf)
                 }
                 // Keep memory bounded while retaining the largest entries across all roots
-                if largeFiles.count > 4000 {
+                if largeFiles.count > Self.largeFilesTrimTriggerCount {
                     largeFiles.sort { $0.size > $1.size }
-                    largeFiles.removeSubrange(2000...)
+                    let maxRemovedSize = largeFiles[Self.maxRetainedLargeFiles].size
+                    largeFiles.removeSubrange(Self.maxRetainedLargeFiles...)
                     largeFilePaths = Set(largeFiles.map(\.path))
+                    largeFilesWereTrimmed = true
+                    minRetainedLargeFileSize = max(minRetainedLargeFileSize, maxRemovedSize)
                 }
             }
         }
@@ -262,22 +284,84 @@ final class DiskTreeIndex: @unchecked Sendable {
             entries.sort { $0.size > $1.size }
 
             let prefix = norm == "/" ? "/" : norm + "/"
-            var matchingLarge: [AnalyzeEntry] = largeFiles
-                .filter { $0.path.hasPrefix(prefix) && $0.size > 0 }
-                .sorted { $0.size > $1.size }
-                .prefix(largeFilesLimit)
-                .map { AnalyzeEntry(scanStatus: "complete", name: $0.name, path: $0.path, size: $0.size, isDir: false) }
+            var topCandidates: [FileRecord] = []
+            var minTopSize: Int64 = 0
+            var maxUntrackedSubdirBytes: Int64 = 0
 
-            if matchingLarge.isEmpty {
-                matchingLarge = node.childFiles
-                    .filter { $0.size > 0 }
-                    .sorted { $0.size > $1.size }
-                    .prefix(largeFilesLimit)
-                    .map { AnalyzeEntry(scanStatus: "complete", name: $0.name, path: $0.path, size: $0.size, isDir: false) }
+            if largeFilesLimit > 0 {
+                topCandidates.reserveCapacity(min(largeFilesLimit, 64))
+                var seenPaths = Set<String>()
+
+                func consider(_ rec: FileRecord) {
+                    guard rec.size > 0 else { return }
+                    if topCandidates.count >= largeFilesLimit && rec.size <= minTopSize {
+                        return
+                    }
+                    guard seenPaths.insert(rec.path).inserted else { return }
+                    let insertIdx = topCandidates.firstIndex(where: { rec.size > $0.size }) ?? topCandidates.endIndex
+                    topCandidates.insert(rec, at: insertIdx)
+                    if topCandidates.count > largeFilesLimit {
+                        topCandidates.removeLast()
+                    }
+                    if topCandidates.count == largeFilesLimit {
+                        minTopSize = topCandidates[largeFilesLimit - 1].size
+                    }
+                }
+
+                for lf in largeFiles where lf.path.hasPrefix(prefix) {
+                    consider(lf)
+                }
+
+                // Merge direct files from the target folder and cached descendants so evicted or sub-threshold entries still appear
+                var stack: [Node] = [node]
+                var visitedNodes = Set<String>()
+                visitedNodes.insert(node.path)
+
+                while let current = stack.popLast() {
+                    for file in current.childFiles {
+                        consider(file)
+                    }
+                    if current.depth >= maxTreeDepth {
+                        if current.subtreeBytes > maxUntrackedSubdirBytes {
+                            maxUntrackedSubdirBytes = current.subtreeBytes
+                        }
+                        continue
+                    }
+                    for sub in current.childDirs {
+                        if let childNode = nodes[sub.path] {
+                            if childNode.depth >= maxTreeDepth {
+                                if childNode.subtreeBytes > maxUntrackedSubdirBytes {
+                                    maxUntrackedSubdirBytes = childNode.subtreeBytes
+                                }
+                            } else if visitedNodes.insert(childNode.path).inserted {
+                                stack.append(childNode)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let matchingLarge = topCandidates.map {
+                AnalyzeEntry(scanStatus: "complete", name: $0.name, path: $0.path, size: $0.size, isDir: false)
+            }
+            let hasUntrackedLargeSubdirs = maxUntrackedSubdirBytes >= largeFileThreshold
+            let isLargeFilesComplete: Bool
+            if largeFilesLimit <= 0 || !largeFilesWereTrimmed || !hasUntrackedLargeSubdirs {
+                isLargeFilesComplete = true
+            } else if topCandidates.count >= largeFilesLimit
+                && (minTopSize >= minRetainedLargeFileSize || maxUntrackedSubdirBytes <= minTopSize) {
+                isLargeFilesComplete = true
+            } else {
+                isLargeFilesComplete = false
             }
 
             let total = node.subtreeBytes > 0 ? node.subtreeBytes : entries.reduce(0) { $0 + $1.size }
-            return DiskFolderViewSnapshot(entries: entries, largeFiles: matchingLarge, totalSize: total)
+            return DiskFolderViewSnapshot(
+                entries: entries,
+                largeFiles: matchingLarge,
+                totalSize: total,
+                isLargeFilesComplete: isLargeFilesComplete
+            )
         }
     }
 
@@ -334,7 +418,8 @@ final class DiskTreeIndex: @unchecked Sendable {
             for root in extraRoots {
                 let normRoot = Self.normalize(root.path)
                 let sz = nodes[normRoot]?.subtreeBytes ?? 0
-                if sz > 50_000_000 {
+                let sidebarThreshold: Int64 = normRoot == "/private/tmp" ? 0 : 50_000_000
+                if sz > sidebarThreshold {
                     sidebar.append(AnalyzeEntry(
                         scanStatus: isComplete ? "complete" : "scanning",
                         name: root.label,
@@ -442,6 +527,16 @@ final class DiskTreeIndex: @unchecked Sendable {
         var s = URL(fileURLWithPath: path).standardizedFileURL.path
         while s.count > 1 && s.hasSuffix("/") {
             s.removeLast()
+        }
+        // Foundation collapses `/private/tmp`, `/private/var`, and `/private/etc` to their
+        // top-level symlinks, which breaks `lstat == S_IFDIR` and `/private/.../` prefix matching.
+        for link in ["/tmp", "/var", "/etc"] {
+            if s == link {
+                return "/private" + link
+            }
+            if s.hasPrefix(link + "/") {
+                return "/private" + s
+            }
         }
         return s
     }
