@@ -2382,9 +2382,11 @@ final class AppState {
         if case .available(let release) = updateState {
             dismissedUpdateBannerVersion = release.version
         }
-        cancelAppUpdateDownload(returnToAvailable: false)
+        // Close first: a state change made before `withAnimation` is drawn on its own, and the fading sheet would
+        // flash "Checking for Updates".
         withAnimation(.easeInOut(duration: 0.18)) {
             showingUpdateModal = false
         }
+        cancelAppUpdateDownload(returnToAvailable: false)
     }
 }

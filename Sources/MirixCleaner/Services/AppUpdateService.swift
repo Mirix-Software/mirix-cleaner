@@ -47,6 +47,20 @@ enum AppUpdateState: Equatable {
     case downloading(version: String, progress: Double, downloadedBytes: Int64, totalBytes: Int64)
     case installing(version: String)
     case failed(message: String, releasesURL: URL)
+
+    /// The state without its payload, so download progress does not count as a phase change for animations.
+    enum Stage: Hashable { case checking, upToDate, available, downloading, installing, failed }
+
+    var stage: Stage {
+        switch self {
+        case .idle, .checking: return .checking
+        case .upToDate: return .upToDate
+        case .available: return .available
+        case .downloading: return .downloading
+        case .installing: return .installing
+        case .failed: return .failed
+        }
+    }
 }
 
 enum AppUpdateError: LocalizedError {
