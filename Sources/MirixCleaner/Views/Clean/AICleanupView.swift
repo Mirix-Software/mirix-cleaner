@@ -51,6 +51,7 @@ struct AICleanupView: View {
                     .background(RoundedRectangle(cornerRadius: 10).fill(AppTheme.emerald.opacity(0.14)))
                     .padding(.horizontal, 36)
                     .padding(.bottom, 12)
+                    .transition(.opacity)
                 }
 
                 if state.aiIsScanning {
@@ -62,6 +63,7 @@ struct AICleanupView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(Color.white.opacity(0.62))
                     }
+                    .transition(.phaseSwap)
                     Spacer()
                 } else {
                     ScrollView {
@@ -76,6 +78,7 @@ struct AICleanupView: View {
                         .padding(.horizontal, 36)
                         .padding(.bottom, 20)
                     }
+                    .transition(.phaseSwap)
                 }
 
                 // Footer
@@ -101,6 +104,8 @@ struct AICleanupView: View {
                 .padding(.vertical, 16)
                 .background(Color.black.opacity(0.14))
             }
+            .animation(.easeInOut(duration: 0.25), value: state.aiIsScanning)
+            .animation(.easeInOut(duration: 0.22), value: state.aiCompletionBanner)
         }
     }
 

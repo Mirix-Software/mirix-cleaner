@@ -91,6 +91,8 @@ struct CleanView: View {
                 .padding(.bottom, 34)
 
                 statusSection
+                    .id(state.cleanPhase.stage)
+                    .transition(.phaseSwap)
                     .frame(minHeight: 132)
 
                 if needsFullDiskAccess {
@@ -102,6 +104,7 @@ struct CleanView: View {
                 Spacer(minLength: 36)
             }
             .padding(.horizontal, 40)
+            .animation(.easeInOut(duration: 0.25), value: state.cleanPhase.stage)
         }
     }
 
@@ -135,6 +138,7 @@ struct CleanView: View {
                     .monospacedDigit()
                     .foregroundStyle(Color.white)
                     .contentTransition(.numericText())
+                    .animation(.snappy(duration: 0.25), value: bytesFound)
 
                 HStack(spacing: 6) {
                     ProgressView()
@@ -154,7 +158,7 @@ struct CleanView: View {
                     .foregroundStyle(Color.white)
 
                 HStack(spacing: 6) {
-                    Text("\(state.totalCleanItemsCount) items in \(state.cleanCategories.count) categories")
+                    Text("\(state.totalCleanItemsCount) items in \(state.cleanCategoriesWithItemsCount) categories")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.56))
                     Text("·")
@@ -187,9 +191,7 @@ struct CleanView: View {
                     .foregroundStyle(Color.white.opacity(0.58))
                     .lineLimit(1)
 
-                ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                    .tint(palette.accent)
+                GlideProgressBar(value: progress, tint: palette.accent, glide: 0.2)
                     .frame(width: 240)
             }
 
@@ -241,7 +243,7 @@ private struct CleanReviewView: View {
                     Text("Clean Review")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundStyle(Color.white)
-                    Text("\(state.cleanCategories.count) categories, \(ByteFormatter.format(state.totalCleanBytes)) in all")
+                    Text("\(state.cleanCategoriesWithItemsCount) categories, \(ByteFormatter.format(state.totalCleanBytes)) in all")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.55))
                 }

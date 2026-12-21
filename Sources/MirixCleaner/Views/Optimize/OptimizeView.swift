@@ -39,11 +39,14 @@ struct OptimizeView: View {
             .padding(.bottom, 34)
 
             centerContent
+                .id(state.optimizePhase.stage)
+                .transition(.phaseSwap)
                 .frame(minHeight: 132)
 
             Spacer(minLength: 48)
         }
         .padding(.horizontal, 40)
+        .animation(.easeInOut(duration: 0.25), value: state.optimizePhase.stage)
     }
 
     @ViewBuilder
@@ -72,9 +75,7 @@ struct OptimizeView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(Color.white.opacity(0.58))
 
-                ProgressView(value: Double(completed), total: Double(max(total, 1)))
-                    .progressViewStyle(.linear)
-                    .tint(.white.opacity(0.85))
+                GlideProgressBar(value: Double(completed) / Double(max(total, 1)), tint: .white.opacity(0.85), glide: 0.2)
                     .frame(width: 240)
             }
 

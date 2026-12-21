@@ -930,6 +930,7 @@ struct CelestialPlanetView: View {
                     )
                     .frame(width: size * 1.24, height: size * 1.24)
                     .allowsHitTesting(false)
+                    .transition(.opacity)
             }
 
             if isScanning {
@@ -938,6 +939,7 @@ struct CelestialPlanetView: View {
                     .frame(width: size * 1.14, height: size * 1.14)
                     .scaleEffect(pulseScale)
                     .allowsHitTesting(false)
+                    .transition(.opacity)
                     .onAppear {
                         withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: true)) {
                             pulseScale = 1.08
@@ -958,6 +960,7 @@ struct CelestialPlanetView: View {
             )
                 .frame(width: size, height: size)
         }
+        .animation(.easeInOut(duration: 0.35), value: isScanning)
         .frame(width: size, height: size)
     }
 

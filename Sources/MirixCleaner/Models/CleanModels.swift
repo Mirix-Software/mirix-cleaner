@@ -7,6 +7,20 @@ enum CleanPhase: Equatable, Sendable {
     case reviewing
     case cleaning(currentItem: String, progress: Double)
     case completed(freedBytes: Int64, removedItems: Int)
+
+    /// The phase without its payload, so progress ticks do not count as a phase change for animations.
+    enum Stage: Hashable { case idle, scanning, found, reviewing, cleaning, completed }
+
+    var stage: Stage {
+        switch self {
+        case .idle: return .idle
+        case .scanning: return .scanning
+        case .found: return .found
+        case .reviewing: return .reviewing
+        case .cleaning: return .cleaning
+        case .completed: return .completed
+        }
+    }
 }
 
 enum CleanItemAction: Sendable, Hashable {
