@@ -530,9 +530,11 @@ struct PlanetSceneView: NSViewRepresentable {
     let planet: PlanetKind
     var isFastSpinning: Bool = false
     var interactiveDrag: Bool = true
+    var compactRender: Bool? = nil
 
     final class Coordinator {
         var currentPlanet: PlanetKind?
+        var isCompact: Bool = false
         var dragNode: SCNNode?
         var planetNode: SCNNode?
         var cloudNode: SCNNode?
@@ -544,7 +546,7 @@ struct PlanetSceneView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> SCNView {
-        let isCompact = Self.isCompactPlanet(planet)
+        let isCompact = resolvedIsCompact(for: planet)
         let view = InteractivePlanetSCNView(frame: .zero)
         view.isCompactPlanet = isCompact
         view.interactiveDrag = interactiveDrag
@@ -560,16 +562,17 @@ struct PlanetSceneView: NSViewRepresentable {
         view.isPlaying = false
         view.attachMotionDelegate()
 
-        buildScene(for: planet, in: view, coordinator: context.coordinator)
+        buildScene(for: planet, isCompact: isCompact, in: view, coordinator: context.coordinator)
         return view
     }
 
     func updateNSView(_ nsView: SCNView, context: Context) {
         guard let interactiveView = nsView as? InteractivePlanetSCNView else { return }
         interactiveView.interactiveDrag = interactiveDrag
-        if context.coordinator.currentPlanet != planet {
+        let isCompact = resolvedIsCompact(for: planet, bounds: interactiveView.bounds.size)
+        if context.coordinator.currentPlanet != planet || context.coordinator.isCompact != isCompact {
             interactiveView.cancelInteraction()
-            buildScene(for: planet, in: interactiveView, coordinator: context.coordinator)
+            buildScene(for: planet, isCompact: isCompact, in: interactiveView, coordinator: context.coordinator)
         }
         if context.coordinator.isFast != isFastSpinning {
             context.coordinator.isFast = isFastSpinning
@@ -586,6 +589,17 @@ struct PlanetSceneView: NSViewRepresentable {
         }
     }
 
+    private func resolvedIsCompact(for planet: PlanetKind, bounds: CGSize = .zero) -> Bool {
+        if let compactRender {
+            return compactRender
+        }
+        let maxSide = max(bounds.width, bounds.height)
+        if maxSide > 0 && maxSide <= 130 {
+            return true
+        }
+        return Self.isCompactPlanet(planet)
+    }
+
     private static func isCompactPlanet(_ planet: PlanetKind) -> Bool {
         switch planet {
         case .moon, .sun, .jupiter:
@@ -595,8 +609,7 @@ struct PlanetSceneView: NSViewRepresentable {
         }
     }
 
-    private func buildScene(for planet: PlanetKind, in view: InteractivePlanetSCNView, coordinator: Coordinator) {
-        let isCompact = Self.isCompactPlanet(planet)
+    private func buildScene(for planet: PlanetKind, isCompact: Bool, in view: InteractivePlanetSCNView, coordinator: Coordinator) {
         view.isCompactPlanet = isCompact
         view.antialiasingMode = isCompact ? .none : .multisampling2X
 
@@ -675,9 +688,9 @@ struct PlanetSceneView: NSViewRepresentable {
 
         // Crisp alpha-masked cloud layer for Earth (pure white clouds with luminance alpha -> zero dark rim!)
         var cloudNode: SCNNode?
-        if planet == .earth, let cloudsImg = Self.loadCloudAlphaTexture() {
+        if planet == .earth, let cloudsImg = Self.loadCloudAlphaTexture(maxWidth: maxWidth) {
             let cloudSphere = SCNSphere(radius: 1.004)
-            cloudSphere.segmentCount = 64
+            cloudSphere.segmentCount = isCompact ? 48 : 64
             let cloudMat = SCNMaterial()
             cloudMat.diffuse.contents = cloudsImg
             cloudMat.blendMode = .alpha
@@ -721,6 +734,7 @@ struct PlanetSceneView: NSViewRepresentable {
         }
 
         coordinator.currentPlanet = planet
+        coordinator.isCompact = isCompact
         coordinator.dragNode = dragNode
         coordinator.planetNode = planetNode
         coordinator.cloudNode = cloudNode
@@ -741,7 +755,7 @@ struct PlanetSceneView: NSViewRepresentable {
 
     private static let textureCache: NSCache<NSString, CGImage> = {
         let cache = NSCache<NSString, CGImage>()
-        cache.countLimit = 4
+        cache.countLimit = 8
         return cache
     }()
 
@@ -792,12 +806,12 @@ struct PlanetSceneView: NSViewRepresentable {
         return image
     }
 
-    private static func loadCloudAlphaTexture() -> CGImage? {
-        let key = "earth_clouds_alpha_1024" as NSString
+    private static func loadCloudAlphaTexture(maxWidth: Int = 1024) -> CGImage? {
+        let key = "earth_clouds_alpha_\(maxWidth)" as NSString
         if let cached = textureCache.object(forKey: key) {
             return cached
         }
-        guard let image = makeCloudAlphaTexture(maxWidth: 1024) else {
+        guard let image = makeCloudAlphaTexture(maxWidth: maxWidth) else {
             return nil
         }
         textureCache.setObject(image, forKey: key)
@@ -936,7 +950,12 @@ struct CelestialPlanetView: View {
                     }
             }
 
-            PlanetSceneView(planet: planet, isFastSpinning: isScanning, interactiveDrag: interactiveDrag)
+            PlanetSceneView(
+                planet: planet,
+                isFastSpinning: isScanning,
+                interactiveDrag: interactiveDrag,
+                compactRender: size <= 130 ? true : nil
+            )
                 .frame(width: size, height: size)
         }
         .frame(width: size, height: size)

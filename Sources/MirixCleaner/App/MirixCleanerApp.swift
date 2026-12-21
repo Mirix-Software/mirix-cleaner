@@ -10,6 +10,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func setupMenuBarIfNeeded(state: AppState, onOpenMainWindow: @escaping () -> Void) {
         observedAppState = state
+        let targetPolicy: NSApplication.ActivationPolicy = state.hideDockIcon ? .accessory : .regular
+        if NSApp.activationPolicy() != targetPolicy {
+            NSApp.setActivationPolicy(targetPolicy)
+        }
         installWindowVisibilityObserversIfNeeded()
         updateMainWindowActivity()
         guard menuBarController == nil else { return }
@@ -102,7 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
+        let hideDock = observedAppState?.hideDockIcon ?? UserDefaults.standard.bool(forKey: AppState.hideDockIconKey)
+        NSApp.setActivationPolicy(hideDock ? .accessory : .regular)
         if let appIcon = ResourceLoader.image(named: "AppIcon", ext: "png") {
             NSApp.applicationIconImage = appIcon
         }

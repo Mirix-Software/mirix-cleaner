@@ -468,16 +468,29 @@ struct DualSparklineView: View {
 
 /// Reusable warm-dark detail popover matching Mole's clickable card badge popovers.
 struct MetricPopoverRow: Identifiable, Sendable {
-    let id = UUID()
+    var id: String { label }
     let label: String
     let value: String
     var secondaryText: String? = nil
     var copyableValue: String? = nil
 }
 
+struct MetricPopoverAction {
+    let title: String
+    var busyTitle: String? = nil
+    var icon: String = "trash"
+    var isDestructive: Bool = false
+    var isBusy: Bool = false
+    var confirmationTitle: String? = nil
+    var confirmLabel: String = "Confirm"
+    let action: () -> Void
+}
+
 struct MetricDetailPopoverView: View {
     let rows: [MetricPopoverRow]
-    @State private var copiedID: UUID? = nil
+    var action: MetricPopoverAction? = nil
+    @State private var copiedID: String? = nil
+    @State private var confirmingAction: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -521,6 +534,75 @@ struct MetricDetailPopoverView: View {
                     Spacer(minLength: 0)
                 }
             }
+
+            if let action {
+                Divider()
+                    .overlay(Color.white.opacity(0.08))
+                    .padding(.top, 2)
+
+                if confirmingAction && !action.isBusy, let prompt = action.confirmationTitle {
+                    HStack(spacing: 8) {
+                        Text(prompt)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.86))
+                        Spacer(minLength: 4)
+                        Button("Cancel") {
+                            confirmingAction = false
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.68))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.08)))
+                        .handCursor()
+
+                        Button(action.confirmLabel) {
+                            confirmingAction = false
+                            action.action()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(action.isDestructive ? Color(hex: 0xF38B82) : Color.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(action.isDestructive ? Color(hex: 0xD95C57).opacity(0.22) : Color.white.opacity(0.14))
+                        )
+                        .handCursor()
+                    }
+                } else {
+                    Button {
+                        if action.confirmationTitle != nil {
+                            confirmingAction = true
+                        } else {
+                            action.action()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: action.icon)
+                                .font(.system(size: 11, weight: .medium))
+                            Text(action.isBusy ? (action.busyTitle ?? action.title) : action.title)
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(
+                            action.isBusy
+                                ? Color.white.opacity(0.42)
+                                : (action.isDestructive ? Color(hex: 0xF38B82) : Color.white.opacity(0.90))
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(action.isDestructive ? Color(hex: 0xD95C57).opacity(0.16) : Color.white.opacity(0.08))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(action.isBusy)
+                    .handCursor(!action.isBusy)
+                }
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
@@ -533,6 +615,7 @@ struct ClickableBadgePill: View {
     let text: String
     let rows: [MetricPopoverRow]
     var compact: Bool = false
+    var action: MetricPopoverAction? = nil
 
     @State private var showPopover = false
     @State private var isHovering = false
@@ -558,7 +641,7 @@ struct ClickableBadgePill: View {
         .handCursor()
         .onHover { isHovering = $0 }
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-            MetricDetailPopoverView(rows: rows)
+            MetricDetailPopoverView(rows: rows, action: action)
         }
     }
 }
