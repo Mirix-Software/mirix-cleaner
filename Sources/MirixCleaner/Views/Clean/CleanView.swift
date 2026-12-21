@@ -1,15 +1,17 @@
 import SwiftUI
+import AppKit
 
 struct CleanView: View {
     @Bindable var state: AppState
     @State private var moonHover = false
+    @State private var needsFullDiskAccess = false
 
     private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
 
     var body: some View {
         ZStack {
             if case .reviewing = state.cleanPhase {
-                CleanReviewView(state: state)
+                CleanReviewView(state: state, needsFullDiskAccess: needsFullDiskAccess)
                     .transition(.opacity.combined(with: .scale(scale: 0.985)))
             } else {
                 heroView
@@ -17,6 +19,17 @@ struct CleanView: View {
             }
         }
         .animation(.easeInOut(duration: 0.28), value: isReviewing)
+        .onAppear {
+            refreshFullDiskAccess()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshFullDiskAccess()
+        }
+    }
+
+    private func refreshFullDiskAccess() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        needsFullDiskAccess = !ShellRunner.hasFullDiskAccess() || CleanService.isTrashAccessDenied(home: home)
     }
 
     private var isReviewing: Bool {
@@ -79,6 +92,12 @@ struct CleanView: View {
 
                 statusSection
                     .frame(minHeight: 132)
+
+                if needsFullDiskAccess {
+                    FullDiskAccessBanner()
+                        .frame(maxWidth: 520)
+                        .padding(.top, 18)
+                }
 
                 Spacer(minLength: 36)
             }
@@ -211,6 +230,7 @@ struct CleanView: View {
 
 private struct CleanReviewView: View {
     @Bindable var state: AppState
+    let needsFullDiskAccess: Bool
     private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
 
     var body: some View {
@@ -253,6 +273,12 @@ private struct CleanReviewView: View {
             .padding(.top, 16)
             .padding(.bottom, 16)
 
+            if needsFullDiskAccess {
+                FullDiskAccessBanner()
+                    .padding(.horizontal, 36)
+                    .padding(.bottom, 12)
+            }
+
             // Categories List
             ScrollView {
                 LazyVStack(spacing: 10) {
@@ -294,6 +320,45 @@ private struct CleanReviewView: View {
     }
 }
 
+private struct FullDiskAccessBanner: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Color.orange.opacity(0.92))
+
+            Text("Full Disk Access is needed to scan ~/.Trash and system caches.")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.white.opacity(0.78))
+                .lineLimit(2)
+
+            Spacer(minLength: 8)
+
+            Button("Open Settings") {
+                ShellRunner.openFullDiskAccessSettings()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.orange.opacity(0.28)))
+            .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 1))
+            .handCursor()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+                )
+        )
+    }
+}
+
 private struct CleanCategoryCard: View {
     let category: CleanCategory
     let palette: PlanetPalette
@@ -302,6 +367,9 @@ private struct CleanCategoryCard: View {
     let onToggleItem: (UUID) -> Void
 
     @State private var isHovering = false
+    @State private var showAllItems = false
+
+    private let initialVisibleLimit = 40
 
     var body: some View {
         VStack(spacing: 0) {
@@ -370,9 +438,12 @@ private struct CleanCategoryCard: View {
                 }
 
                 if category.isExpanded {
+                    let displayedItems = showAllItems ? category.items : Array(category.items.prefix(initialVisibleLimit))
+                    let hiddenCount = max(0, category.items.count - displayedItems.count)
+
                     Divider().overlay(Color.white.opacity(0.06))
-                    VStack(spacing: 0) {
-                        ForEach(category.items.prefix(40)) { item in
+                    LazyVStack(spacing: 0) {
+                        ForEach(displayedItems) { item in
                             HStack(spacing: 10) {
                                 SoftCheckbox(
                                     isChecked: item.isSelected,
@@ -407,6 +478,34 @@ private struct CleanCategoryCard: View {
                                     ShellRunner.revealInFinder(path: item.path)
                                 }
                             }
+                        }
+
+                        if hiddenCount > 0 {
+                            Button {
+                                showAllItems = true
+                            } label: {
+                                Text("Show \(hiddenCount) more items")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.linkColor)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 41)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
+                            .handCursor()
+                        } else if showAllItems && category.items.count > initialVisibleLimit {
+                            Button {
+                                showAllItems = false
+                            } label: {
+                                Text("Show fewer")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.55))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 41)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
+                            .handCursor()
                         }
                     }
                     .padding(.vertical, 6)

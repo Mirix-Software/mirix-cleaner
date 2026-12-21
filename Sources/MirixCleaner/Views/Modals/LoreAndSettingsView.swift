@@ -39,7 +39,7 @@ struct AboutModalView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(NavigationTab.allCases) { tab in
                             HStack(spacing: 18) {
-                                PlanetSceneView(planet: tab.planet, isFastSpinning: false, interactiveDrag: false)
+                                PlanetSceneView(planet: tab.planet, isFastSpinning: false, interactiveDrag: false, compactRender: true)
                                     .frame(width: 48, height: 48)
                                     .allowsHitTesting(false)
 
@@ -230,6 +230,15 @@ struct SettingsModalView: View {
                 styledCapsuleMenu(title: state.moveCachesToTrash ? "Move to Trash" : "Delete permanently") {
                     Button("Move to Trash") { state.moveCachesToTrash = true }
                     Button("Delete permanently") { state.moveCachesToTrash = false }
+                }
+            }
+            rowDivider
+
+            settingRow(title: "Stale items age", subtitle: "Age threshold for old AI sessions, worktrees, and orphaned app leftovers") {
+                styledCapsuleMenu(title: "\(state.aiAgeFilterDays) days") {
+                    ForEach([7, 14, 30, 60, 90], id: \.self) { days in
+                        Button("\(days) days") { state.aiAgeFilterDays = days }
+                    }
                 }
             }
             rowDivider

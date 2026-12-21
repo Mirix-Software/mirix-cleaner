@@ -43,6 +43,10 @@ final class AppState {
 
     // Background update discovery
     private static let dismissedUpdateVersionKey = "mirix.dismissedUpdateBannerVersion"
+    private static let moveCachesToTrashKey = "mirix.moveCachesToTrash"
+    private static let showAICleanupMoonKey = "mirix.showAICleanupMoon"
+    static let hideDockIconKey = "mirix.hideDockIcon"
+    private static let aiAgeFilterDaysKey = "mirix.aiAgeFilterDays"
     private static let backgroundUpdateInitialDelaySeconds: UInt64 = 3
     private static let backgroundUpdateIntervalSeconds: TimeInterval = 6 * 60 * 60 // 6h
 
@@ -66,9 +70,21 @@ final class AppState {
     private var backgroundUpdateTimer: Timer? = nil
 
     // Preferences
-    var moveCachesToTrash: Bool = true
-    var showAICleanupMoon: Bool = true
-    var hideDockIcon: Bool = false
+    var moveCachesToTrash: Bool = (UserDefaults.standard.object(forKey: AppState.moveCachesToTrashKey) as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(moveCachesToTrash, forKey: Self.moveCachesToTrashKey)
+        }
+    }
+    var showAICleanupMoon: Bool = (UserDefaults.standard.object(forKey: AppState.showAICleanupMoonKey) as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(showAICleanupMoon, forKey: Self.showAICleanupMoonKey)
+        }
+    }
+    var hideDockIcon: Bool = (UserDefaults.standard.object(forKey: AppState.hideDockIconKey) as? Bool) ?? false {
+        didSet {
+            UserDefaults.standard.set(hideDockIcon, forKey: Self.hideDockIconKey)
+        }
+    }
     var statusIntervalSeconds: Int = 2
     var hasFullDiskAccess: Bool = ShellRunner.hasFullDiskAccess()
     var openAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
@@ -97,6 +113,7 @@ final class AppState {
 
     // Network Monitor & Speed Test
     var netProcesses: [NetProcessTraffic] = []
+    private(set) var isRefreshingNetProcesses: Bool = false
     var speedTestResult: SpeedTestResult? = nil
     var isRunningSpeedTest: Bool = false
     private var prevNetProcTotals: [String: (bin: Double, bout: Double)] = [:]
@@ -113,14 +130,26 @@ final class AppState {
     // Clean module
     var cleanPhase: CleanPhase = .idle
     var cleanCategories: [CleanCategory] = []
+    var isEmptyingTrash: Bool = false
+    @ObservationIgnored private var trashEmptyOverride: (expiresAt: TimeInterval, previousSize: Int64?, size: Int64)? = nil
 
     // AI Cleanup & Care
     var aiIsScanning: Bool = false
     var aiToolCount: Int = 0
     var aiGroups: [AICleanupGroup] = []
-    var aiAgeFilterDays: Int = 90
+    var aiAgeFilterDays: Int = {
+        if let saved = UserDefaults.standard.object(forKey: AppState.aiAgeFilterDaysKey) as? Int, saved > 0 {
+            return saved
+        }
+        return 30
+    }() {
+        didSet {
+            UserDefaults.standard.set(aiAgeFilterDays, forKey: Self.aiAgeFilterDaysKey)
+        }
+    }
     var aiIsCleaning: Bool = false
     var aiCompletionBanner: String? = nil
+    @ObservationIgnored private var lastScannedAIAgeFilterDays: Int? = nil
 
     // Apps module
     var appsSubTab: AppsSubTab = .uninstall
@@ -135,6 +164,8 @@ final class AppState {
     var isLoadingUpdates: Bool = false
     var startupItems: [StartupItem] = []
     var isLoadingStartup: Bool = false
+    var togglingStartupIDs: Set<String> = []
+    private var startupGeneration: UInt64 = 0
     var appIconCache: [String: NSImage] = [:]
     var appsNotice: AppNotice? = nil
     private var leftoverScanTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
@@ -158,10 +189,15 @@ final class AppState {
     var analyzeDiskUsed: Int64 = 0
     var analyzeDiskTotal: Int64 = 0
     private var analyzeTask: Task<Void, Never>? = nil
+    private var wholeDiskTask: Task<Void, Never>? = nil
     private var analyzeInFlightPath: String? = nil
     private var analyzeGeneration: UInt64 = 0
+    private var wholeDiskGeneration: UInt64 = 0
     private var appsRefreshGeneration: UInt64 = 0
     private var bluetoothFallbackAccessories: [BatteryAccessory] = []
+    private var bluetoothFallbackTimer: Timer? = nil
+    @ObservationIgnored private var isFetchingBluetoothFallback: Bool = false
+    @ObservationIgnored private var lastIOPSAccessoryCount: Int? = nil
 
     // Status module
     var statusSnapshot: StatusSnapshot?
@@ -188,6 +224,7 @@ final class AppState {
     var selectedFanPreset: FanPreset = .auto
     var fanStatusText: String = "Managed by macOS"
     var isApplyingFan: Bool = false
+    @ObservationIgnored private var lastFanPresetApplyTime: TimeInterval = 0
     var historyStats: CleanHistoryStats = CleanHistoryStats()
     var liveProcesses: [ProcessMetric] = [] {
         didSet { recomputeSortedLiveProcesses() }
@@ -207,7 +244,14 @@ final class AppState {
         didSet { recomputeSortedLiveProcesses() }
     }
     private(set) var sortedLiveProcesses: [ProcessMetric] = []
-    var inspectedProcess: ProcessDetailSnapshot? = nil
+    var inspectedProcess: ProcessDetailSnapshot? = nil {
+        didSet {
+            if inspectedProcess == nil {
+                processInspectorGeneration &+= 1
+            }
+        }
+    }
+    private var processInspectorGeneration: UInt64 = 0
     var menuBarSortByCPU: Bool = false
     @ObservationIgnored private var processIcons: [String: NSImage] = [:]
     @ObservationIgnored private var lastProcessPollTime: TimeInterval = 0
@@ -220,7 +264,8 @@ final class AppState {
     @ObservationIgnored private var lastCoreWLANSampleTime: TimeInterval = 0
     @ObservationIgnored private var lastAccessorySampleTime: TimeInterval = 0
     @ObservationIgnored private var lastBluetoothFallbackSampleTime: TimeInterval = 0
-    @ObservationIgnored private var lastNetProcRefreshTime: TimeInterval = 0
+    @ObservationIgnored private var isFetchingPublicIP: Bool = false
+    @ObservationIgnored private var lastPublicIPFetchAttempt: TimeInterval = 0
     @ObservationIgnored private var lastNetRxBytes: UInt64 = 0
     @ObservationIgnored private var lastNetTxBytes: UInt64 = 0
     @ObservationIgnored private var lastNetSampleTime: TimeInterval = 0
@@ -258,9 +303,8 @@ final class AppState {
         let network: (rxBytes: UInt64, txBytes: UInt64, ipv4: String, vpnActive: Bool)
         let wifi: WiFiDetails?
         let accessories: [BatteryAccessory]?
+        let sampleStartTime: TimeInterval
         let sampleTime: TimeInterval
-        let shouldRefreshNetProcesses: Bool
-        let shouldRefreshBluetoothFallback: Bool
     }
     var isMainWindowVisible: Bool = true
     var isMainWindowFocused: Bool = true
@@ -301,24 +345,21 @@ final class AppState {
         reconcileMenuBarAnimationTimer()
         startBackgroundUpdateChecks()
 
-        // Fetch history stats, public network metadata, and Bluetooth accessories
+        // Fetch history stats and public network metadata
         Task {
             self.historyStats = await self.statusService.fetchHistoryStats()
         }
-        Task {
-            if let pub = await StatusService.fetchPublicNetworkInfo() {
-                self.wifiDetails.publicIP = pub.ip
-                self.wifiDetails.location = pub.location
-                self.wifiDetails.countryFlag = pub.flag
-                self.wifiDetails.isp = pub.isp
-            }
-        }
-        Task {
-            let fallback = await StatusService.fetchBluetoothAccessories()
-            self.bluetoothFallbackAccessories = fallback
-            if self.batteryAccessories.isEmpty && !fallback.isEmpty {
-                self.batteryAccessories = fallback
-            }
+        isFetchingPublicIP = true
+        lastPublicIPFetchAttempt = ProcessInfo.processInfo.systemUptime
+        Task { [weak self] in
+            let pub = await StatusService.fetchPublicNetworkInfo()
+            guard let self else { return }
+            self.isFetchingPublicIP = false
+            guard !self.isShutDown, let pub else { return }
+            self.wifiDetails.publicIP = pub.ip
+            self.wifiDetails.location = pub.location
+            self.wifiDetails.countryFlag = pub.flag
+            self.wifiDetails.isp = pub.isp
         }
 
         // Keep Clean on serene Earth + "Scan your Mac" idle screen on launch (1-to-1 with Mole)
@@ -462,6 +503,10 @@ final class AppState {
         fastTelemetryTimer?.invalidate()
         fastTelemetryTimer = nil
         activeFastTelemetryInterval = nil
+        stopBluetoothFallbackTimer()
+        wholeDiskGeneration &+= 1
+        wholeDiskTask?.cancel()
+        wholeDiskTask = nil
         analyzeGeneration &+= 1
         analyzeTask?.cancel()
         analyzeTask = nil
@@ -495,12 +540,19 @@ final class AppState {
     }
 
     func openProcessInspector(for proc: ProcessMetric) {
-        Task {
+        processInspectorGeneration &+= 1
+        let gen = processInspectorGeneration
+        Task { [weak self] in
             let detail = await StatusService.inspectProcessDetail(for: proc)
+            guard let self, self.processInspectorGeneration == gen else { return }
             withAnimation(.easeOut(duration: 0.16)) {
                 self.inspectedProcess = detail
             }
         }
+    }
+
+    func closeProcessInspector() {
+        inspectedProcess = nil
     }
 
     func togglePinProcess(_ name: String) {
@@ -565,13 +617,17 @@ final class AppState {
         NSApp.setActivationPolicy(hideDockIcon ? .accessory : .regular)
     }
 
-    func refreshNetProcesses() async {
+    func refreshNetProcessesOnce() async {
+        guard !isRefreshingNetProcesses, !isShutDown else { return }
+        isRefreshingNetProcesses = true
+        defer { isRefreshingNetProcesses = false }
         let now = ProcessInfo.processInfo.systemUptime
         let dt = lastNetProcTime > 0 ? max(0.5, now - lastNetProcTime) : 1.0
-        let res = await StatusService.fetchNetworkProcesses(previousTotals: prevNetProcTotals, dtSeconds: dt)
-        prevNetProcTotals = res.totals
+        let result = await StatusService.fetchNetworkProcesses(previousTotals: prevNetProcTotals, dtSeconds: dt)
+        guard !isShutDown, !Task.isCancelled, let (entries, totals) = result else { return }
+        prevNetProcTotals = totals
         lastNetProcTime = now
-        netProcesses = res.items
+        netProcesses = entries
     }
 
     func runNetworkSpeedTest() async {
@@ -630,7 +686,7 @@ final class AppState {
         if case .scanning = cleanPhase { return }
         if case .cleaning = cleanPhase { return }
         cleanPhase = .scanning(currentCategory: "Scanning caches...", bytesFound: 0, itemsFound: 0)
-        let results = await cleanService.scanAllCategories { [weak self] category, bytes, count in
+        let results = await cleanService.scanAllCategories(staleDays: aiAgeFilterDays) { [weak self] category, bytes, count in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if case .scanning = self.cleanPhase {
@@ -664,6 +720,7 @@ final class AppState {
     func runCleanSelected() async {
         if case .cleaning = cleanPhase { return }
         if case .scanning = cleanPhase { return }
+        guard !isEmptyingTrash else { return }
         let selected = cleanCategories.flatMap { $0.items.filter(\.isSelected) }
         guard !selected.isEmpty else { return }
 
@@ -693,6 +750,44 @@ final class AppState {
         cleanPhase = .completed(freedBytes: result.freedBytes, removedItems: result.removedCount)
     }
 
+    func emptyTrashNow() async {
+        guard !isEmptyingTrash else { return }
+        if case .cleaning = cleanPhase { return }
+        isEmptyingTrash = true
+        defer { isEmptyingTrash = false }
+
+        let result = await cleanService.emptyTrash { _, _ in }
+        if result.freedBytes > 0 {
+            recordCleaned(bytes: result.freedBytes)
+        }
+
+        if let idx = cleanCategories.firstIndex(where: { $0.id == "trash" }) {
+            cleanCategories[idx].items.removeAll { !AppsService.pathExists($0.path) }
+            if cleanCategories[idx].items.isEmpty {
+                cleanCategories.remove(at: idx)
+            }
+        }
+
+        let updatedTrash = await Task.detached(priority: .utility) {
+            FastDiskScanner.directorySizeSingleThread(atPath: "\(NSHomeDirectory())/.Trash")
+        }.value
+        if updatedTrash == 0 {
+            cleanCategories.removeAll { $0.id == "trash" }
+        }
+        let cachedTrashBeforeOverride = statusSnapshot?.trashSize
+        trashEmptyOverride = (
+            expiresAt: ProcessInfo.processInfo.systemUptime + 16.0,
+            previousSize: cachedTrashBeforeOverride,
+            size: updatedTrash
+        )
+        if let snap = statusSnapshot {
+            statusSnapshot = Self.copyStatusSnapshot(snap, trashSize: updatedTrash)
+        }
+        let cap = analyzeService.diskCapacity()
+        analyzeDiskUsed = cap.used
+        analyzeDiskTotal = cap.total
+    }
+
     // MARK: - AI Cleanup & Care
 
     var aiTotalBytes: Int64 {
@@ -710,22 +805,24 @@ final class AppState {
     func openAICleanup() {
         aiCompletionBanner = nil
         showingAICleanup = true
-        if aiGroups.isEmpty {
+        if aiGroups.isEmpty || lastScannedAIAgeFilterDays != aiAgeFilterDays {
             Task { await scanAICleanup() }
         }
     }
 
     func scanAICleanup() async {
         aiIsScanning = true
-        let result = await cleanService.scanAICleanup(olderThanDays: aiAgeFilterDays)
+        let ageFilterDays = aiAgeFilterDays
+        let result = await cleanService.scanAICleanup(olderThanDays: ageFilterDays)
         aiToolCount = result.toolCount
         aiGroups = result.groups
+        lastScannedAIAgeFilterDays = ageFilterDays
         aiIsScanning = false
     }
 
     func toggleAIGroup(_ groupID: String) {
         guard let idx = aiGroups.firstIndex(where: { $0.id == groupID }) else { return }
-        let target = !aiGroups[idx].isSelected
+        let target = !aiGroups[idx].allSelected
         for i in aiGroups[idx].entries.indices {
             aiGroups[idx].entries[i].isSelected = target
         }
@@ -749,7 +846,7 @@ final class AppState {
         }
         guard !targets.isEmpty else { return }
         aiIsCleaning = true
-        let res = await cleanService.cleanPaths(targets, moveToTrash: true) { _, _ in }
+        let res = await cleanService.cleanPaths(targets, moveToTrash: moveCachesToTrash) { _, _ in }
         recordCleaned(bytes: res.freedBytes)
         aiIsCleaning = false
         aiCompletionBanner = "Cleaned \(ByteFormatter.format(res.freedBytes)) across \(res.removedCount) items"
@@ -992,17 +1089,15 @@ final class AppState {
 
         if res.cancelled {
             if res.removedCount > 0 {
-                let verb = res.usedAdminRemoval ? "Removed" : "Moved"
-                let suffix = res.usedAdminRemoval ? "" : " to Trash"
                 appsNotice = AppNotice(
-                    message: "\(verb) \(res.removedCount) app(s) and \(ByteFormatter.format(res.freedBytes))\(suffix) before cancellation",
+                    message: "Moved \(res.removedCount) app(s) and \(ByteFormatter.format(res.freedBytes)) to Trash before cancellation",
                     severity: .warning
                 )
             } else if res.freedBytes > 0 {
-                let msg = res.usedAdminRemoval
-                    ? "Removed \(ByteFormatter.format(res.freedBytes)) before cancellation"
-                    : "Moved \(ByteFormatter.format(res.freedBytes)) to Trash before cancellation"
-                appsNotice = AppNotice(message: msg, severity: .warning)
+                appsNotice = AppNotice(
+                    message: "Moved \(ByteFormatter.format(res.freedBytes)) to Trash before cancellation",
+                    severity: .warning
+                )
             } else {
                 appsNotice = AppNotice(message: "Uninstall cancelled", severity: .warning)
             }
@@ -1011,7 +1106,7 @@ final class AppState {
             let moreSuffix = res.failedApps.count > 1 ? " (+\(res.failedApps.count - 1) more)" : ""
             if res.removedCount > 0 {
                 appsNotice = AppNotice(
-                    message: "Removed \(res.removedCount) app(s) (\(ByteFormatter.format(res.freedBytes))); \(first.name): \(first.reason)\(moreSuffix)",
+                    message: "Moved \(res.removedCount) app(s) (\(ByteFormatter.format(res.freedBytes))) to Trash; \(first.name): \(first.reason)\(moreSuffix)",
                     severity: .warning
                 )
             } else {
@@ -1021,15 +1116,15 @@ final class AppState {
                 )
             }
         } else if res.removedCount > 0 {
-            let msg = res.usedAdminRemoval
-                ? "Removed \(res.removedCount) app(s) and freed \(ByteFormatter.format(res.freedBytes))"
-                : "Moved \(res.removedCount) app(s) and \(ByteFormatter.format(res.freedBytes)) to Trash"
-            appsNotice = AppNotice(message: msg, severity: .success)
+            appsNotice = AppNotice(
+                message: "Moved \(res.removedCount) app(s) and \(ByteFormatter.format(res.freedBytes)) to Trash",
+                severity: .success
+            )
         } else if res.freedBytes > 0 {
-            let msg = res.usedAdminRemoval
-                ? "Removed \(ByteFormatter.format(res.freedBytes)) of app leftovers"
-                : "Moved \(ByteFormatter.format(res.freedBytes)) of app leftovers to Trash"
-            appsNotice = AppNotice(message: msg, severity: .success)
+            appsNotice = AppNotice(
+                message: "Moved \(ByteFormatter.format(res.freedBytes)) of app leftovers to Trash",
+                severity: .success
+            )
         } else {
             appsNotice = AppNotice(message: "No files were removed", severity: .warning)
         }
@@ -1064,17 +1159,40 @@ final class AppState {
     }
 
     func refreshStartup() async {
+        startupGeneration &+= 1
+        let gen = startupGeneration
         isLoadingStartup = true
-        startupItems = await appsService.scanStartupItems()
-        isLoadingStartup = false
+        defer {
+            if gen == startupGeneration {
+                isLoadingStartup = false
+            }
+        }
+        let items = await appsService.scanStartupItems()
+        guard gen == startupGeneration else { return }
+        startupItems = items
     }
 
-    func toggleStartup(_ id: String) async {
-        guard let idx = startupItems.firstIndex(where: { $0.id == id }) else { return }
-        let targetEnable = !startupItems[idx].isRunning
-        let ok = await appsService.toggleStartupItem(startupItems[idx], enable: targetEnable)
-        if ok, let i = startupItems.firstIndex(where: { $0.id == id }) {
-            startupItems[i].isRunning = targetEnable
+    func toggleStartup(_ id: String, enable: Bool? = nil) async {
+        guard !togglingStartupIDs.contains(id),
+              let idx = startupItems.firstIndex(where: { $0.id == id }) else { return }
+        let item = startupItems[idx]
+        let targetEnable = enable ?? !item.isEnabled
+        togglingStartupIDs.insert(id)
+        defer { togglingStartupIDs.remove(id) }
+
+        let ok = await appsService.toggleStartupItem(item, enable: targetEnable)
+        startupGeneration &+= 1
+        let gen = startupGeneration
+        let refreshed = await appsService.scanStartupItems()
+        if gen == startupGeneration {
+            startupItems = refreshed
+            isLoadingStartup = false
+        }
+        if !ok {
+            appsNotice = AppNotice(
+                message: "Failed to \(targetEnable ? "enable" : "disable") \(item.label)",
+                severity: .error
+            )
         }
     }
 
@@ -1166,7 +1284,7 @@ final class AppState {
                 analyzeGeneration &+= 1
                 analyzeTask?.cancel()
                 analyzeTask = nil
-                analyzeService.cancelActiveScan()
+                analyzeService.cancelFolderScan()
                 analyzeInFlightPath = nil
                 analyzeEntries = cached.sidebarEntries
                 analyzeTreemapEntries = cached.treemapEntries
@@ -1178,7 +1296,7 @@ final class AppState {
                 analyzeGeneration &+= 1
                 analyzeTask?.cancel()
                 analyzeTask = nil
-                analyzeService.cancelActiveScan()
+                analyzeService.cancelFolderScan()
                 analyzeInFlightPath = nil
                 analyzeEntries = cached.entries
                 analyzeTreemapEntries = cached.entries
@@ -1189,6 +1307,23 @@ final class AppState {
             }
         }
 
+        if path == "/" && !forceRefresh, let existingWholeDisk = wholeDiskTask {
+            analyzeGeneration &+= 1
+            analyzeTask?.cancel()
+            analyzeTask = nil
+            analyzeService.cancelFolderScan()
+            analyzeInFlightPath = "/"
+            analyzeIsLoading = true
+            if previousPath != path {
+                analyzeEntries = []
+                analyzeTreemapEntries = []
+                analyzeLargestFiles = []
+                analyzeSelectedPaths.removeAll()
+            }
+            await existingWholeDisk.value
+            return
+        }
+
         if analyzeInFlightPath == path && !forceRefresh {
             return
         }
@@ -1196,7 +1331,15 @@ final class AppState {
         analyzeGeneration &+= 1
         let gen = analyzeGeneration
         analyzeTask?.cancel()
-        analyzeService.cancelActiveScan()
+        analyzeTask = nil
+        if path == "/" || forceRefresh {
+            wholeDiskGeneration &+= 1
+            wholeDiskTask?.cancel()
+            wholeDiskTask = nil
+            analyzeService.cancelActiveScan()
+        } else {
+            analyzeService.cancelFolderScan()
+        }
         analyzeInFlightPath = path
         analyzeIsLoading = true
         if forceRefresh || previousPath != path {
@@ -1206,25 +1349,35 @@ final class AppState {
             analyzeSelectedPaths.removeAll()
         }
 
-        let task = Task { [weak self] in
-            guard let self else { return }
-            if path == "/" {
+        if path == "/" {
+            let wdGen = wholeDiskGeneration
+            let task = Task { [weak self] in
+                guard let self else { return }
                 let res = await self.analyzeService.analyzeWholeDisk(forceRefresh: forceRefresh) { [weak self] snap in
                     Task { @MainActor [weak self] in
                         guard let self,
-                              self.analyzeGeneration == gen,
-                              self.analyzeCurrentPath == path,
-                              self.analyzeInFlightPath == path else { return }
+                              self.wholeDiskGeneration == wdGen,
+                              self.analyzeCurrentPath == "/" else { return }
                         self.analyzeEntries = snap.sidebarEntries
                         self.analyzeTreemapEntries = snap.treemapEntries
                         self.analyzeLargestFiles = snap.largeFiles
                     }
                 }
-                guard !Task.isCancelled, self.analyzeGeneration == gen, self.analyzeCurrentPath == path else { return }
-                self.analyzeEntries = res.sidebarEntries
-                self.analyzeTreemapEntries = res.treemapEntries
-                self.analyzeLargestFiles = res.largeFiles
-            } else {
+                guard !Task.isCancelled, self.wholeDiskGeneration == wdGen else { return }
+                self.wholeDiskTask = nil
+                if self.analyzeCurrentPath == "/" {
+                    self.analyzeEntries = res.sidebarEntries
+                    self.analyzeTreemapEntries = res.treemapEntries
+                    self.analyzeLargestFiles = res.largeFiles
+                    self.analyzeInFlightPath = nil
+                    self.analyzeIsLoading = false
+                }
+            }
+            wholeDiskTask = task
+            await task.value
+        } else {
+            let task = Task { [weak self] in
+                guard let self else { return }
                 let res = await self.analyzeService.analyzeFolder(path: path, forceRefresh: forceRefresh) { [weak self] snap in
                     Task { @MainActor [weak self] in
                         guard let self,
@@ -1240,14 +1393,14 @@ final class AppState {
                 self.analyzeEntries = res.entries
                 self.analyzeTreemapEntries = res.entries
                 self.analyzeLargestFiles = res.largeFiles
+                if self.analyzeInFlightPath == path {
+                    self.analyzeInFlightPath = nil
+                    self.analyzeIsLoading = false
+                }
             }
-            if self.analyzeGeneration == gen && self.analyzeInFlightPath == path {
-                self.analyzeInFlightPath = nil
-                self.analyzeIsLoading = false
-            }
+            analyzeTask = task
+            await task.value
         }
-        analyzeTask = task
-        await task.value
     }
 
     func trashAnalyzeEntry(_ entry: AnalyzeEntry) async {
@@ -1281,22 +1434,60 @@ final class AppState {
         }
     }
 
-    var analyzeSelectedTotalBytes: Int64 {
-        let all = analyzeTreemapEntries + analyzeEntries + analyzeLargestFiles
-        var seen = Set<String>()
-        var sum: Int64 = 0
-        for e in all where analyzeSelectedPaths.contains(e.path) && !seen.contains(e.path) {
-            seen.insert(e.path)
-            sum += e.size
+    private static func normalizedAnalyzePath(_ raw: String) -> String {
+        guard raw.count > 1, raw.hasSuffix("/") else { return raw }
+        var p = raw
+        while p.count > 1 && p.hasSuffix("/") {
+            p.removeLast()
         }
-        return sum
+        return p
+    }
+
+    private static func rootMostPaths(from paths: Set<String>) -> [String] {
+        let sorted = Set(paths.map(normalizedAnalyzePath)).sorted { a, b in
+            if a.count != b.count { return a.count < b.count }
+            return a < b
+        }
+        var roots: [String] = []
+        for path in sorted {
+            let isNested = roots.contains { root in
+                if root == "/" {
+                    return path != "/"
+                }
+                return path.hasPrefix(root + "/")
+            }
+            if !isNested {
+                roots.append(path)
+            }
+        }
+        return roots
+    }
+
+    var analyzeSelectedTotalBytes: Int64 {
+        let rootPaths = Self.rootMostPaths(from: analyzeSelectedPaths)
+        let all = analyzeTreemapEntries + analyzeEntries + analyzeLargestFiles
+        var sizeByPath: [String: Int64] = [:]
+        for e in all {
+            let key = Self.normalizedAnalyzePath(e.path)
+            if sizeByPath[key] == nil {
+                sizeByPath[key] = e.size
+            }
+        }
+        return rootPaths.reduce(0) { $0 + (sizeByPath[$1] ?? 0) }
     }
 
     func trashSelectedAnalyzeEntries() async {
-        let targets = Array(analyzeSelectedPaths)
+        let rootPaths = Self.rootMostPaths(from: analyzeSelectedPaths)
         let all = analyzeTreemapEntries + analyzeEntries + analyzeLargestFiles
-        for path in targets {
-            if let entry = all.first(where: { $0.path == path }) {
+        var entryByPath: [String: AnalyzeEntry] = [:]
+        for e in all {
+            let key = Self.normalizedAnalyzePath(e.path)
+            if entryByPath[key] == nil {
+                entryByPath[key] = e
+            }
+        }
+        for path in rootPaths {
+            if let entry = entryByPath[path] {
                 await trashAnalyzeEntry(entry)
             }
         }
@@ -1364,10 +1555,12 @@ final class AppState {
             if fastTelemetryTimer == nil || activeFastTelemetryInterval != targetFastInterval {
                 startFastTelemetryLoop(interval: targetFastInterval, tolerance: targetTolerance)
             }
+            reconcileBluetoothFallbackTimer()
         } else {
             fastTelemetryTimer?.invalidate()
             fastTelemetryTimer = nil
             activeFastTelemetryInterval = nil
+            stopBluetoothFallbackTimer()
             if menuBarAnimationPaused {
                 if streamingMode != .stopped {
                     statusService.stopStreaming()
@@ -1417,17 +1610,14 @@ final class AppState {
         let shouldSampleBattery = lastSmartBatterySampleTime == 0 || (now - lastSmartBatterySampleTime) >= 1.0
         let shouldSampleWiFi = lastCoreWLANSampleTime == 0 || (now - lastCoreWLANSampleTime) >= 5.0
         let shouldSampleAccessories = lastAccessorySampleTime == 0 || (now - lastAccessorySampleTime) >= 2.0
-        let shouldSampleNetProcs = showingNetworkPanel && (lastNetProcRefreshTime == 0 || (now - lastNetProcRefreshTime) >= 2.0)
-        let shouldSampleBluetoothFallback = shouldSampleAccessories
-            && (lastBluetoothFallbackSampleTime == 0 || (now - lastBluetoothFallbackSampleTime) >= 30.0)
 
-        let existingWiFi = wifiDetails
         let currentProxy = statusSnapshot?.proxy
         let gate = fastTelemetryGate
 
         fastTelemetryQueue.async { [weak self] in
             defer { gate.end() }
 
+            let sampleStartTime = ProcessInfo.processInfo.systemUptime
             let smc = NativeSMCReader.shared.readSnapshot()
 
             let smartBat: SmartBatteryTelemetry?
@@ -1453,7 +1643,7 @@ final class AppState {
 
             let wifi: WiFiDetails? = shouldSampleWiFi
                 ? StatusService.readCoreWLANDetails(
-                    existing: existingWiFi,
+                    existing: WiFiDetails(),
                     ipv4: net.ipv4,
                     vpnActive: net.vpnActive,
                     proxy: currentProxy
@@ -1473,14 +1663,68 @@ final class AppState {
                 network: net,
                 wifi: wifi,
                 accessories: accessories,
-                sampleTime: ProcessInfo.processInfo.systemUptime,
-                shouldRefreshNetProcesses: shouldSampleNetProcs,
-                shouldRefreshBluetoothFallback: shouldSampleBluetoothFallback && (accessories?.isEmpty ?? false)
+                sampleStartTime: sampleStartTime,
+                sampleTime: ProcessInfo.processInfo.systemUptime
             )
 
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     self?.applyFastTelemetryBatch(batch)
+                }
+            }
+        }
+    }
+
+    private func stopBluetoothFallbackTimer() {
+        bluetoothFallbackTimer?.invalidate()
+        bluetoothFallbackTimer = nil
+    }
+
+    private func reconcileBluetoothFallbackTimer() {
+        guard !isShutDown, needsLiveTelemetry, lastIOPSAccessoryCount == 0 else {
+            stopBluetoothFallbackTimer()
+            return
+        }
+        guard bluetoothFallbackTimer == nil else { return }
+        fetchBluetoothFallbackIfNeeded()
+        let timer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.fetchBluetoothFallbackIfNeeded()
+            }
+        }
+        timer.tolerance = 5.0
+        bluetoothFallbackTimer = timer
+    }
+
+    private func fetchBluetoothFallbackIfNeeded() {
+        guard !isShutDown, needsLiveTelemetry, lastIOPSAccessoryCount == 0 else {
+            stopBluetoothFallbackTimer()
+            return
+        }
+        guard !isFetchingBluetoothFallback else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if lastBluetoothFallbackSampleTime > 0 && (now - lastBluetoothFallbackSampleTime) < 60.0 {
+            return
+        }
+        lastBluetoothFallbackSampleTime = now
+        isFetchingBluetoothFallback = true
+        Task { [weak self] in
+            let fallback = await StatusService.fetchBluetoothAccessories()
+            let directNow = await Task.detached(priority: .utility) {
+                StatusService.readAccessoryBatteries()
+            }.value
+            guard let self else { return }
+            self.isFetchingBluetoothFallback = false
+            guard !self.isShutDown, self.needsLiveTelemetry else { return }
+            if !directNow.isEmpty {
+                self.lastIOPSAccessoryCount = directNow.count
+                self.bluetoothFallbackAccessories = []
+                self.batteryAccessories = directNow
+                self.stopBluetoothFallbackTimer()
+            } else {
+                self.bluetoothFallbackAccessories = fallback
+                if self.lastIOPSAccessoryCount == 0 {
+                    self.batteryAccessories = fallback
                 }
             }
         }
@@ -1497,6 +1741,24 @@ final class AppState {
             if smc.cpuTemp > maxCPUTemp { maxCPUTemp = smc.cpuTemp }
             if smc.gpuTemp > maxGPUTemp { maxGPUTemp = smc.gpuTemp }
             if let af = smc.airflowTemp, af > maxAirflowTemp { maxAirflowTemp = af }
+
+            if !isApplyingFan && batch.sampleStartTime >= lastFanPresetApplyTime {
+                if !smc.isManualOverride {
+                    if selectedFanPreset != .auto {
+                        selectedFanPreset = .auto
+                        fanStatusText = "Managed by macOS"
+                    }
+                } else if selectedFanPreset == .auto {
+                    let isMax = smc.fans.contains { $0.max > 0 && max($0.rpm, $0.target) / $0.max >= 0.85 }
+                    if isMax {
+                        selectedFanPreset = .max
+                        fanStatusText = "Max cooling (100%)"
+                    } else {
+                        selectedFanPreset = .cool
+                        fanStatusText = "Cool override (~58%)"
+                    }
+                }
+            }
         }
 
         // 2. SmartBattery + power adapter state
@@ -1554,45 +1816,67 @@ final class AppState {
         lastNetTxBytes = net.txBytes
         lastNetSampleTime = now
 
-        if batch.shouldRefreshNetProcesses && showingNetworkPanel {
-            lastNetProcRefreshTime = now
-            Task { await self.refreshNetProcesses() }
-        }
-
-        // 6. CoreWLAN fields (preserve async public IP / location / ISP fields)
+        // 6. CoreWLAN & network fields (clear stale values when disconnected)
+        wifiDetails.ipv4 = net.ipv4
+        wifiDetails.vpnActive = net.vpnActive
+        let wifiConnected: Bool
         if let wifi = batch.wifi {
             lastCoreWLANSampleTime = now
-            wifiDetails.ipv4 = wifi.ipv4
+            wifiDetails.ipv4 = net.ipv4
             wifiDetails.vpnActive = wifi.vpnActive
             wifiDetails.proxy = wifi.proxy
-            wifiDetails.rssi = wifi.rssi
-            wifiDetails.txRateMbps = wifi.txRateMbps
-            wifiDetails.phyMode = wifi.phyMode
-            wifiDetails.band = wifi.band
+            wifiConnected = wifi.rssi < 0 || wifi.txRateMbps > 0
+            wifiDetails.rssi = wifiConnected ? wifi.rssi : 0
+            wifiDetails.txRateMbps = wifiConnected ? wifi.txRateMbps : 0
+            wifiDetails.phyMode = wifiConnected ? wifi.phyMode : ""
+            wifiDetails.band = wifiConnected ? wifi.band : ""
+            if net.ipv4 == "—" && !wifiConnected {
+                wifiDetails.publicIP = "—"
+                wifiDetails.location = "—"
+                wifiDetails.countryFlag = ""
+                wifiDetails.isp = "—"
+            }
+        } else {
+            wifiConnected = wifiDetails.rssi < 0 || wifiDetails.txRateMbps > 0
+            if net.ipv4 == "—" && !wifiConnected {
+                wifiDetails.publicIP = "—"
+                wifiDetails.location = "—"
+                wifiDetails.countryFlag = ""
+                wifiDetails.isp = "—"
+            }
         }
 
-        // 7. Accessory battery rings (preserve Bluetooth fallback when IOKit returns empty)
+        if (net.ipv4 != "—" || wifiConnected),
+           wifiDetails.publicIP == "—",
+           !isFetchingPublicIP,
+           (lastPublicIPFetchAttempt == 0 || (now - lastPublicIPFetchAttempt) >= 30.0) {
+            isFetchingPublicIP = true
+            lastPublicIPFetchAttempt = now
+            Task { [weak self] in
+                let pub = await StatusService.fetchPublicNetworkInfo()
+                guard let self else { return }
+                self.isFetchingPublicIP = false
+                guard !self.isShutDown,
+                      (self.wifiDetails.ipv4 != "—" || self.wifiDetails.rssi < 0),
+                      let pub else { return }
+                self.wifiDetails.publicIP = pub.ip
+                self.wifiDetails.location = pub.location
+                self.wifiDetails.countryFlag = pub.flag
+                self.wifiDetails.isp = pub.isp
+            }
+        }
+
+        // 7. Accessory battery rings (Bluetooth fallback runs on a separate 60s timer when IOPS returns empty)
         if let direct = batch.accessories {
             lastAccessorySampleTime = now
+            lastIOPSAccessoryCount = direct.count
             if !direct.isEmpty {
                 batteryAccessories = direct
                 bluetoothFallbackAccessories = []
+                stopBluetoothFallbackTimer()
             } else {
                 batteryAccessories = bluetoothFallbackAccessories
-                if batch.shouldRefreshBluetoothFallback {
-                    lastBluetoothFallbackSampleTime = now
-                    Task { [weak self] in
-                        let fallback = await StatusService.fetchBluetoothAccessories()
-                        let hasDirect = await Task.detached(priority: .utility) {
-                            !StatusService.readAccessoryBatteries().isEmpty
-                        }.value
-                        guard let self else { return }
-                        if !hasDirect {
-                            self.bluetoothFallbackAccessories = fallback
-                            self.batteryAccessories = fallback
-                        }
-                    }
-                }
+                reconcileBluetoothFallbackTimer()
             }
         }
     }
@@ -1611,13 +1895,51 @@ final class AppState {
         } else {
             fanStatusText = res.message
         }
+        lastFanPresetApplyTime = ProcessInfo.processInfo.systemUptime
         isApplyingFan = false
+    }
+
+    private static func copyStatusSnapshot(_ snap: StatusSnapshot, trashSize: Int64) -> StatusSnapshot {
+        StatusSnapshot(
+            collectedAt: snap.collectedAt,
+            host: snap.host,
+            platform: snap.platform,
+            uptime: snap.uptime,
+            uptimeSeconds: snap.uptimeSeconds,
+            procs: snap.procs,
+            hardware: snap.hardware,
+            healthScore: snap.healthScore,
+            healthScoreMsg: snap.healthScoreMsg,
+            cpu: snap.cpu,
+            gpu: snap.gpu,
+            memory: snap.memory,
+            disks: snap.disks,
+            trashSize: trashSize,
+            diskIO: snap.diskIO,
+            network: snap.network,
+            networkHistory: snap.networkHistory,
+            proxy: snap.proxy,
+            batteries: snap.batteries,
+            thermal: snap.thermal,
+            bluetooth: snap.bluetooth,
+            topProcesses: snap.topProcesses
+        )
     }
 
     private func ingestStatusSnapshot(_ snapshot: StatusSnapshot) {
         guard !isShutDown, streamingMode == .full, needsLiveTelemetry else { return }
         let wasLiveEmpty = liveProcesses.isEmpty
-        statusSnapshot = snapshot
+        if let ov = trashEmptyOverride {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now < ov.expiresAt && snapshot.trashSize == ov.previousSize && ov.previousSize != ov.size {
+                statusSnapshot = Self.copyStatusSnapshot(snapshot, trashSize: ov.size)
+            } else {
+                trashEmptyOverride = nil
+                statusSnapshot = snapshot
+            }
+        } else {
+            statusSnapshot = snapshot
+        }
         if wasLiveEmpty && !(snapshot.topProcesses?.isEmpty ?? true) {
             recomputeSortedLiveProcesses()
         }
@@ -1859,17 +2181,29 @@ final class AppState {
         }
     }
 
+    private var hasActiveDestructiveOperation: Bool {
+        if case .cleaning = cleanPhase { return true }
+        if isEmptyingTrash { return true }
+        if aiIsCleaning { return true }
+        if isRemovingApps { return true }
+        if case .running = optimizePhase { return true }
+        return false
+    }
+
     func checkForAppUpdates() {
         showingAboutModal = false
         showingSettingsModal = false
         showingQuickToolsMenu = false
+        switch updateState {
+        case .downloading, .installing:
+            showingUpdateModal = true
+            return
+        case .idle, .checking, .upToDate, .available, .failed:
+            break
+        }
         backgroundUpdateFetchTask?.cancel()
         backgroundUpdateFetchTask = nil
         backgroundUpdateFetchID = nil
-        if case .installing = updateState {
-            showingUpdateModal = true
-            return
-        }
         appUpdateGeneration &+= 1
         let gen = appUpdateGeneration
         activeDownloadRelease = nil
@@ -1879,7 +2213,8 @@ final class AppState {
         updateState = .checking
 
         let service = appUpdateService
-        appUpdateTask = Task {
+        appUpdateTask = Task { [weak self] in
+            guard let self else { return }
             do {
                 let latest = try await service.fetchLatestRelease()
                 guard !Task.isCancelled, gen == self.appUpdateGeneration else { return }
@@ -1904,6 +2239,13 @@ final class AppState {
 
     func downloadAndInstallAppUpdate(_ release: AppReleaseInfo) {
         if case .installing = updateState { return }
+        if hasActiveDestructiveOperation {
+            updateState = .failed(
+                message: "Finish the active cleanup or uninstall before installing the update.",
+                releasesURL: release.releaseURL
+            )
+            return
+        }
         guard let zipURL = release.zipAssetURL else {
             NSWorkspace.shared.open(release.dmgAssetURL ?? release.releaseURL)
             dismissUpdateModal()
@@ -1921,15 +2263,15 @@ final class AppState {
         updateState = .downloading(version: release.version, progress: 0, downloadedBytes: 0, totalBytes: release.zipAssetSize)
 
         let service = appUpdateService
-        appUpdateTask = Task {
-            guard !Task.isCancelled, gen == self.appUpdateGeneration else { return }
+        appUpdateTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, gen == self.appUpdateGeneration else { return }
             var stagingDirToClean: URL? = nil
             do {
                 let (stagingDir, savedZip) = try await service.downloadArchive(
                     from: zipURL,
                     expectedSize: release.zipAssetSize
                 ) { [weak self] progress, downloaded, total in
-                    Task { @MainActor in
+                    Task { @MainActor [weak self] in
                         guard let self, gen == self.appUpdateGeneration,
                               case .downloading(_, _, let prevBytes, _) = self.updateState,
                               downloaded >= prevBytes else { return }
@@ -1950,7 +2292,7 @@ final class AppState {
                 self.updateState = .installing(version: release.version)
 
                 let extractedAppURL = try await Task.detached(priority: .userInitiated) {
-                    try await service.verifyAndStageInstall(stagingDir: stagingDir, zipURL: savedZip)
+                    try await service.verifyAndStageInstall(stagingDir: stagingDir, zipURL: savedZip, expectedRelease: release)
                 }.value
 
                 guard !Task.isCancelled, gen == self.appUpdateGeneration else {
@@ -1958,8 +2300,20 @@ final class AppState {
                     return
                 }
 
+                if self.hasActiveDestructiveOperation {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                    stagingDirToClean = nil
+                    self.activeDownloadRelease = nil
+                    self.updateState = .failed(
+                        message: "Finish the active cleanup or uninstall before installing the update.",
+                        releasesURL: release.releaseURL
+                    )
+                    return
+                }
+
                 try service.launchSwapScriptAndRelaunch(newAppURL: extractedAppURL, stagingDir: stagingDir)
                 stagingDirToClean = nil
+                self.activeDownloadRelease = nil
                 NSApp.terminate(nil)
             } catch let updateErr as AppUpdateError {
                 if case .cancelled = updateErr {
@@ -1981,12 +2335,14 @@ final class AppState {
                     try? FileManager.default.removeItem(at: dir)
                 }
                 guard gen == self.appUpdateGeneration else { return }
+                self.activeDownloadRelease = nil
                 self.updateState = .failed(message: updateErr.localizedDescription, releasesURL: release.releaseURL)
             } catch {
                 if let dir = stagingDirToClean {
                     try? FileManager.default.removeItem(at: dir)
                 }
                 guard !Task.isCancelled, gen == self.appUpdateGeneration else { return }
+                self.activeDownloadRelease = nil
                 self.updateState = .failed(message: error.localizedDescription, releasesURL: release.releaseURL)
             }
         }
