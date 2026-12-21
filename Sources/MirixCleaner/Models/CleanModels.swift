@@ -148,4 +148,12 @@ struct AICleanupGroup: Identifiable, Sendable {
     var isSelected: Bool {
         !entries.isEmpty && entries.contains(where: \.isSelected)
     }
+
+    var allSelected: Bool {
+        !entries.isEmpty && entries.allSatisfy(\.isSelected)
+    }
+
+    var partiallySelected: Bool {
+        selectedCount > 0 && selectedCount < entries.count
+    }
 }

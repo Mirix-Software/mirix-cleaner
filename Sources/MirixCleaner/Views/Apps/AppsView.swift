@@ -3,6 +3,7 @@ import SwiftUI
 struct AppsView: View {
     @Bindable var state: AppState
     @Namespace private var subTabNS
+    @State private var showingUninstallConfirm = false
     private var palette: PlanetPalette { AppTheme.palette(for: .apps) }
 
     var body: some View {
@@ -65,6 +66,36 @@ struct AppsView: View {
             case .startup: state.loadStartupIfNeeded()
             }
         }
+        .alert(
+            uninstallConfirmTitle,
+            isPresented: $showingUninstallConfirm
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button("Uninstall \(state.selectedApps.count)", role: .destructive) {
+                Task { await state.removeSelectedApps() }
+            }
+        } message: {
+            Text(uninstallConfirmMessage)
+        }
+    }
+
+    private var uninstallConfirmTitle: String {
+        let count = state.selectedApps.count
+        if count == 1, let only = state.selectedApps.first {
+            return "Uninstall \(only.name)?"
+        }
+        return "Uninstall \(count) apps?"
+    }
+
+    private var uninstallConfirmMessage: String {
+        let selected = state.selectedApps
+        let names = selected.prefix(8).map(\.name)
+        let extraCount = selected.count - names.count
+        let namesLine = extraCount > 0
+            ? names.joined(separator: ", ") + ", and \(extraCount) more"
+            : names.joined(separator: ", ")
+        let sizeText = ByteFormatter.format(state.selectedAppsTotalRemovalBytes)
+        return "\(namesLine)\n\nSelected files (\(sizeText)) will be moved to Trash. Running apps will be asked to quit gracefully."
     }
 
     private var toolbar: some View {
@@ -103,7 +134,7 @@ struct AppsView: View {
                 switch state.appsSubTab {
                 case .uninstall: return state.isRemovingApps || state.isLoadingApps
                 case .updates: return state.isLoadingUpdates || state.isLoadingApps
-                case .startup: return state.isLoadingStartup
+                case .startup: return state.isLoadingStartup || !state.togglingStartupIDs.isEmpty
                 }
             }()
             Button {
@@ -312,7 +343,9 @@ struct AppsView: View {
                         height: 44,
                         isDisabled: state.isRemovingApps || state.isLoadingApps
                     ) {
-                        Task { await state.removeSelectedApps() }
+                        if !state.selectedApps.isEmpty {
+                            showingUninstallConfirm = true
+                        }
                     }
                 }
                 .padding(.horizontal, 36)
@@ -518,11 +551,14 @@ struct AppsView: View {
 
                     Spacer()
 
+                    startupStatusBadge(for: item)
+
                     Toggle("", isOn: Binding(
-                        get: { item.isRunning },
-                        set: { _ in
-                            if allowToggle {
-                                Task { await state.toggleStartup(item.id) }
+                        get: { item.isEnabled },
+                        set: { newValue in
+                            guard allowToggle, !state.togglingStartupIDs.contains(item.id) else { return }
+                            Task {
+                                await state.toggleStartup(item.id, enable: newValue)
                             }
                         }
                     ))
@@ -530,7 +566,7 @@ struct AppsView: View {
                     .tint(Color(hex: 0x4DCB86))
                     .controlSize(.small)
                     .labelsHidden()
-                    .disabled(!allowToggle)
+                    .disabled(!allowToggle || state.togglingStartupIDs.contains(item.id))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -541,6 +577,25 @@ struct AppsView: View {
                 }
             }
         }
+    }
+
+    private func startupStatusBadge(for item: StartupItem) -> some View {
+        let (title, fgColor, bgColor): (String, Color, Color) = {
+            if item.isRunning {
+                return ("Running", Color(hex: 0x5CC489), Color(hex: 0x5CC489).opacity(0.14))
+            }
+            if item.isEnabled {
+                return ("Enabled", Color.white.opacity(0.72), Color.white.opacity(0.08))
+            }
+            return ("Disabled", Color.white.opacity(0.45), Color.white.opacity(0.045))
+        }()
+
+        return Text(title)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(fgColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(bgColor))
     }
 }
 

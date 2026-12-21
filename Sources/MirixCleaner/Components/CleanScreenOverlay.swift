@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+private final class CleanScreenWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+}
+
 /// Full-screen black dust-wiping overlay across all connected displays (Clean Screen feature).
 @MainActor
 final class CleanScreenController {
@@ -10,16 +14,21 @@ final class CleanScreenController {
     var isActive: Bool { !windows.isEmpty }
 
     func show() {
-        guard windows.isEmpty else { return }
+        let screens = NSScreen.screens
+        guard windows.isEmpty, !screens.isEmpty else { return }
 
-        for screen in NSScreen.screens {
-            let panel = NSWindow(
-                contentRect: screen.frame,
+        let mainScreen = NSScreen.main ?? screens[0]
+        var keyWindow: CleanScreenWindow?
+
+        for screen in screens {
+            let panel = CleanScreenWindow(
+                contentRect: NSRect(origin: .zero, size: screen.frame.size),
                 styleMask: [.borderless],
                 backing: .buffered,
                 defer: false,
                 screen: screen
             )
+            panel.setFrame(screen.frame, display: true)
             panel.level = .screenSaver
             panel.backgroundColor = .black
             panel.isOpaque = true
@@ -27,9 +36,18 @@ final class CleanScreenController {
             panel.contentView = NSHostingView(rootView: CleanScreenOverlayView(onExit: { [weak self] in
                 self?.dismiss()
             }))
-            panel.makeKeyAndOrderFront(nil)
             windows.append(panel)
+            if screen == mainScreen && keyWindow == nil {
+                keyWindow = panel
+            }
         }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let primaryWindow = keyWindow ?? windows.first
+        for w in windows where w !== primaryWindow {
+            w.orderFront(nil)
+        }
+        primaryWindow?.makeKeyAndOrderFront(nil)
 
         NSCursor.hide()
 
@@ -49,6 +67,7 @@ final class CleanScreenController {
             keyMonitor = nil
         }
         for w in windows {
+            w.contentView = nil
             w.orderOut(nil)
         }
         windows.removeAll()

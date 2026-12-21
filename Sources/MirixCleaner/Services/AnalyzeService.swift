@@ -12,12 +12,36 @@ final class AnalyzeService: @unchecked Sendable {
         var wholeDiskScanned = false
         var folderIndexes: [String: DiskTreeIndex] = [:]
         var folderIndexOrder: [String] = []
-        var activeCancellation: DiskScanCancellation? = nil
-        var activeIndex: DiskTreeIndex? = nil
-        var activeScanID: UInt64 = 0
+        var wholeDiskCancellation: DiskScanCancellation? = nil
+        var wholeDiskScanID: UInt64 = 0
+        var activeWholeDiskIndex: DiskTreeIndex? = nil
+        var folderCancellation: DiskScanCancellation? = nil
+        var folderScanID: UInt64 = 0
+        var activeFolderIndex: DiskTreeIndex? = nil
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: ScannerState())
+
+    private func wholeDiskScanConfig() -> (home: String, roots: [String], extraRoots: [(label: String, path: String)]) {
+        let fm = FileManager.default
+        let home = DiskTreeIndex.normalize(fm.homeDirectoryForCurrentUser.path)
+
+        // Push order is reversed in `FastDiskScanner.scanRoots`, so fast roots sit on top of the stack
+        // and populate immediately while `home` expands in parallel across worker threads.
+        var roots: [String] = ["/Applications", "/private/tmp"]
+        var extraRoots: [(label: String, path: String)] = [
+            ("Library", "/Library"),
+            ("Applications", "/Applications"),
+            ("tmp", "/private/tmp")
+        ]
+        if fm.fileExists(atPath: "/opt/homebrew") {
+            roots.append("/opt/homebrew")
+            extraRoots.append(("opt/homebrew", "/opt/homebrew"))
+        }
+        roots.append("/Library")
+        roots.append(home)
+        return (home, roots, extraRoots)
+    }
 
     /// Whole Disk view powered natively by `FastDiskScanner` (`getattrlistbulk(2)`) and an in-memory
     /// `DiskTreeIndex`, streaming live snapshots every 150 ms while scanning and returning in <1 ms once cached.
@@ -25,25 +49,7 @@ final class AnalyzeService: @unchecked Sendable {
         forceRefresh: Bool = false,
         onProgress: @escaping @Sendable (DiskWholeOverviewSnapshot) -> Void = { _ in }
     ) async -> DiskWholeOverviewSnapshot {
-        let fm = FileManager.default
-        let home = DiskTreeIndex.normalize(fm.homeDirectoryForCurrentUser.path)
-
-        // Push order is reversed in `FastDiskScanner.scanRoots`, so fast roots sit on top of the stack
-        // and populate immediately while `home` expands in parallel across worker threads.
-        let hasHomebrew = fm.fileExists(atPath: "/opt/homebrew")
-        let roots: [String] = hasHomebrew
-            ? ["/Applications", "/opt/homebrew", "/Library", home]
-            : ["/Applications", "/Library", home]
-        let extraRoots: [(label: String, path: String)] = hasHomebrew
-            ? [
-                ("Library", "/Library"),
-                ("Applications", "/Applications"),
-                ("opt/homebrew", "/opt/homebrew")
-            ]
-            : [
-                ("Library", "/Library"),
-                ("Applications", "/Applications")
-            ]
+        let (home, roots, extraRoots) = wholeDiskScanConfig()
 
         if !forceRefresh {
             let cachedIndex: DiskTreeIndex? = stateLock.withLock {
@@ -59,13 +65,13 @@ final class AnalyzeService: @unchecked Sendable {
         }
 
         let (scanID, cancellation, targetIndex) = stateLock.withLock { state -> (UInt64, DiskScanCancellation, DiskTreeIndex) in
-            state.activeCancellation?.cancel()
-            state.activeScanID &+= 1
-            let id = state.activeScanID
+            state.wholeDiskCancellation?.cancel()
+            state.wholeDiskScanID &+= 1
+            let id = state.wholeDiskScanID
             let cancel = DiskScanCancellation()
             let freshIndex = DiskTreeIndex(maxTreeDepth: Self.maxTreeDepth)
-            state.activeCancellation = cancel
-            state.activeIndex = freshIndex
+            state.wholeDiskCancellation = cancel
+            state.activeWholeDiskIndex = freshIndex
             state.treeIndex = freshIndex
             state.wholeDiskScanned = false
             if forceRefresh {
@@ -108,9 +114,9 @@ final class AnalyzeService: @unchecked Sendable {
 
         let wasCancelled = cancellation.isCancelled || Task.isCancelled
         stateLock.withLock { state in
-            if state.activeScanID == scanID {
-                state.activeCancellation = nil
-                state.activeIndex = nil
+            if state.wholeDiskScanID == scanID {
+                state.wholeDiskCancellation = nil
+                state.activeWholeDiskIndex = nil
                 if !wasCancelled {
                     state.wholeDiskScanned = true
                     state.folderIndexes.removeAll(keepingCapacity: false)
@@ -134,19 +140,27 @@ final class AnalyzeService: @unchecked Sendable {
         onProgress: @escaping @Sendable (DiskFolderViewSnapshot) -> Void = { _ in }
     ) async -> DiskFolderViewSnapshot {
         let normPath = DiskTreeIndex.normalize(path)
+        var partialFromWholeDisk: DiskFolderViewSnapshot? = nil
 
-        if !forceRefresh, let cached = cachedFolderSnapshot(for: normPath) {
-            return cached
+        if !forceRefresh {
+            if let cached = cachedFolderSnapshot(for: normPath) {
+                return cached
+            }
+            if let partial = partialFolderSnapshotFromWholeDisk(for: normPath),
+               !partial.entries.isEmpty || !partial.largeFiles.isEmpty {
+                partialFromWholeDisk = partial
+                onProgress(partial)
+            }
         }
 
         let (scanID, cancellation, targetIndex) = stateLock.withLock { state -> (UInt64, DiskScanCancellation, DiskTreeIndex) in
-            state.activeCancellation?.cancel()
-            state.activeScanID &+= 1
-            let id = state.activeScanID
+            state.folderCancellation?.cancel()
+            state.folderScanID &+= 1
+            let id = state.folderScanID
             let cancel = DiskScanCancellation()
             let freshIndex = DiskTreeIndex(maxTreeDepth: Self.maxTreeDepth)
-            state.activeCancellation = cancel
-            state.activeIndex = freshIndex
+            state.folderCancellation = cancel
+            state.activeFolderIndex = freshIndex
             if forceRefresh {
                 let prefix = normPath == "/" ? "/" : normPath + "/"
                 state.folderIndexes = state.folderIndexes.filter { key, _ in
@@ -160,6 +174,20 @@ final class AnalyzeService: @unchecked Sendable {
         }
 
         let emitLock = OSAllocatedUnfairLock(initialState: false)
+        let progressHandler: (@Sendable () -> Void)?
+        if partialFromWholeDisk == nil {
+            progressHandler = {
+                emitLock.withLock { finished in
+                    guard !finished, !cancellation.isCancelled else { return }
+                    if let snap = targetIndex.folderSnapshot(for: normPath),
+                       !snap.entries.isEmpty || !snap.largeFiles.isEmpty {
+                        onProgress(snap)
+                    }
+                }
+            }
+        } else {
+            progressHandler = nil
+        }
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -168,16 +196,9 @@ final class AnalyzeService: @unchecked Sendable {
                         into: targetIndex,
                         maxTreeDepth: Self.maxTreeDepth,
                         cancellation: cancellation,
-                        progressIntervalMs: Self.progressIntervalMs
-                    ) {
-                        emitLock.withLock { finished in
-                            guard !finished, !cancellation.isCancelled else { return }
-                            if let snap = targetIndex.folderSnapshot(for: normPath),
-                               !snap.entries.isEmpty || !snap.largeFiles.isEmpty {
-                                onProgress(snap)
-                            }
-                        }
-                    }
+                        progressIntervalMs: Self.progressIntervalMs,
+                        onProgress: progressHandler
+                    )
                     emitLock.withLock { $0 = true }
                     continuation.resume()
                 }
@@ -188,9 +209,9 @@ final class AnalyzeService: @unchecked Sendable {
 
         let wasCancelled = cancellation.isCancelled || Task.isCancelled
         stateLock.withLock { state in
-            if state.activeScanID == scanID {
-                state.activeCancellation = nil
-                state.activeIndex = nil
+            if state.folderScanID == scanID {
+                state.folderCancellation = nil
+                state.activeFolderIndex = nil
                 if !wasCancelled {
                     state.folderIndexes[normPath] = targetIndex
                     state.folderIndexOrder.removeAll { $0 == normPath }
@@ -204,21 +225,33 @@ final class AnalyzeService: @unchecked Sendable {
         }
 
         return targetIndex.folderSnapshot(for: normPath)
+            ?? partialFromWholeDisk
             ?? DiskFolderViewSnapshot(entries: [], largeFiles: [], totalSize: 0)
     }
 
     func cancelActiveScan() {
         stateLock.withLock { state in
-            state.activeCancellation?.cancel()
-            state.activeCancellation = nil
-            state.activeIndex = nil
+            state.wholeDiskCancellation?.cancel()
+            state.wholeDiskCancellation = nil
+            state.activeWholeDiskIndex = nil
+            state.folderCancellation?.cancel()
+            state.folderCancellation = nil
+            state.activeFolderIndex = nil
+        }
+    }
+
+    func cancelFolderScan() {
+        stateLock.withLock { state in
+            state.folderCancellation?.cancel()
+            state.folderCancellation = nil
+            state.activeFolderIndex = nil
         }
     }
 
     /// Releases heavy in-memory DiskTreeIndex graphs while keeping lightweight UI arrays intact.
     func releaseCachedTrees() {
         stateLock.withLock { state in
-            guard state.activeCancellation == nil else { return }
+            guard state.wholeDiskCancellation == nil && state.folderCancellation == nil else { return }
             state.treeIndex = DiskTreeIndex(maxTreeDepth: Self.maxTreeDepth)
             state.folderIndexes.removeAll(keepingCapacity: false)
             state.folderIndexOrder.removeAll(keepingCapacity: false)
@@ -231,8 +264,11 @@ final class AnalyzeService: @unchecked Sendable {
         let indexes: [DiskTreeIndex] = stateLock.withLock { state in
             var list: [DiskTreeIndex] = [state.treeIndex]
             list.append(contentsOf: state.folderIndexes.values)
-            if let active = state.activeIndex {
-                list.append(active)
+            if let activeWhole = state.activeWholeDiskIndex {
+                list.append(activeWhole)
+            }
+            if let activeFolder = state.activeFolderIndex {
+                list.append(activeFolder)
             }
             return list
         }
@@ -245,19 +281,7 @@ final class AnalyzeService: @unchecked Sendable {
 
     /// Instant (<1 ms) synchronous lookup for Whole Disk when a full scan already completed.
     func cachedWholeDiskSnapshot() -> DiskWholeOverviewSnapshot? {
-        let fm = FileManager.default
-        let home = DiskTreeIndex.normalize(fm.homeDirectoryForCurrentUser.path)
-        let hasHomebrew = fm.fileExists(atPath: "/opt/homebrew")
-        let extraRoots: [(label: String, path: String)] = hasHomebrew
-            ? [
-                ("Library", "/Library"),
-                ("Applications", "/Applications"),
-                ("opt/homebrew", "/opt/homebrew")
-            ]
-            : [
-                ("Library", "/Library"),
-                ("Applications", "/Applications")
-            ]
+        let (home, _, extraRoots) = wholeDiskScanConfig()
         let cachedIndex: DiskTreeIndex? = stateLock.withLock {
             $0.wholeDiskScanned ? $0.treeIndex : nil
         }
@@ -268,6 +292,13 @@ final class AnalyzeService: @unchecked Sendable {
         )
     }
 
+    private func partialFolderSnapshotFromWholeDisk(for normPath: String) -> DiskFolderViewSnapshot? {
+        let mainTree: DiskTreeIndex? = stateLock.withLock { state in
+            state.wholeDiskScanned && state.activeWholeDiskIndex == nil ? state.treeIndex : nil
+        }
+        return mainTree?.folderSnapshot(for: normPath)
+    }
+
     func cachedFolderSnapshot(for path: String) -> DiskFolderViewSnapshot? {
         let normPath = DiskTreeIndex.normalize(path)
         let (exactKey, exactFolder, enclosingFolders, mainTree) = stateLock.withLock { state -> (String?, DiskTreeIndex?, [(String, DiskTreeIndex)], DiskTreeIndex?) in
@@ -276,7 +307,7 @@ final class AnalyzeService: @unchecked Sendable {
                 .filter { $0.key != normPath && normPath.hasPrefix($0.key == "/" ? "/" : $0.key + "/") }
                 .sorted { $0.key.count > $1.key.count }
                 .map { ($0.key, $0.value) }
-            let main = state.wholeDiskScanned ? state.treeIndex : nil
+            let main = (state.wholeDiskScanned && state.activeWholeDiskIndex == nil) ? state.treeIndex : nil
             return (exact != nil ? normPath : nil, exact, enclosing, main)
         }
 
@@ -292,7 +323,7 @@ final class AnalyzeService: @unchecked Sendable {
             return snap
         }
         for (key, index) in enclosingFolders {
-            if let snap = index.folderSnapshot(for: normPath) {
+            if let snap = index.folderSnapshot(for: normPath), snap.isLargeFilesComplete {
                 stateLock.withLock { state in
                     if state.folderIndexes[key] != nil {
                         state.folderIndexOrder.removeAll { $0 == key }
@@ -302,7 +333,7 @@ final class AnalyzeService: @unchecked Sendable {
                 return snap
             }
         }
-        if let mainTree, let snap = mainTree.folderSnapshot(for: normPath) {
+        if let mainTree, let snap = mainTree.folderSnapshot(for: normPath), snap.isLargeFilesComplete {
             return snap
         }
         return nil

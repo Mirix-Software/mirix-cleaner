@@ -14,15 +14,41 @@ struct MenuBarPopoverView: View {
     private let cardBorderWidth: CGFloat = 0.75
 
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            popoverContent
+                .fixedSize(horizontal: false, vertical: true)
+
+            ScrollView(.vertical) {
+                popoverContent
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(width: 340)
+        .background(
+            LinearGradient(
+                stops: [
+                    .init(color: Color(hex: 0x403210), location: 0.00),
+                    .init(color: Color(hex: 0x352B16), location: 0.30),
+                    .init(color: Color(hex: 0x29231A), location: 0.55),
+                    .init(color: Color(hex: 0x1D191B), location: 0.82),
+                    .init(color: Color(hex: 0x16151B), location: 1.00)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
+    }
+
+    private var popoverContent: some View {
         let s = state.statusSnapshot
         let score = s?.healthScore ?? 94
-        let label = score >= 90 ? "Excellent" : (score >= 75 ? "Good" : "Fair")
+        let label = score >= 85 ? "Excellent" : (score >= 65 ? "Good" : (score >= 45 ? "Fair" : "Needs Attention"))
         let chip = (s?.hardware?.cpuModel ?? "Apple Silicon").replacingOccurrences(of: "Apple ", with: "")
         let ram = (s?.hardware?.totalRAM ?? "36 GB").replacingOccurrences(of: ".0 ", with: " ")
         let osFull = s?.hardware?.osVersion ?? "macOS"
         let uptimeText = formatLongUptime(seconds: s?.uptimeSeconds, fallback: s?.uptime ?? "—")
 
-        VStack(alignment: .leading, spacing: 8.5) {
+        return VStack(alignment: .leading, spacing: 8.5) {
             // Top Health Header (exact vertical lock: 94 cap at y=22.5..41.5, pills at y=59..66, Row 1 at y=79.5)
             VStack(alignment: .leading, spacing: 8.5) {
                 HStack(alignment: .center, spacing: 8) {
@@ -118,19 +144,6 @@ struct MenuBarPopoverView: View {
         .padding(.top, 16.5)
         .padding(.bottom, 5)
         .frame(width: 340)
-        .background(
-            LinearGradient(
-                stops: [
-                    .init(color: Color(hex: 0x403210), location: 0.00),
-                    .init(color: Color(hex: 0x352B16), location: 0.30),
-                    .init(color: Color(hex: 0x29231A), location: 0.55),
-                    .init(color: Color(hex: 0x1D191B), location: 0.82),
-                    .init(color: Color(hex: 0x16151B), location: 1.00)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
     }
 
     // MARK: - 2x3 Cards
@@ -311,6 +324,23 @@ struct MenuBarPopoverView: View {
         let free = max(0, total - used)
         let pct = Int((disk?.usedPercent ?? (total > 0 ? Double(used) / Double(total) * 100 : 0)).rounded())
         let freeParts = ByteFormatter.formatShort(free).split(separator: " ")
+        let isCleaningActive: Bool = {
+            if case .cleaning = state.cleanPhase { return true }
+            return false
+        }()
+        let trashAction: MetricPopoverAction? = (state.statusSnapshot?.trashSize ?? 0) > 0 || state.isEmptyingTrash
+            ? MetricPopoverAction(
+                title: "Empty Trash",
+                busyTitle: state.isEmptyingTrash ? "Emptying Trash..." : "Cleaning in progress...",
+                icon: "trash",
+                isDestructive: true,
+                isBusy: state.isEmptyingTrash || isCleaningActive,
+                confirmationTitle: "Empty Trash?",
+                confirmLabel: "Empty"
+            ) {
+                Task { await state.emptyTrashNow() }
+            }
+            : nil
 
         return BentoCard(fill: cardFill, border: cardBorder, cornerRadius: 11, padding: 0, borderWidth: cardBorderWidth) {
             VStack(alignment: .leading, spacing: 0) {
@@ -326,7 +356,7 @@ struct MenuBarPopoverView: View {
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     Spacer(minLength: 2)
-                    ClickableBadgePill(text: ByteFormatter.formatShort(total), rows: state.diskPopoverRows(), compact: true)
+                    ClickableBadgePill(text: ByteFormatter.formatShort(total), rows: state.diskPopoverRows(), compact: true, action: trashAction)
                 }
 
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -527,41 +557,53 @@ struct MenuBarPopoverView: View {
     private var miniBatteryCard: some View {
         let bat = state.statusSnapshot?.batteries?.first
         let smart = state.batteryTelemetry
+        let hasInternalBattery = smart.hasInternalBattery || !(state.statusSnapshot?.batteries?.isEmpty ?? true)
         let pct = Int((smart.currentPercent > 0 ? smart.currentPercent : (bat?.percent ?? 100)).rounded())
         let cycles = smart.cycleCount > 0 ? smart.cycleCount : (bat?.cycleCount ?? 0)
         let cap = bat?.capacity ?? (smart.designCapacityMAh > 0 ? Int((Double(smart.fullChargeCapacityMAh) / Double(smart.designCapacityMAh) * 100.0).rounded()) : 100)
         let ratedWatts = state.adapterWatts > 0 ? state.adapterWatts : smart.adapterRatedWatts
-        let statusLine = state.isPluggedIn
+        let isPlugged = hasInternalBattery ? state.isPluggedIn : true
+        let statusLine = isPlugged
             ? (smart.isCharging ? "Charging" : ((smart.fullyCharged || pct >= 100) ? "Charged" : "Not Charging"))
             : "On Battery"
         let macStatusLabel = smart.isCharging
             ? "Charging"
-            : (state.isPluggedIn ? ((smart.fullyCharged || pct >= 100) ? "Charged" : "Not Charging") : "On Battery")
+            : (isPlugged ? ((smart.fullyCharged || pct >= 100) ? "Charged" : "Not Charging") : "On Battery")
 
         return BentoCard(fill: cardFill, border: cardBorder, cornerRadius: 11, padding: 0, borderWidth: cardBorderWidth) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 6) {
-                    Image(systemName: "battery.100")
+                    Image(systemName: hasInternalBattery ? "battery.100" : "powerplug")
                         .font(.system(size: 11))
                         .foregroundStyle(Color(hex: 0x5BC489))
-                    Text("Battery")
+                    Text(hasInternalBattery ? "Battery" : "Power")
                         .font(.system(size: 10.8, weight: .medium))
                         .foregroundStyle(Color.white.opacity(0.82))
-                    Text("\(cycles) cycles")
-                        .font(.system(size: 10.8))
-                        .foregroundStyle(Color.white.opacity(0.58))
+                    if hasInternalBattery {
+                        Text("\(cycles) cycles")
+                            .font(.system(size: 10.8))
+                            .foregroundStyle(Color.white.opacity(0.58))
+                    }
                     Spacer()
-                    ClickableBadgePill(text: "\(cap)% Health", rows: state.batteryPopoverRows(), compact: true)
+                    if hasInternalBattery {
+                        ClickableBadgePill(text: "\(cap)% Health", rows: state.batteryPopoverRows(), compact: true)
+                    }
                 }
 
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("\(pct)%")
-                                .font(.system(size: 21.5, weight: .bold))
-                                .monospacedDigit()
-                                .foregroundStyle(Color.white)
-                            if state.isPluggedIn && ratedWatts > 0 {
+                            if hasInternalBattery {
+                                Text("\(pct)%")
+                                    .font(.system(size: 21.5, weight: .bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.white)
+                            } else {
+                                Text("AC Power")
+                                    .font(.system(size: 19, weight: .bold))
+                                    .foregroundStyle(Color.white)
+                            }
+                            if isPlugged && ratedWatts > 0 {
                                 HStack(spacing: 2) {
                                     Image(systemName: "bolt.fill")
                                         .font(.system(size: 9.5))
@@ -573,25 +615,29 @@ struct MenuBarPopoverView: View {
                             }
                         }
                         Spacer(minLength: 4)
-                        Text(statusLine)
+                        Text(hasInternalBattery ? statusLine : "Connected to AC power")
                             .font(.system(size: 10.8))
                             .foregroundStyle(Color.white.opacity(0.62))
                     }
 
                     Spacer()
 
-                    HStack(spacing: 7) {
-                        miniDeviceRing(symbol: "laptopcomputer", fraction: Double(pct) / 100.0, showBolt: smart.isCharging, tip: "MacBook · \(pct)% · \(macStatusLabel)")
-                        ForEach(state.batteryAccessories) { acc in
-                            miniDeviceRing(
-                                symbol: acc.symbol,
-                                fraction: Double(acc.percent) / 100.0,
-                                showBolt: acc.isCharging,
-                                tip: "\(acc.name) · \(acc.percent)%\(acc.isCharging ? " · Charging" : "")"
-                            )
+                    if hasInternalBattery || !state.batteryAccessories.isEmpty {
+                        HStack(spacing: 7) {
+                            if hasInternalBattery {
+                                miniDeviceRing(symbol: "laptopcomputer", fraction: Double(pct) / 100.0, showBolt: smart.isCharging, tip: "MacBook · \(pct)% · \(macStatusLabel)")
+                            }
+                            ForEach(state.batteryAccessories) { acc in
+                                miniDeviceRing(
+                                    symbol: acc.symbol,
+                                    fraction: Double(acc.percent) / 100.0,
+                                    showBolt: acc.isCharging,
+                                    tip: "\(acc.name) · \(acc.percent)%\(acc.isCharging ? " · Charging" : "")"
+                                )
+                            }
                         }
+                        .offset(y: -7)
                     }
-                    .offset(y: -7)
                 }
                 .padding(.top, 8)
             }
