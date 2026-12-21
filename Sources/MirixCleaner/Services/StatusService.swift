@@ -5,6 +5,7 @@ import CoreAudio
 import CoreWLAN
 import IOKit
 import IOKit.ps
+import SystemConfiguration
 import Darwin
 
 @_silgen_name("IOPSCopyPowerSourcesByType")
@@ -415,7 +416,7 @@ final class StatusService: @unchecked Sendable {
             )
 
             let diskTotals = StatusService.readDiskIOTotals()
-            let net = StatusService.readLiveNetworkCounters()
+            let net = StatusService.readLiveNetworkSnapshot()
             let proxy = StatusService.readSystemProxy()
             let smart = StatusService.readSmartBatteryTelemetry()
             let smc = NativeSMCReader.shared.readSnapshot()
@@ -568,7 +569,7 @@ final class StatusService: @unchecked Sendable {
                 trashSize: trashSize,
                 diskIO: DiskIOInfo(readRate: diskReadRate, writeRate: diskWriteRate),
                 network: [NetworkInfo(
-                    name: "en0",
+                    name: net.primaryInterface,
                     rxRateMBs: netRxRate,
                     txRateMBs: netTxRate,
                     ip: net.ipv4 != "—" ? net.ipv4 : nil
@@ -1697,17 +1698,115 @@ final class StatusService: @unchecked Sendable {
         return out
     }
 
-    /// Reads raw cumulative en0 RX/TX bytes, local IPv4, and active VPN utun interface via getifaddrs (<0.1ms).
-    static func readLiveNetworkCounters() -> (rxBytes: UInt64, txBytes: UInt64, ipv4: String, vpnActive: Bool) {
-        var ifaddr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else {
-            return (0, 0, "—", false)
+    private static let excludedInterfacePrefixes = [
+        "lo", "utun", "awdl", "llw", "bridge", "anpi", "ap",
+        "stf", "gif", "ipsec", "vmnet", "vmenet", "feth", "pktap"
+    ]
+
+    private static func isExcludedInterface(_ name: String) -> Bool {
+        excludedInterfacePrefixes.contains { name.hasPrefix($0) }
+    }
+
+    private static func readPrimaryIPv4Interface() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "com.mirix.cleaner.network" as CFString, nil, nil),
+              let prop = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString),
+              let dict = prop as? [String: Any],
+              let iface = dict["PrimaryInterface"] as? String,
+              !iface.isEmpty else {
+            return nil
         }
-        defer { freeifaddrs(ifaddr) }
+        return iface
+    }
+
+    private static func isUsableIPv4(_ ip: String) -> Bool {
+        !ip.isEmpty && !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.")
+    }
+
+    /// Sums true 64-bit RX/TX byte counters across active physical interfaces via NET_RT_IFLIST2.
+    private static func readAggregateNetworkBytes() -> (rxBytes: UInt64, txBytes: UInt64) {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var buffer: [UInt8] = []
+        var actualLen = 0
+
+        for _ in 0..<3 {
+            var needed: size_t = 0
+            guard sysctl(&mib, u_int(mib.count), nil, &needed, nil, 0) == 0, needed > 0 else {
+                return (0, 0)
+            }
+            buffer = [UInt8](repeating: 0, count: needed + 4096)
+            var size = buffer.count
+            let rc = buffer.withUnsafeMutableBytes { raw -> Int32 in
+                sysctl(&mib, u_int(mib.count), raw.baseAddress, &size, nil, 0)
+            }
+            if rc == 0 {
+                actualLen = size
+                break
+            }
+            if errno != ENOMEM {
+                return (0, 0)
+            }
+        }
+        guard actualLen > 0 else { return (0, 0) }
 
         var rx: UInt64 = 0
         var tx: UInt64 = 0
-        var ipv4 = "—"
+        let msgHdrSize = MemoryLayout<if_msghdr>.size
+        let msgHdr2Size = MemoryLayout<if_msghdr2>.size
+        let sdlDataOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data) ?? 8
+        let sdlFamilyOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_family) ?? 1
+        let sdlNlenOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_nlen) ?? 5
+
+        buffer.withUnsafeBytes { raw in
+            var offset = 0
+            while offset + msgHdrSize <= actualLen {
+                let hdr = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
+                let msgLen = Int(hdr.ifm_msglen)
+                guard msgLen > 0, offset + msgLen <= actualLen else { break }
+                defer { offset += msgLen }
+
+                guard Int32(hdr.ifm_type) == RTM_IFINFO2, msgLen >= msgHdr2Size else { continue }
+                let ifm2 = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+                let flags = ifm2.ifm_flags
+                let isUpRunning = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+                let isLoopback = (flags & IFF_LOOPBACK) != 0
+                guard isUpRunning, !isLoopback else { continue }
+
+                guard (ifm2.ifm_addrs & RTA_IFP) != 0 else { continue }
+                let sdlOffset = offset + msgHdr2Size
+                guard sdlOffset + sdlDataOffset <= offset + msgLen else { continue }
+                guard raw[sdlOffset + sdlFamilyOffset] == UInt8(AF_LINK) else { continue }
+                let nameLen = Int(raw[sdlOffset + sdlNlenOffset])
+                let nameOffset = sdlOffset + sdlDataOffset
+                guard nameLen > 0, nameOffset + nameLen <= offset + msgLen else { continue }
+
+                let nameSlice = raw[nameOffset..<(nameOffset + nameLen)]
+                guard let name = String(bytes: nameSlice, encoding: .utf8),
+                      !isExcludedInterface(name) else { continue }
+
+                rx &+= UInt64(ifm2.ifm_data.ifi_ibytes)
+                tx &+= UInt64(ifm2.ifm_data.ifi_obytes)
+            }
+        }
+        return (rx, tx)
+    }
+
+    /// Reads cumulative 64-bit RX/TX bytes across active physical interfaces, primary IPv4/interface, and VPN state.
+    static func readLiveNetworkSnapshot() -> (rxBytes: UInt64, txBytes: UInt64, ipv4: String, primaryInterface: String, vpnActive: Bool) {
+        let totals = readAggregateNetworkBytes()
+        let storePrimary = readPrimaryIPv4Interface()
+
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else {
+            return (totals.rxBytes, totals.txBytes, "—", storePrimary ?? "—", false)
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var primaryPhysicalIP: String?
+        var primaryPhysicalIface: String?
+        var primaryVirtualIP: String?
+        var primaryVirtualIface: String?
+        var fallbackInterface: String?
+        var fallbackIP: String?
         var vpnActive = false
 
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
@@ -1715,35 +1814,66 @@ final class StatusService: @unchecked Sendable {
             let iface = cur.pointee
             let name = String(cString: iface.ifa_name)
             let flags = Int32(iface.ifa_flags)
-            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+            let isUpRunning = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
 
-            if let addr = iface.ifa_addr {
-                let family = addr.pointee.sa_family
-                if family == UInt8(AF_LINK), name == "en0", let data = iface.ifa_data {
-                    let ifData = data.assumingMemoryBound(to: if_data.self).pointee
-                    rx = UInt64(ifData.ifi_ibytes)
-                    tx = UInt64(ifData.ifi_obytes)
-                } else if family == UInt8(AF_INET) {
-                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                        let ip = String(cString: host)
-                        if name == "en0" {
-                            ipv4 = ip
-                        } else if name.hasPrefix("utun"), isUp, !ip.hasPrefix("127."), !ip.hasPrefix("169.254.") {
-                            vpnActive = true
+            if let addr = iface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: host)
+                    if let storePrimary, name == storePrimary, isUpRunning, !isLoopback, isUsableIPv4(ip) {
+                        if !isExcludedInterface(name) {
+                            primaryPhysicalIP = ip
+                            primaryPhysicalIface = name
+                        } else {
+                            primaryVirtualIP = ip
+                            primaryVirtualIface = name
                         }
+                    } else if fallbackIP == nil,
+                              name.hasPrefix("en"),
+                              !isExcludedInterface(name),
+                              isUpRunning,
+                              !isLoopback,
+                              isUsableIPv4(ip) {
+                        fallbackInterface = name
+                        fallbackIP = ip
+                    }
+                    if name.hasPrefix("utun"), isUpRunning, isUsableIPv4(ip) {
+                        vpnActive = true
                     }
                 }
             }
             ptr = iface.ifa_next
         }
-        return (rx, tx, ipv4, vpnActive)
+
+        let resolvedIP: String
+        let resolvedInterface: String
+        if let ip = primaryPhysicalIP, let iface = primaryPhysicalIface {
+            resolvedIP = ip
+            resolvedInterface = iface
+        } else if let ip = fallbackIP, let iface = fallbackInterface {
+            resolvedIP = ip
+            resolvedInterface = iface
+        } else if let ip = primaryVirtualIP, let iface = primaryVirtualIface {
+            resolvedIP = ip
+            resolvedInterface = iface
+        } else {
+            resolvedIP = "—"
+            resolvedInterface = storePrimary ?? "—"
+        }
+        return (totals.rxBytes, totals.txBytes, resolvedIP, resolvedInterface, vpnActive)
+    }
+
+    /// Reads raw cumulative 64-bit RX/TX bytes across active physical interfaces, primary IPv4, and VPN state.
+    static func readLiveNetworkCounters() -> (rxBytes: UInt64, txBytes: UInt64, ipv4: String, vpnActive: Bool) {
+        let s = readLiveNetworkSnapshot()
+        return (s.rxBytes, s.txBytes, s.ipv4, s.vpnActive)
     }
 
     /// Reads live Wi-Fi RSSI, PHY standard (Wi-Fi 6), frequency band (5 GHz), and link Mbps via CoreWLAN.
     static func readCoreWLANDetails(existing: WiFiDetails, ipv4: String, vpnActive: Bool, proxy: ProxyInfo?) -> WiFiDetails {
         var d = existing
-        if ipv4 != "—" { d.ipv4 = ipv4 }
+        d.ipv4 = ipv4
         d.vpnActive = vpnActive
         if let p = proxy, p.enabled == true {
             d.proxy = [p.type, p.host].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
@@ -1751,33 +1881,50 @@ final class StatusService: @unchecked Sendable {
             d.proxy = "Direct"
         }
 
-        if let iface = CWWiFiClient.shared().interface() {
-            let rssi = iface.rssiValue()
-            if rssi < 0 { d.rssi = rssi }
-            let rate = iface.transmitRate()
-            if rate > 0 { d.txRateMbps = Int(rate.rounded()) }
+        guard let iface = CWWiFiClient.shared().interface() else {
+            d.rssi = 0
+            d.txRateMbps = 0
+            d.phyMode = ""
+            d.band = ""
+            return d
+        }
 
-            switch iface.activePHYMode() {
-            case .mode11ax: d.phyMode = "Wi-Fi 6"
-            case .mode11ac: d.phyMode = "Wi-Fi 5"
-            case .mode11n: d.phyMode = "Wi-Fi 4"
-            case .mode11g, .mode11a, .mode11b: d.phyMode = "Wi-Fi"
-            default:
-                if #available(macOS 15.0, *), iface.activePHYMode().rawValue >= 6 {
-                    d.phyMode = "Wi-Fi 7"
-                } else {
-                    d.phyMode = "Wi-Fi"
-                }
-            }
+        let rssi = iface.rssiValue()
+        let phyMode = iface.activePHYMode()
+        if !iface.powerOn() || rssi >= 0 || phyMode == .modeNone {
+            d.rssi = 0
+            d.txRateMbps = 0
+            d.phyMode = ""
+            d.band = ""
+            return d
+        }
 
-            if let ch = iface.wlanChannel() {
-                switch ch.channelBand {
-                case .band6GHz: d.band = "6 GHz"
-                case .band5GHz: d.band = "5 GHz"
-                case .band2GHz: d.band = "2.4 GHz"
-                default: break
-                }
+        d.rssi = rssi
+        let rate = iface.transmitRate()
+        d.txRateMbps = rate > 0 ? Int(rate.rounded()) : 0
+
+        switch phyMode {
+        case .mode11ax: d.phyMode = "Wi-Fi 6"
+        case .mode11ac: d.phyMode = "Wi-Fi 5"
+        case .mode11n: d.phyMode = "Wi-Fi 4"
+        case .mode11g, .mode11a, .mode11b: d.phyMode = "Wi-Fi"
+        default:
+            if #available(macOS 15.0, *), phyMode.rawValue >= 6 {
+                d.phyMode = "Wi-Fi 7"
+            } else {
+                d.phyMode = "Wi-Fi"
             }
+        }
+
+        if let ch = iface.wlanChannel() {
+            switch ch.channelBand {
+            case .band6GHz: d.band = "6 GHz"
+            case .band5GHz: d.band = "5 GHz"
+            case .band2GHz: d.band = "2.4 GHz"
+            default: d.band = ""
+            }
+        } else {
+            d.band = ""
         }
         return d
     }
@@ -2247,7 +2394,7 @@ final class StatusService: @unchecked Sendable {
     static func fetchNetworkProcesses(
         previousTotals: [String: (bin: Double, bout: Double)],
         dtSeconds: Double
-    ) async -> (items: [NetProcessTraffic], totals: [String: (bin: Double, bout: Double)]) {
+    ) async -> (items: [NetProcessTraffic], totals: [String: (bin: Double, bout: Double)])? {
         let runningApps = await captureRunningAppMetadata().names
 
         let res = await ShellRunner.run(
@@ -2255,7 +2402,7 @@ final class StatusService: @unchecked Sendable {
             arguments: ["-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"],
             timeoutSeconds: 3
         )
-        guard res.exitCode == 0 else { return ([], previousTotals) }
+        guard res.exitCode == 0 else { return nil }
 
         var curTotals: [String: (pid: Int, bin: Double, bout: Double)] = [:]
         for line in res.stdout.components(separatedBy: .newlines) {

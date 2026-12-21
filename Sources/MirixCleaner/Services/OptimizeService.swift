@@ -169,7 +169,7 @@ final class OptimizeService: @unchecked Sendable {
                 id: "quarantine_cleanup",
                 actionKey: "quarantine_cleanup",
                 title: "Download Quarantine Log",
-                subtitle: "Clear old Gatekeeper download history entries",
+                subtitle: "Clear Gatekeeper download history older than 30 days",
                 iconName: "arrow.down.circle",
                 requiresAdmin: false
             ),
@@ -903,12 +903,20 @@ final class OptimizeService: @unchecked Sendable {
             return PreflightOutcome(.skipped("Skipped (DNS probe timed out)"))
         }
 
-        if dryRun {
-            return PreflightOutcome(.succeeded("Would reset routing table & ARP cache"))
+        if !routeHealthy {
+            if dryRun {
+                return PreflightOutcome(.succeeded("Would reset routing table & ARP cache"))
+            }
+            let cmd = "rc=0; /sbin/route -n flush || rc=$?; /usr/sbin/arp -a -d || rc=$?; (exit $rc)"
+            return PreflightOutcome(.pending, command: cmd, successDetail: "Reset routing table & ARP cache")
         }
 
-        let cmd = "rc=0; /sbin/route -n flush || rc=$?; /usr/sbin/arp -a -d || rc=$?; (exit $rc)"
-        return PreflightOutcome(.pending, command: cmd, successDetail: "Reset routing table & ARP cache")
+        if dryRun {
+            return PreflightOutcome(.succeeded("Would clear ARP cache (routing healthy)"))
+        }
+
+        let cmd = "/usr/sbin/arp -a -d"
+        return PreflightOutcome(.pending, command: cmd, successDetail: "Cleared ARP cache (routing healthy)")
     }
 
     // 9. disk_permissions_repair (ROOT)
@@ -1263,9 +1271,10 @@ final class OptimizeService: @unchecked Sendable {
             return .skipped("Quarantine database unreadable")
         }
 
+        let prunePredicate = "LSQuarantineTimeStamp < (strftime('%s','now','-30 days') - 978307200)"
         let countRes = await ShellRunner.run(
             executable: "/usr/bin/sqlite3",
-            arguments: ["-readonly", "-batch", "-cmd", ".timeout 3000", dbPath, "SELECT COUNT(*) FROM LSQuarantineEvent;"],
+            arguments: ["-readonly", "-batch", "-cmd", ".timeout 3000", dbPath, "SELECT COUNT(*) FROM LSQuarantineEvent WHERE \(prunePredicate);"],
             timeoutSeconds: 10
         )
         if countRes.exitCode != 0 {
@@ -1276,19 +1285,19 @@ final class OptimizeService: @unchecked Sendable {
 
         let count = Int(countRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         if count == 0 {
-            return .succeeded("Quarantine log already empty")
+            return .succeeded("No quarantine entries older than 30 days")
         }
         if dryRun {
-            return .succeeded("Would clear \(count) quarantine record(s)")
+            return .succeeded("Would clear \(count) old quarantine record(s)")
         }
 
         let delRes = await ShellRunner.run(
             executable: "/usr/bin/sqlite3",
-            arguments: ["-batch", "-cmd", ".timeout 5000", dbPath, "DELETE FROM LSQuarantineEvent; VACUUM;"],
+            arguments: ["-batch", "-cmd", ".timeout 5000", dbPath, "DELETE FROM LSQuarantineEvent WHERE \(prunePredicate); VACUUM;"],
             timeoutSeconds: 15
         )
         if delRes.exitCode == 0 {
-            return .succeeded("Cleared \(count) quarantine record(s)")
+            return .succeeded("Cleared \(count) old quarantine record(s)")
         }
         if isSQLitePermissionError(delRes.stderr) {
             return .skipped("Skipped (permission required)")
@@ -1465,21 +1474,8 @@ final class OptimizeService: @unchecked Sendable {
         let res = await ShellRunner.run(
             executable: "/usr/bin/osascript",
             arguments: ["-e", script],
-            timeoutSeconds: 120
+            timeoutSeconds: 240
         )
-
-        if res.exitCode != 0 {
-            let isCancelled = res.stderr.contains("-128")
-                || res.stderr.localizedCaseInsensitiveContains("user canceled")
-                || res.stderr.localizedCaseInsensitiveContains("cancelled")
-                || res.stderr.localizedCaseInsensitiveContains("canceled")
-            for action in actions {
-                outcomes[action.actionKey] = isCancelled
-                    ? .skipped("Admin authorization cancelled")
-                    : .failed("Administrator command failed")
-            }
-            return outcomes
-        }
 
         var returnCodes: [String: Int] = [:]
         for line in res.stdout.components(separatedBy: CharacterSet(charactersIn: "\r\n")) {
@@ -1491,13 +1487,29 @@ final class OptimizeService: @unchecked Sendable {
             }
         }
 
+        let isCancelled = res.stderr.contains("-128")
+            || res.stderr.localizedCaseInsensitiveContains("user canceled")
+            || res.stderr.localizedCaseInsensitiveContains("cancelled")
+            || res.stderr.localizedCaseInsensitiveContains("canceled")
+        let isTimedOut = !isCancelled && (
+            res.stderr.localizedCaseInsensitiveContains("timed out")
+                || res.stderr.localizedCaseInsensitiveContains("timeout")
+                || res.stderr.contains("-1712")
+        )
+
         for action in actions {
             if let rc = returnCodes[action.actionKey] {
                 outcomes[action.actionKey] = rc == 0
                     ? .succeeded(action.successDetail)
                     : .failed("Exit code \(rc)")
-            } else {
+            } else if res.exitCode == 0 {
                 outcomes[action.actionKey] = .failed("Did not complete")
+            } else if isCancelled {
+                outcomes[action.actionKey] = .skipped("Admin authorization cancelled")
+            } else if isTimedOut {
+                outcomes[action.actionKey] = .failed("Timed out, result unknown")
+            } else {
+                outcomes[action.actionKey] = .failed("Administrator command failed")
             }
         }
         return outcomes
