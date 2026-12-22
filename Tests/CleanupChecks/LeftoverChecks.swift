@@ -154,13 +154,13 @@ enum LeftoverChecks {
         // A service can have no app at all.
         let service = FixtureMac()
         service.program("/opt/acme/syncd")
-        for (name, program) in [("syncd", "/opt/acme/syncd"), ("gone", "/Applications/Gone.app/Contents/MacOS/gone")] {
-            service.job("/Library/LaunchDaemons/\(name).plist", ["Label": "com.\(name).agent", "ProgramArguments": [service.path(program)]])
+        for (label, program) in [("com.zorblax.mirror", "/opt/acme/syncd"), ("com.quibble.agent", "/Applications/Quibble.app/Contents/MacOS/agent")] {
+            service.job("/Library/LaunchDaemons/\(label).plist", ["Label": label, "ProgramArguments": [service.path(program)]])
         }
         service.data("syncd")
-        check("identifier of a service", service.index.owns(identifier: "com.syncd.agent"))
+        check("identifier of a service", service.index.owns(identifier: "com.zorblax.mirror"))
         check("data of a service", service.offered().isEmpty)
-        check("job of a removed app", !service.index.owns(identifier: "com.gone.agent"))
+        check("job of a removed app", !service.index.owns(identifier: "com.quibble.agent"))
 
         let java = FixtureMac()
         java.bundle("/Applications/DataGrip.app", id: "com.jetbrains.datagrip")

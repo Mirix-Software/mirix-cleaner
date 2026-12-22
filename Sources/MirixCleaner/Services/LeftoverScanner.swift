@@ -166,7 +166,7 @@ struct LeftoverScanner: Sendable {
         let limit = now.addingTimeInterval(-TimeInterval(days ?? staleDays) * 86_400)
         guard !index.isReferenced(path), !foldersInUse.contains(path),
               let change = DataAge.newestChange(atPath: path, stopAfter: limit), change <= limit,
-              index.lastLaunch(in: path) ?? change <= limit, !Self.isIrreplaceable(path) else { return nil }
+              index.lastLaunch(in: path).map({ $0 <= limit }) ?? true, !Self.isIrreplaceable(path) else { return nil }
         return change
     }
 
