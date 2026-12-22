@@ -91,7 +91,8 @@ enum CleanupChecks {
         mac.file("~/Library/Application Support/Zorbrowser/Default/Login Data")
         mac.file("~/Library/Application Support/Snarkfox/Profiles/a.default/key4.db")
         let rows = await scan(mac).first { $0.id == "app_leftovers" }?.items ?? []
-        func marked(_ note: String) -> Set<String> { Set(rows.filter { $0.detail.contains(note) }.map(\.name)) }
+        // The start of the line is visible in a window of any width.
+        func marked(_ note: String) -> Set<String> { Set(rows.filter { $0.detail.hasPrefix(note) }.map(\.name)) }
         check("cleanup: documents in a container are mentioned", marked("has documents") == ["Container · com.zorblax.notes"], "\(rows.map(\.detail))")
         check("cleanup: passwords are mentioned", rows.count == 4 && marked("may hold passwords") == ["Zorbrowser", "Snarkfox"], "\(rows.map(\.detail))")
     }

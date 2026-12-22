@@ -3209,13 +3209,16 @@ final class CleanService: @unchecked Sendable {
 
         /// Adds data of a removed app. Caches inside may already be listed in other categories, `deduplicateCategories`
         /// takes their size off.
-        func addLeftover(_ name: String, _ path: String, reason: LeftoverScanner.Reason = .notInstalled, note: String = "", lastChange: Date) {
+        func addLeftover(
+            _ name: String, _ path: String, reason: LeftoverScanner.Reason = .notInstalled, hasDocuments: Bool = false, lastChange: Date
+        ) {
             guard guardEngine.allowsPath(path, snapshot: snapshot, allowUnusedData: true) else { return }
-            let days = DataAge.days(since: lastChange, now: now)
-            let passwords = LeftoverScanner.mayHoldPasswords(path) ? ", may hold passwords" : ""
-            leftoverPending.append((
-                name, path, "\(reason.rawValue)\(note)\(passwords), untouched \(days) days · \(ShellRunner.displayPath(path))", lastChange
-            ))
+            // A narrow window cuts the middle of the line, so warnings go first.
+            let detail = [
+                LeftoverScanner.mayHoldPasswords(path) ? "may hold passwords" : nil, hasDocuments ? "has documents" : nil,
+                reason.rawValue, "untouched \(DataAge.days(since: lastChange, now: now)) days"
+            ].compactMap { $0 }.joined(separator: ", ")
+            leftoverPending.append((name, path, "\(detail) · \(ShellRunner.displayPath(path))", lastChange))
         }
 
         /// A quiet folder of a removed app in `Caches` or `Logs` is a leftover, everything else there is an ordinary cache.
@@ -3374,8 +3377,7 @@ final class CleanService: @unchecked Sendable {
                 guard let bundleID = resolvedID, isOrphanIdentifier(bundleID), let change = scanner.quietSince(full) else { continue }
                 // Sandboxed apps keep what the user made with them right here.
                 let documents = (try? fm.contentsOfDirectory(atPath: "\(full)/Data/Documents")) ?? []
-                let hasDocuments = documents.contains { !$0.hasPrefix(".") }
-                addLeftover("Container · \(bundleID)", full, note: hasDocuments ? ", has documents" : "", lastChange: change)
+                addLeftover("Container · \(bundleID)", full, hasDocuments: documents.contains { !$0.hasPrefix(".") }, lastChange: change)
             }
         }
 
