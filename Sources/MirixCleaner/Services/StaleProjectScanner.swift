@@ -94,7 +94,7 @@ struct StaleProjectScanner: Sendable {
         guard let homeDisk = Self.info(home)?.st_dev else { return [] }
         var builds: [Folder] = []
         var level = Self.list(home).folders
-            .filter { !$0.hasPrefix(".") && !Self.skippedInHome.contains($0) }
+            .filter { !$0.hasPrefix(".") && $0 != "node_modules" && !Self.skippedInHome.contains($0) }
             .map { Folder(path: "\(home)/\($0)", repository: nil, checkout: nil) }
         var depth = 1, visited = 0
         while !level.isEmpty, visited < 200_000 {
@@ -124,7 +124,9 @@ struct StaleProjectScanner: Sendable {
     /// Build folders right inside this one and the folders to look into next.
     private static func look(into folder: Folder, disk: dev_t) -> (builds: [Folder], folders: [Folder]) {
         // Another disk holds a copy or somebody else's projects, and listing a folder from the cloud downloads it.
-        guard let info = info(folder.path), info.st_dev == disk, info.st_flags & UInt32(SF_DATALESS) == 0 else { return ([], []) }
+        // Nobody builds in a read-only folder: Go keeps downloaded packages like this, and some of them come with a build.
+        guard let info = info(folder.path), info.st_dev == disk, info.st_flags & UInt32(SF_DATALESS) == 0,
+              access(folder.path, W_OK) == 0 else { return ([], []) }
         let content = list(folder.path)
         // A conda environment is installed software, although it looks like a project.
         guard !content.folders.contains("conda-meta") else { return ([], []) }

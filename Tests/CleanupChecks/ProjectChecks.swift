@@ -51,7 +51,15 @@ enum ProjectChecks {
             mac.file("~/\(folder)/node_modules/a/index.js")
         }
         mac.file("~/miniconda3/conda-meta/history")
+        // Packages that npm and Go downloaded, Go keeps them read-only.
+        mac.file("~/node_modules/tool/package.json")
+        mac.file("~/node_modules/tool/node_modules/a/index.js")
+        let module = "~/go/pkg/mod/github.com/acme/tool@v1.2.0/ide"
+        mac.file("\(module)/build.gradle")
+        mac.file("\(module)/build/lib.jar")
+        chmod(mac.path(module), 0o555)
         check("programs are not projects", mac.builds().isEmpty, "\(mac.builds())")
+        chmod(mac.path(module), 0o755)
     }
 
     private static func project(_ mac: FixtureMac, _ path: String = "~/code/app", daysAgo: Double = 60) {
