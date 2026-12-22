@@ -17,13 +17,16 @@ struct InstalledSoftwareIndex: Sendable {
         var pluginRoots: [String] = []
         /// Folders whose entries are named after installed packages.
         var packageRoots: [String] = []
+        /// Folders whose entries are named after installed games.
+        var gameRoots: [String] = []
         /// Folders with command line tools.
         var toolRoots: [String] = []
         /// Folders with components of macOS. Its own data folders are named after them.
         var systemRoots: [String] = []
         /// Folders with background jobs.
         var jobRoots: [String] = []
-        /// Shell profiles. Together with jobs, `schedule` and commands on PATH they can run something from any folder.
+        /// Shell profiles. Together with the files they load, jobs, `schedule` and commands on PATH they can run something
+        /// from any folder.
         var shellProfiles: [String] = []
         /// Text of the user's crontab.
         var schedule = ""
@@ -33,6 +36,8 @@ struct InstalledSoftwareIndex: Sendable {
     private var apps = Set<String>()
     private let home: String
     private(set) var bundleIDs = Set<String>()
+    /// `jetbrains` from `com.jetbrains.WebStorm`.
+    private var vendorNames = Set<String>()
     /// Data folder names of installed JetBrains IDEs, such as `WebStorm2024.3`.
     private(set) var ideDataFolders = Set<String>()
     private var names = Set<String>()
@@ -46,7 +51,7 @@ struct InstalledSoftwareIndex: Sendable {
     private var systemNames = Set<String>()
     /// Vendors of parts of macOS outside `com.apple`: open source such as `org.cups`, and Shortcuts, which Apple bought.
     private var systemVendors: Set<String> = ["is.workflow"]
-    /// Lowercased text with every path that jobs, shell profiles and commands on PATH mention.
+    /// Lowercased lines of jobs, shell profiles and commands on PATH that mention a path in home or in `/Library`.
     private var references = ""
 
     init(layout: Layout) {
@@ -64,31 +69,42 @@ struct InstalledSoftwareIndex: Sendable {
                 record(bundle: "\(root)/\(entry)", loose: true)
             }
         }
-        var mentioned = [layout.schedule]
-        for root in layout.packageRoots + layout.toolRoots {
+        for root in layout.gameRoots {
+            let games = Self.entries(of: root).map(Self.key)
+            names.formUnion(games)
+            appNames.formUnion(games)
+        }
+        var profiles = layout.shellProfiles.compactMap { Self.script($0, home: home) }
+        profiles += Set(profiles.flatMap(Self.paths)).compactMap { Self.script($0, home: home) }
+        var mentioned = profiles + [layout.schedule]
+        // Whatever the package manager is called, its tools are in a folder that a profile adds to PATH.
+        let ownRoots = Set(profiles.flatMap(Self.paths)).filter { !Self.isPartOfSystem($0) }
+        for (root, isOwn) in (layout.packageRoots + layout.toolRoots).map({ ($0, false) }) + ownRoots.map({ ($0, true) }) {
             for entry in Self.entries(of: root) {
                 let path = "\(root)/\(entry)"
                 // A broken link is what a removed app leaves behind.
-                guard let target = Self.realPath(path), !Self.isRemovedCask(target) else { continue }
+                guard let target = Self.realPath(path), !Self.isRemovedCask(target), !isOwn || Self.isProgram(target) else { continue }
                 toolNames.formUnion([Self.key(entry), Self.unversioned(entry)])
-                if target != path, target.hasPrefix(layout.home + "/") { mentioned.append(target) }
+                if target != path, target.hasPrefix(home + "/") || target.contains("/Library/Application Support/") { mentioned.append(target) }
             }
         }
-        names.formUnion(toolNames)
         for root in layout.jobRoots {
             for entry in Self.entries(of: root) where entry.hasSuffix(".plist") {
                 let job = Self.plist("\(root)/\(entry)") ?? [:]
-                mentioned += ["Program", "WorkingDirectory"].compactMap { job[$0] as? String }
-                mentioned += job["ProgramArguments"] as? [String] ?? []
+                let command = job["ProgramArguments"] as? [String] ?? []
+                mentioned += ["Program", "WorkingDirectory"].compactMap { job[$0] as? String } + command
+                // Some services have no app. The job of a removed app stays behind too, but its program is gone.
+                if let program = job["Program"] as? String ?? command.first, Self.realPath(program) != nil {
+                    record(identifier: job["Label"] as? String, loose: false)
+                    let path = program as NSString
+                    if !Self.isPartOfSystem(path.deletingLastPathComponent) { toolNames.insert(Self.key(path.lastPathComponent)) }
+                }
             }
         }
-        mentioned += layout.shellProfiles.compactMap { Self.contents($0).map { String(decoding: $0, as: UTF8.self) } }
-        references = mentioned.joined(separator: "\n")
-            .replacingOccurrences(of: "\\ ", with: " ")
-            .replacingOccurrences(
-                of: #"(~|\$HOME|\$\{HOME\})/"#, with: NSRegularExpression.escapedTemplate(for: layout.home + "/"), options: .regularExpression
-            )
-            .lowercased()
+        names.formUnion(toolNames)
+        references = Self.expandingHome(mentioned.joined(separator: "\n").replacingOccurrences(of: "\\ ", with: " "), home: home)
+            .lowercased().split(separator: "\n").filter { $0.contains("\(home.lowercased())/") || $0.contains("/library/") }.joined(separator: "\n")
+        vendorNames = Set(bundleIDs.compactMap { $0.split(separator: ".").dropFirst().first.map(String.init) })
         for root in layout.systemRoots {
             for entry in Self.entries(of: root) {
                 recordSystemComponent(entry)
@@ -137,7 +153,9 @@ struct InstalledSoftwareIndex: Sendable {
     /// When an app inside this folder was last launched. A launch does not change the app itself, so the date comes from
     /// Spotlight and from what the app keeps at home.
     func lastLaunch(in folder: String) -> Date? {
-        var found = apps.filter { $0.hasPrefix(folder + "/") }
+        guard Self.isFolder(folder) else { return nil }
+        let inside = folder + "/"
+        var found = apps.filter { $0.hasPrefix(inside) }
         Self.collectApps(in: folder, depth: 1, into: &found)
         return found.flatMap { app -> [Date] in
             let opened = MDItemCreate(kCFAllocatorDefault, app as CFString).flatMap { MDItemCopyAttribute($0, kMDItemLastUsedDate) as? Date }
@@ -161,20 +179,17 @@ struct InstalledSoftwareIndex: Sendable {
         }
         let children = lower + "."
         if bundleIDs.contains(parent) || bundleIDs.contains(where: { $0.hasPrefix(children) }) { return true }
+        let parts = Self.identifierParts(lower)
+        // Java apps keep settings under a name without a domain: `jetbrains.db.253`.
+        if let first = parts.first, lower.hasPrefix(first + "."), vendorNames.contains(first) { return true }
         // Tools have no identifier and an app may have changed its own, so the last part is compared with their names.
-        guard let last = lower.split(separator: ".").last.map(String.init), last.count >= 3, !Self.genericParts.contains(last) else { return false }
-        return toolNames.contains(Self.key(last)) || appNames.contains(Self.key(last))
+        // `com.vercel.cli` belongs to vercel, general words are not among the parts.
+        return parts.last.map { toolNames.contains($0) || appNames.contains($0) } ?? false
     }
 
     /// True for the exact name of an installed app.
     func isApp(_ name: String) -> Bool {
         appNames.contains(Self.key(name))
-    }
-
-    /// True for the exact name of something installed or of its vendor.
-    func hasName(_ name: String) -> Bool {
-        let key = Self.key(name)
-        return names.contains(key) || looseNames.contains(key)
     }
 
     // MARK: - Names
@@ -215,7 +230,7 @@ struct InstalledSoftwareIndex: Sendable {
     private static let genericParts: Set<String> = [
         "com", "org", "net", "app", "dev", "www", "mac", "macos", "osx", "ios", "xyz", "pro", "tech", "software", "company",
         "group", "cleaner", "desktop", "client", "helper", "agent", "service", "launcher", "installer", "updater", "shipit", "beta",
-        "nightly", "stable", "electron", "github", "gitlab", "sourceforge", "googlecode", "todesktop", "example"
+        "nightly", "stable", "electron", "browser", "cli", "github", "gitlab", "sourceforge", "googlecode", "todesktop", "example"
     ]
 
     /// Names too general to belong to one app.
@@ -274,14 +289,13 @@ struct InstalledSoftwareIndex: Sendable {
             bundleIDs.insert(name.lowercased())
         }
         let info = Self.plist("\(path)/Contents/Info.plist") ?? Self.plist("\(path)/Resources/Info.plist")
-        let id = info?["CFBundleIdentifier"] as? String
-        record(identifier: id, loose: loose && id?.lowercased().hasPrefix("com.apple.") != true)
+        record(identifier: info?["CFBundleIdentifier"] as? String, loose: loose)
     }
 
     private mutating func record(identifier: String?, loose: Bool) {
         guard let identifier, !identifier.isEmpty else { return }
         bundleIDs.insert(identifier.lowercased())
-        for part in Self.identifierParts(identifier) where loose {
+        for part in Self.identifierParts(identifier) where loose && !identifier.lowercased().hasPrefix("com.apple.") {
             if part.count >= 4 { looseNames.insert(part) } else { names.insert(part) }
         }
     }
@@ -377,6 +391,12 @@ struct InstalledSoftwareIndex: Sendable {
         return !apps.isEmpty && apps.allSatisfy { realPath($0) == nil }
     }
 
+    /// Tools of macOS own no apps: `com.example.mail` does not belong to `/usr/bin/mail`.
+    static func isPartOfSystem(_ folder: String) -> Bool {
+        ["/bin", "/sbin", "/usr/bin", "/usr/sbin"].contains(folder)
+            || ["/System/", "/Library/Apple/", "/var/run/com.apple."].contains(where: folder.hasPrefix)
+    }
+
     // MARK: - Files
 
     private static func entries(of dir: String) -> [String] {
@@ -389,6 +409,11 @@ struct InstalledSoftwareIndex: Sendable {
         return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
     }
 
+    private static func isProgram(_ path: String) -> Bool {
+        var st = stat()
+        return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && access(path, X_OK) == 0
+    }
+
     private static func realPath(_ path: String) -> String? {
         guard let resolved = realpath(path, nil) else { return nil }
         defer { free(resolved) }
@@ -398,6 +423,25 @@ struct InstalledSoftwareIndex: Sendable {
     private static func contents(_ path: String, limit: Int = 4_000_000) -> Data? {
         guard let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int, size > 0, size <= limit else { return nil }
         return FileManager.default.contents(atPath: path)
+    }
+
+    /// Text of a shell script with the home folder written in full, nil for anything that is not text.
+    private static func script(_ path: String, home: String) -> String? {
+        guard let data = contents(path, limit: 1_000_000), !data.contains(0) else { return nil }
+        return expandingHome(String(decoding: data, as: UTF8.self), home: home)
+    }
+
+    private static func expandingHome(_ text: String, home: String) -> String {
+        text.replacingOccurrences(
+            of: #"(~|"?\$HOME"?|"?\$\{HOME\}"?)/"#, with: NSRegularExpression.escapedTemplate(for: home + "/"), options: .regularExpression
+        )
+    }
+
+    /// Full paths without spaces in a script. Other disks are left out, a network one can hang for minutes.
+    private static func paths(in script: String) -> [String] {
+        let text = script as NSString
+        let paths = try? NSRegularExpression(pattern: #"/(?!Volumes/)[^\s:;,"'`$()<>|&\\]+"#)
+        return paths?.matches(in: script, range: NSRange(location: 0, length: text.length)).map { text.substring(with: $0.range) } ?? []
     }
 
     private static func plist(_ path: String) -> [String: Any]? {
@@ -423,8 +467,9 @@ extension InstalledSoftwareIndex.Layout {
             "Audio/MIDI Drivers", "CoreMediaIO/Plug-Ins/DAL", "Extensions", "Frameworks", "Image Capture/Devices", "Input Methods",
             "Internet Plug-Ins", "PreferencePanes", "Printers", "QuickLook", "Screen Savers", "Services", "Spotlight"
         ]
-        // Without Spotlight only the usual places are known, so apps in home folders are looked up directly.
-        let homeFolders = knownApps.isEmpty ? (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? [] : []
+        // Spotlight can skip a folder or be off, so apps in home folders are looked up directly.
+        let homeFolders = (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []
+        let fish = "\(home)/.config/fish"
         return Self(
             appRoots: [
                 ("\(root)/Applications", 4), ("\(home)/Applications", 4), ("\(root)/Users/Shared", 4),
@@ -435,25 +480,26 @@ extension InstalledSoftwareIndex.Layout {
             ]
                 + packagePrefixes.map { ("\($0)/Caskroom", 3) }
                 + disks.flatMap { [($0, 1), ("\($0)/Applications", 3)] }
-                + homeFolders.filter { $0 != "Library" && !$0.hasPrefix(".") }.map { ("\(home)/\($0)", 2) },
+                + homeFolders.filter { $0 != "Library" && !$0.hasPrefix(".") }.map { ("\(home)/\($0)", knownApps.isEmpty ? 2 : 1) },
             knownApps: knownApps,
             pluginRoots: ["\(root)/Library", "\(home)/Library"].flatMap { root in pluginFolders.map { "\(root)/\($0)" } },
             packageRoots: packagePrefixes.flatMap { ["\($0)/Caskroom", "\($0)/Cellar", "\($0)/lib/node_modules"] }
-                + ["\(root)/opt/local/var/macports/software", "\(home)/Library/Application Support/Steam/steamapps/common"]
-                + disks.map { "\($0)/SteamLibrary/steamapps/common" },
+                + ["\(root)/opt/local/var/macports/software"],
+            gameRoots: ["\(home)/Library/Application Support/Steam/steamapps/common"] + disks.map { "\($0)/SteamLibrary/steamapps/common" },
             toolRoots: toolRoots(root: root, home: home, packagePrefixes: packagePrefixes),
             systemRoots: [
                 "/System/Library/Frameworks", "/System/Library/PrivateFrameworks", "/System/Library/CoreServices",
                 "/System/Library/LaunchAgents", "/System/Library/LaunchDaemons", "/System/Library/ExtensionKit/Extensions",
                 "/System/Library/PreferencePanes", "/System/iOSSupport/System/Library/Frameworks",
                 "/System/iOSSupport/System/Library/PrivateFrameworks", "/System/Applications", "/System/Applications/Utilities",
-                "/usr/libexec", "/usr/bin", "/usr/sbin"
+                "/usr/libexec", "/usr/bin", "/usr/sbin", "/bin", "/sbin"
             ].map { root + $0 },
             jobRoots: ["\(root)/Library/LaunchAgents", "\(root)/Library/LaunchDaemons", "\(home)/Library/LaunchAgents"],
             shellProfiles: [
                 ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".aliases",
-                ".config/fish/config.fish"
-            ].map { "\(home)/\($0)" },
+                ".config/zsh/.zshrc", ".config/zsh/.zprofile", ".config/fish/config.fish", ".config/fish/fish_variables"
+            ].map { "\(home)/\($0)" }
+                + ((try? FileManager.default.contentsOfDirectory(atPath: "\(fish)/conf.d")) ?? []).map { "\(fish)/conf.d/\($0)" },
             schedule: schedule,
             home: home
         )
@@ -474,7 +520,7 @@ extension InstalledSoftwareIndex.Layout {
         let extraPaths = (try? FileManager.default.contentsOfDirectory(atPath: "\(root)/etc/paths.d")) ?? []
         for file in ["\(root)/etc/paths"] + extraPaths.map({ "\(root)/etc/paths.d/\($0)" }) {
             let lines = (try? String(contentsOfFile: file, encoding: .utf8))?.split(whereSeparator: \.isNewline) ?? []
-            roots += lines.filter { $0.hasPrefix("/") }.map { root + $0 }
+            roots += lines.map(String.init).filter { $0.hasPrefix("/") && !InstalledSoftwareIndex.isPartOfSystem($0) }.map { root + $0 }
         }
         return Array(Set(roots))
     }
