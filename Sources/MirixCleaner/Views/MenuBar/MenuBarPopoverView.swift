@@ -139,6 +139,21 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .handCursor()
+            .overlay(alignment: .trailing) {
+                Button {
+                    NSApp.terminate(nil)
+                } label: {
+                    Text("Quit")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color.white.opacity(0.58))
+                        .padding(.horizontal, 6)
+                        .frame(height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .handCursor()
+                .help("Quit Mirix Cleaner")
+            }
         }
         .padding(.horizontal, 10)
         .padding(.top, 16.5)
