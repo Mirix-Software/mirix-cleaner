@@ -85,7 +85,8 @@ enum ProjectChecks {
 
         let copied = FixtureMac()
         project(copied, daysAgo: 900)
-        check("the date of copying counts for a project", copied.builds(staleDays: 500).isEmpty)
+        for folder in ["a", ""] { copied.change("~/code/app/node_modules/\(folder)", daysAgo: 900) }
+        check("the date of copying counts for a project", copied.builds(staleDays: 500).isEmpty && !copied.builds(staleDays: 300).isEmpty)
 
         let launched = FixtureMac()
         launched.file("~/code/tool/Cargo.toml")

@@ -38,7 +38,12 @@ final class FixtureMac {
         let full = self.path(path)
         try! files.createDirectory(atPath: (full as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         try! content.write(to: URL(fileURLWithPath: full))
-        try! files.setAttributes([.modificationDate: now.addingTimeInterval(-daysAgo * 86_400)], ofItemAtPath: full)
+        change(path, daysAgo: daysAgo)
+    }
+
+    /// Sets when a file or a folder was last changed.
+    func change(_ path: String, daysAgo: Double) {
+        try! files.setAttributes([.modificationDate: now.addingTimeInterval(-daysAgo * 86_400)], ofItemAtPath: self.path(path))
     }
 
     func file(_ path: String, text: String, daysAgo: Double = 400) {
