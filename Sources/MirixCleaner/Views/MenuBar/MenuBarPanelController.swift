@@ -21,7 +21,7 @@ final class MenuBarPanelController: NSObject {
     private var hostingView: NSHostingView<AnyView>?
     private var globalMouseMonitor: Any?
     private var localKeyMonitor: Any?
-    private var resignObserver: NSObjectProtocol?
+    private var appSwitchObserver: NSObjectProtocol?
 
     init(state: AppState, onOpenMainWindow: @escaping () -> Void) {
         self.state = state
@@ -223,11 +223,14 @@ final class MenuBarPanelController: NSObject {
             return event
         }
 
-        resignObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
+        appSwitchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] note in
+            // A question of macOS takes the focus too, and the panel itself brings up the one about the local network
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app != .current, app.activationPolicy == .regular else { return }
             Task { @MainActor in
                 self?.closePanel()
             }
@@ -272,9 +275,9 @@ final class MenuBarPanelController: NSObject {
             NSEvent.removeMonitor(m)
             localKeyMonitor = nil
         }
-        if let o = resignObserver {
-            NotificationCenter.default.removeObserver(o)
-            resignObserver = nil
+        if let o = appSwitchObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(o)
+            appSwitchObserver = nil
         }
     }
 
