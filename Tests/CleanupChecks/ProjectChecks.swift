@@ -128,7 +128,10 @@ enum ProjectChecks {
         mac.file("~/.config/zsh/.zshrc", text: "PATH=\"$HOME\"/code/quoted/node_modules/.bin:$PATH\n")
         mac.file("~/.config/aliases", text: "alias run='node ~/code/loaded/src/index.js'\n")
         mac.file("~/.config/fish/conf.d/paths.fish", text: "fish_add_path ~/code/fish/node_modules/.bin\n")
-        mac.schedule = "*/5 * * * * node \(mac.path("~/code/cron/src/index.js"))\n0 3 * * * $HOME/scripts/nightly.sh\n"
+        mac.schedule = "*/5 * * * * node \(mac.path("~/code/cron/src/index.js"))\n0 3 * * * $HOME/scripts/nightly.sh >> $HOME/logs/current.log\n"
+        // A large file is not a script, also when it is behind a link.
+        mac.file("~/logs/2026.log", text: String(repeating: "copied ~/code/free/src/index.js\n", count: 3_000))
+        mac.link("~/logs/current.log", to: "~/logs/2026.log")
         // Only the script between a job or a command and the project names the project.
         mac.file("~/scripts/nightly.sh", text: "cd ~/code/nightly && node src/index.js\n")
         mac.file("~/scripts/weekly.sh", text: "cd \"$HOME/code/weekly\" && node src/index.js\n")

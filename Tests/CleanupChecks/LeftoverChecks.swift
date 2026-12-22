@@ -345,6 +345,13 @@ enum LeftoverChecks {
         let offered = used.offered(inUse: ["~/Library/Application Support/Glimmerdeep/bin/server"])
         check("used by a job, a shell, a schedule or a program", offered == ["Marblewood": .unknownOwner], "\(offered)")
 
+        // Every folder is looked up in everything that profiles and scripts say.
+        let long = FixtureMac()
+        long.file("~/.zshrc", text: (0..<15_000).map { "alias a\($0)='cd ~/notes && ls -l' # \($0)" }.joined(separator: "\n"))
+        let index = long.index, start = Date()
+        for number in 0..<300 { _ = index.isReferenced(long.path("~/Library/Caches/com.zorblax.app\(number)")) }
+        check("a long profile is searched quickly", Date().timeIntervalSince(start) < 5, "\(Date().timeIntervalSince(start)) s")
+
         let linked = FixtureMac()
         linked.file("/Volumes/Big/Zorblax/data")
         linked.link("~/Library/Application Support/Zorblax", to: "/Volumes/Big/Zorblax")

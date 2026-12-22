@@ -51,8 +51,9 @@ struct InstalledSoftwareIndex: Sendable {
     private var systemNames = Set<String>()
     /// Vendors of parts of macOS outside `com.apple`: open source such as `org.cups`, and Shortcuts, which Apple bought.
     private var systemVendors: Set<String> = ["is.workflow"]
-    /// Lowercased lines of jobs, shell profiles and commands on PATH that mention a path in home or in `/Library`.
-    private var references = ""
+    /// Lowercased lines of jobs, shell profiles and commands on PATH that mention a path in home or in `/Library`. Bytes,
+    /// because hundreds of folders are looked up here.
+    private var references = Data()
 
     init(layout: Layout) {
         home = layout.home
@@ -107,10 +108,10 @@ struct InstalledSoftwareIndex: Sendable {
             }
         }
         // Larger ones are whole programs in one file, npm has hundreds of them.
-        mentioned += scripts.compactMap { Self.script($0, home: home, limit: 65_536) }
+        mentioned += scripts.compactMap { path in autoreleasepool { Self.script(path, home: home, limit: 65_536, onlyPaths: true) } }
         names.formUnion(toolNames)
-        references = Self.expandingHome(mentioned.joined(separator: "\n").replacingOccurrences(of: "\\ ", with: " "), home: home)
-            .lowercased().split(separator: "\n").filter { $0.contains("\(home.lowercased())/") || $0.contains("/library/") }.joined(separator: "\n")
+        references = Data(Self.expandingHome(mentioned.joined(separator: "\n").replacingOccurrences(of: "\\ ", with: " "), home: home)
+            .lowercased().split(separator: "\n").filter { $0.contains("\(home.lowercased())/") || $0.contains("/library/") }.joined(separator: "\n").utf8)
         vendors = Set(bundleIDs.compactMap(Self.vendor))
         for root in layout.systemRoots {
             for entry in Self.entries(of: root) {
@@ -153,8 +154,14 @@ struct InstalledSoftwareIndex: Sendable {
 
     /// True when a background job, a shell profile or a command on PATH points to this path or into it.
     func isReferenced(_ path: String) -> Bool {
-        let pattern = NSRegularExpression.escapedPattern(for: path.lowercased()) + #"(?![\w.-])"#
-        return references.range(of: pattern, options: .regularExpression) != nil
+        let wanted = Data(path.lowercased().utf8), partsOfName = "abcdefghijklmnopqrstuvwxyz0123456789_.-".utf8
+        var rest = references.startIndex..<references.endIndex
+        while let match = references.range(of: wanted, in: rest) {
+            // `Example` is not mentioned by `Example-2`.
+            guard match.upperBound < references.endIndex, partsOfName.contains(references[match.upperBound]) else { return true }
+            rest = match.upperBound..<references.endIndex
+        }
+        return false
     }
 
     /// When an app inside this folder was last launched. Builds have too many files to look at each of them, so only known apps
@@ -471,13 +478,21 @@ struct InstalledSoftwareIndex: Sendable {
     }
 
     private static func contents(_ path: String, limit: Int = 4_000_000) -> Data? {
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? Int, size > 0, size <= limit else { return nil }
+        var st = stat()
+        // `attributesOfItem` tells the size of a link, not of the file behind it.
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0, st.st_size <= limit else { return nil }
         return FileManager.default.contents(atPath: path)
     }
 
-    /// Text of a shell script with the home folder written in full, nil for anything that is not text.
-    private static func script(_ path: String, home: String, limit: Int = 1_000_000) -> String? {
-        guard let data = contents(path, limit: limit), !data.contains(0) else { return nil }
+    /// Text of a shell script with the home folder written in full, nil for anything that is not text. With `onlyPaths` a
+    /// line that cannot name a folder in home or in `/Library` is left out.
+    private static func script(_ path: String, home: String, limit: Int = 1_000_000, onlyPaths: Bool = false) -> String? {
+        guard var data = contents(path, limit: limit), !data.contains(0) else { return nil }
+        if onlyPaths {
+            let marks = ["~/", "HOME", "\(home)/", "\(home.lowercased())/", "/Library/", "/library/"].map { Data($0.utf8) }
+            let newLine = UInt8(ascii: "\n")
+            data = Data(data.split(separator: newLine).filter { line in marks.contains { line.range(of: $0) != nil } }.joined(separator: [newLine]))
+        }
         return expandingHome(String(decoding: data, as: UTF8.self), home: home)
     }
 
