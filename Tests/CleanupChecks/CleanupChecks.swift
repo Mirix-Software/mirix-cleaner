@@ -131,6 +131,12 @@ enum CleanupChecks {
             row.items.filter { $0.path.lowercased().contains("zorblax") }.map { "\(row.id) \($0.name) \($0.isSelected)" }
         }.sorted()
         check("cleanup: caches that have to stay", rows == ["app_leftovers com.zorblax.plain Logs false", "app_leftovers com.zorblax.plain false"], "\(rows)")
+
+        // Not certain who owns it, but quiet, so it is not checked either.
+        mac.bundle("~/Applications/Quibble.app", id: "com.quibble.editor")
+        mac.file("~/Library/Caches/com.quibble.old/data", Data(count: 200_000), daysAgo: 45)
+        let old = await scan(mac).flatMap { row in row.items.filter { $0.path.hasSuffix("/com.quibble.old") }.map { "\(row.id) \($0.isSelected) \($0.detail)" } }
+        check("cleanup: quiet cache of a present vendor", old.count == 1 && old[0].hasPrefix("app_leftovers false owner unknown, untouched 45 days"), "\(old)")
     }
 
     private static func notesAboutContent() async {

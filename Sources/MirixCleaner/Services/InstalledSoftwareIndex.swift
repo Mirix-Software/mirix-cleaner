@@ -36,8 +36,8 @@ struct InstalledSoftwareIndex: Sendable {
     private var apps = Set<String>()
     let home: String
     private(set) var bundleIDs = Set<String>()
-    /// `jetbrains` from `com.jetbrains.WebStorm`.
-    private var vendorNames = Set<String>()
+    /// `com.jetbrains` from `com.jetbrains.WebStorm`.
+    private(set) var vendors = Set<String>()
     /// Data folder names of installed JetBrains IDEs, such as `WebStorm2024.3`.
     private(set) var ideDataFolders = Set<String>()
     private var names = Set<String>()
@@ -104,7 +104,7 @@ struct InstalledSoftwareIndex: Sendable {
         names.formUnion(toolNames)
         references = Self.expandingHome(mentioned.joined(separator: "\n").replacingOccurrences(of: "\\ ", with: " "), home: home)
             .lowercased().split(separator: "\n").filter { $0.contains("\(home.lowercased())/") || $0.contains("/library/") }.joined(separator: "\n")
-        vendorNames = Set(bundleIDs.compactMap { $0.split(separator: ".").dropFirst().first.map(String.init) })
+        vendors = Set(bundleIDs.compactMap(Self.vendor))
         for root in layout.systemRoots {
             for entry in Self.entries(of: root) {
                 recordSystemComponent(entry)
@@ -197,15 +197,27 @@ struct InstalledSoftwareIndex: Sendable {
         if bundleIDs.contains(parent) || bundleIDs.contains(where: { $0.hasPrefix(children) }) { return true }
         let parts = Self.identifierParts(lower)
         // Java apps keep settings under a name without a domain: `jetbrains.db.253`.
-        if let first = parts.first, lower.hasPrefix(first + "."), vendorNames.contains(first) { return true }
+        if let first = parts.first, lower.hasPrefix(first + "."), vendors.contains(where: { $0.hasSuffix("." + first) }) { return true }
         // Tools have no identifier and an app may have changed its own, so the last part is compared with their names.
         // `com.vercel.cli` belongs to vercel, general words are not among the parts.
         return parts.last.map { toolNames.contains($0) || appNames.contains($0) } ?? false
     }
 
-    /// True for the exact name of an installed app.
+    /// True when something installed may know data under this identifier, although nothing uses it now: another app of the
+    /// vendor is here or an app with a similar name.
+    func mayOwn(identifier: String) -> Bool {
+        if let vendor = Self.vendor(of: identifier), vendors.contains(vendor),
+           let name = vendor.split(separator: ".").last, !Self.genericParts.contains(String(name)) { return true }
+        return Self.identifierParts(identifier).contains { part in
+            appNames.contains(part) || looseNames.contains { Self.looksRelated(part, $0) }
+        }
+    }
+
+    /// True for the exact name of an installed app. A general one proves nothing: there is an app called Documents, and every
+    /// container has such a folder.
     func isApp(_ name: String) -> Bool {
-        appNames.contains(Self.key(name))
+        let key = Self.key(name)
+        return appNames.contains(key) && !Self.sharedFolders.contains(key)
     }
 
     // MARK: - Names
@@ -252,7 +264,7 @@ struct InstalledSoftwareIndex: Sendable {
     /// Names too general to belong to one app.
     private static let sharedFolders: Set<String> = [
         "caches", "logs", "data", "temp", "tmp", "backup", "backups", "shared", "common", "plugins", "extensions",
-        "fonts", "scripts", "templates", "resources", "default", "preferences", "settings", "user", "users"
+        "fonts", "scripts", "templates", "resources", "default", "preferences", "settings", "user", "users", "documents", "library"
     ]
 
     /// Data folders of macOS and Apple apps that are not named after a system component.

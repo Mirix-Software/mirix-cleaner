@@ -13,6 +13,7 @@ enum LeftoverChecks {
         sharedFolder()
         developmentTools()
         sharedContainers()
+        identifiers()
         runningPrograms()
     }
 
@@ -202,12 +203,15 @@ enum LeftoverChecks {
         mac.webData("Postman", daysAgo: 45)
         check("removed web app after 30 days", mac.offered() == ["Postman": .notInstalled], "\(mac.offered())")
 
-        // Another app of the vendor is still here, only the product is gone.
         let dia = FixtureMac()
-        dia.bundle("/Applications/Arc.app", id: "company.thebrowser.Browser")
         dia.data("Dia", daysAgo: 45)
         check("trace of a removed app", dia.offered(traces: ["company.thebrowser.dia"]) == ["Dia": .notInstalled])
         check("no trace, not enough time", dia.offered().isEmpty)
+        // It can be the former name of an app that is still here.
+        dia.bundle("/Applications/Arc.app", id: "company.thebrowser.Browser")
+        check("trace of a present vendor, not enough time", dia.offered(traces: ["company.thebrowser.dia"]).isEmpty)
+        dia.data("Dia", daysAgo: 120)
+        check("trace of a present vendor", dia.offered(traces: ["company.thebrowser.dia"]) == ["Dia": .unknownOwner])
 
         let trash = FixtureMac()
         trash.bundle("~/.Trash/Postman.app", id: "com.postmanlabs.mac")
@@ -265,6 +269,12 @@ enum LeftoverChecks {
         updated.bundle("/Applications/UltiMaker Cura.app", id: "nl.ultimaker.cura_UltiMaker_Cura", info: ["CFBundleName": "UltiMaker Cura"])
         updated.data("cura")
         check("an installed app left its old identifier", updated.offered(traces: ["nl.ultimaker.cura"]).isEmpty)
+
+        // The app is gone, but its plug-in still loads the presets.
+        let plugin = FixtureMac()
+        plugin.file("/Library/Audio/Plug-Ins/VST3/Zorblax.vst3/Contents/MacOS/Zorblax")
+        plugin.data("Zorblax")
+        check("a plug-in of a removed app", plugin.offered(traces: ["com.marsh.zorblax"]).isEmpty)
     }
 
     private static func age() {
@@ -445,6 +455,38 @@ enum LeftoverChecks {
         google.data("Google/AndroidStudio2023.1")
         google.data("Google/Chrome")
         check("removed Android Studio next to Chrome", found(google, "Google") == ["AndroidStudio2023.1": .notInstalled])
+    }
+
+    /// Folders and settings named after an identifier that nothing installed uses.
+    private static func identifiers() {
+        let mac = FixtureMac()
+        mac.bundle("/Applications/Zorblax.app", id: "com.zorblax.editor")
+        mac.bundle("/Applications/Quibble 2.app", id: "org.newname.quibble2")
+        mac.bundle("/Applications/Fern.app", id: "io.github.fern.app")
+        mac.bundle("/Applications/Tidal Print.app", id: "com.qz.tidalprint")
+        func reason(_ id: String, daysAgo: Double) -> LeftoverScanner.Reason? {
+            mac.file("~/Library/Caches/\(id)/data", daysAgo: daysAgo)
+            return mac.leftovers().leftover(id, at: mac.path("~/Library/Caches/\(id)"), identifier: id)?.reason
+        }
+        check("identifier of a removed app", reason("com.marsh.painter", daysAgo: 45) == .notInstalled)
+        check("another identifier of a present vendor", reason("com.zorblax.shared", daysAgo: 45) == nil)
+        check("the same after 90 days", reason("com.zorblax.shared", daysAgo: 120) == .unknownOwner)
+        check("a present vendor with a short name", reason("com.qz.scanner", daysAgo: 120) == .unknownOwner)
+        check("an identifier similar to an app", reason("com.oldname.QuibbleHelper", daysAgo: 120) == .unknownOwner)
+        check("settings of an earlier version", mac.index.owns(identifier: "com.oldname.quibble"))
+        // Everybody on GitHub can have such an identifier.
+        check("another author on GitHub", reason("io.github.marsh.tool", daysAgo: 45) == .notInstalled)
+
+        // Crash reports of every app are in one folder.
+        mac.file("~/Library/Application Support/com.crashes.Reporter/com.zorblax.editor/report")
+        let reports = mac.path("~/Library/Application Support/com.crashes.Reporter")
+        check("crash reports of an installed app", mac.leftovers().leftover("x", at: reports, identifier: "com.crashes.Reporter") == nil)
+
+        // Every container has a folder called Documents, and so is an app.
+        mac.bundle("/Applications/Documents.app", id: "com.fern.reader")
+        mac.file("~/Library/Containers/com.marsh.painter/Data/Documents/picture")
+        let container = mac.path("~/Library/Containers/com.marsh.painter")
+        check("container of a removed app", mac.leftovers().leftover("x", at: container, identifier: "com.marsh.painter") != nil)
     }
 
     private static func sharedContainers() {

@@ -3213,16 +3213,14 @@ final class CleanService: @unchecked Sendable {
 
         /// Adds data of a removed app. Caches inside may already be listed in other categories, `deduplicateCategories`
         /// takes their size off.
-        func addLeftover(
-            _ name: String, _ path: String, reason: LeftoverScanner.Reason = .notInstalled, hasDocuments: Bool = false, lastChange: Date
-        ) {
-            guard guardEngine.allowsPath(path, snapshot: snapshot, allowUnusedData: true) else { return }
+        func addLeftover(_ item: LeftoverScanner.Leftover, hasDocuments: Bool = false) {
+            guard guardEngine.allowsPath(item.path, snapshot: snapshot, allowUnusedData: true) else { return }
             // A narrow window cuts the middle of the line, so warnings go first.
             let detail = [
-                LeftoverScanner.mayHoldPasswords(path) ? "may hold passwords" : nil, hasDocuments ? "has documents" : nil,
-                reason.rawValue, "untouched \(DataAge.days(since: lastChange, now: now)) days"
+                LeftoverScanner.mayHoldPasswords(item.path) ? "may hold passwords" : nil, hasDocuments ? "has documents" : nil,
+                item.reason.rawValue, "untouched \(DataAge.days(since: item.lastChange, now: now)) days"
             ].compactMap { $0 }.joined(separator: ", ")
-            leftoverPending.append((name, path, "\(detail) · \(ShellRunner.displayPath(path))", lastChange))
+            leftoverPending.append((item.name, item.path, "\(detail) · \(ShellRunner.displayPath(item.path))", item.lastChange))
         }
 
         /// A quiet folder of a removed app in `Caches` or `Logs` is a leftover, everything else there is an ordinary cache.
@@ -3230,7 +3228,9 @@ final class CleanService: @unchecked Sendable {
         func addCache(_ name: String, _ path: String, identifier: String) {
             guard !isClaimed(path), !scanner.isUsed(path) else { return }
             if isReverseDNSIdentifier(identifier), isDirectoryNoFollow(path) {
-                if isOrphanIdentifier(identifier), let change = scanner.quietSince(path) { return addLeftover(name, path, lastChange: change) }
+                if isOrphanIdentifier(identifier), let item = scanner.leftover(name, at: path, identifier: identifier, unsureDays: staleDays) {
+                    return addLeftover(item)
+                }
                 if LeftoverScanner.isIrreplaceable(path) { return }
             }
             guard guardEngine.allowsPath(path, snapshot: snapshot, checkRunningOwner: true) else { return }
@@ -3284,11 +3284,10 @@ final class CleanService: @unchecked Sendable {
             for entry in entries where !entry.hasPrefix(".") {
                 let full = "\(savedState)/\(entry)"
                 let rawID = entry.hasSuffix(".savedState") ? String(entry.dropLast(".savedState".count)) : entry
-                guard !isClaimed(full), !snapshot.isOwnerLikelyRunning(forIdentifier: rawID),
-                      let change = scanner.quietSince(full) else { continue }
+                guard !isClaimed(full), !snapshot.isOwnerLikelyRunning(forIdentifier: rawID) else { continue }
                 if isOrphanIdentifier(rawID) {
-                    addLeftover("Saved State · \(rawID)", full, lastChange: change)
-                } else if guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) {
+                    if let item = scanner.leftover("Saved State · \(rawID)", at: full, identifier: rawID) { addLeftover(item) }
+                } else if scanner.quietSince(full) != nil, guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) {
                     userPending.append(("Saved State · \(rawID)", full, ShellRunner.displayPath(full)))
                 }
             }
@@ -3378,10 +3377,11 @@ final class CleanService: @unchecked Sendable {
                 } else {
                     resolvedID = nil
                 }
-                guard let bundleID = resolvedID, isOrphanIdentifier(bundleID), let change = scanner.quietSince(full) else { continue }
+                guard let bundleID = resolvedID, isOrphanIdentifier(bundleID),
+                      let item = scanner.leftover("Container · \(bundleID)", at: full, identifier: bundleID) else { continue }
                 // Sandboxed apps keep what the user made with them right here.
                 let documents = (try? fm.contentsOfDirectory(atPath: "\(full)/Data/Documents")) ?? []
-                addLeftover("Container · \(bundleID)", full, hasDocuments: documents.contains { !$0.hasPrefix(".") }, lastChange: change)
+                addLeftover(item, hasDocuments: documents.contains { !$0.hasPrefix(".") })
             }
         }
 
@@ -3405,8 +3405,8 @@ final class CleanService: @unchecked Sendable {
                 }
                 let full = "\(root.path)/\(entry)"
                 guard isOrphanIdentifier(rawID), !root.path.hasPrefix("/Library/") || scanner.isLeftForAllUsers(identifier: rawID, at: full),
-                      let change = scanner.quietSince(full) else { continue }
-                addLeftover("\(root.label) · \(rawID)", full, lastChange: change)
+                      let item = scanner.leftover("\(root.label) · \(rawID)", at: full, identifier: rawID) else { continue }
+                addLeftover(item)
             }
         }
 
@@ -3422,9 +3422,7 @@ final class CleanService: @unchecked Sendable {
         if ShellRunner.hasFullDiskAccess() {
             found += scanner.groupContainers(in: "\(home)/Library/Group Containers")
         }
-        for item in found {
-            addLeftover(item.name, item.path, reason: item.reason, lastChange: item.lastChange)
-        }
+        found.forEach { addLeftover($0) }
 
         // 9. Orphaned reverse-DNS preference plists (Preferences and Preferences/ByHost).
         let prefsDir = "\(home)/Library/Preferences"
@@ -3432,8 +3430,8 @@ final class CleanService: @unchecked Sendable {
             for entry in entries where !entry.hasPrefix(".") && entry.lowercased().hasSuffix(".plist") {
                 let rawID = (entry as NSString).deletingPathExtension
                 let full = "\(prefsDir)/\(entry)"
-                guard isOrphanIdentifier(rawID), let change = scanner.quietSince(full) else { continue }
-                addLeftover("Prefs · \(rawID)", full, lastChange: change)
+                guard isOrphanIdentifier(rawID), let item = scanner.leftover("Prefs · \(rawID)", at: full, identifier: rawID) else { continue }
+                addLeftover(item)
             }
         }
 
@@ -3448,8 +3446,8 @@ final class CleanService: @unchecked Sendable {
                 }
                 let rawID = String(stem[..<dot])
                 let full = "\(byHostDir)/\(entry)"
-                guard isOrphanIdentifier(rawID), let change = scanner.quietSince(full) else { continue }
-                addLeftover("ByHost Prefs · \(rawID)", full, lastChange: change)
+                guard isOrphanIdentifier(rawID), let item = scanner.leftover("ByHost Prefs · \(rawID)", at: full, identifier: rawID) else { continue }
+                addLeftover(item)
             }
         }
 

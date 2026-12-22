@@ -22,7 +22,7 @@ struct LeftoverScanner: Sendable {
     let now: Date
     /// Vendors of removed apps, `com.example`.
     private let removedVendors: Set<String>
-    /// Meaningful parts of their identifiers, the product is last.
+    /// Meaningful parts of their identifiers, the product is last. Only of those that nothing installed may know.
     private let removedNames: [[String]]
 
     /// `removedIdentifiers` are those that apps left in preferences, caches and containers and that nothing installed uses
@@ -33,7 +33,7 @@ struct LeftoverScanner: Sendable {
         self.staleDays = staleDays
         self.now = now
         removedVendors = Set(removedIdentifiers.compactMap(InstalledSoftwareIndex.vendor))
-        removedNames = removedIdentifiers.map(InstalledSoftwareIndex.identifierParts).filter { !$0.isEmpty }
+        removedNames = removedIdentifiers.filter { !index.mayOwn(identifier: $0) }.map(InstalledSoftwareIndex.identifierParts).filter { !$0.isEmpty }
     }
 
     /// Without any trace of the app the folder has to be quiet for much longer.
@@ -57,6 +57,17 @@ struct LeftoverScanner: Sendable {
             guard let change = quietSince(path, days: isApp ? staleDays : unknownOwnerDays) else { return nil }
             return Leftover(name: name, path: path, reason: isApp ? .notInstalled : .unknownOwner, lastChange: change)
         }.compactMap { $0 }
+    }
+
+    // MARK: - Data named after an identifier
+
+    /// Nothing installed uses this identifier. While another app of the vendor is here, it can be a former name of that app
+    /// or one of its helpers, so the owner is not certain and the data has to be quiet for longer.
+    func leftover(_ name: String, at path: String, identifier: String, unsureDays: Int? = nil) -> Leftover? {
+        let isCertain = !index.mayOwn(identifier: identifier)
+        guard !holdsInstalledApp(path),
+              let change = quietSince(path, days: isCertain ? staleDays : unsureDays ?? unknownOwnerDays) else { return nil }
+        return Leftover(name: name, path: path, reason: isCertain ? .notInstalled : .unknownOwner, lastChange: change)
     }
 
     /// `com.example.App`, but not `Example 1.2.3`.
@@ -84,10 +95,12 @@ struct LeftoverScanner: Sendable {
         return entries.filter(marks.contains).count >= 3
     }
 
-    /// A vendor or a game engine with a folder per app: `Epic/Fortnite`, `Godot/app_userdata/Brotato`.
+    /// A vendor, a game engine or a crash reporter with a folder per app: `Epic/Fortnite`, `Godot/app_userdata/Brotato`,
+    /// `com.crashlytics/com.example.App`.
     private func holdsInstalledApp(_ path: String) -> Bool {
+        let isInstalled = { (name: String) in index.isApp(name) || (Self.isIdentifier(name) && index.owns(identifier: name)) }
         let folders = Self.folders(in: path)
-        return folders.contains(where: index.isApp) || folders.contains { Self.folders(in: "\(path)/\($0)").contains(where: index.isApp) }
+        return folders.contains(where: isInstalled) || folders.contains { Self.folders(in: "\(path)/\($0)").contains(where: isInstalled) }
     }
 
     private func holdsPrograms(_ path: String) -> Bool {
@@ -149,7 +162,7 @@ struct LeftoverScanner: Sendable {
     /// Something of this vendor was here and nothing is left of it.
     private func isOfRemovedVendor(_ identifier: String) -> Bool {
         guard let vendor = InstalledSoftwareIndex.vendor(of: identifier), removedVendors.contains(vendor) else { return false }
-        return !index.bundleIDs.contains { InstalledSoftwareIndex.vendor(of: $0) == vendor }
+        return !index.vendors.contains(vendor)
     }
 
     /// `8DKG4XB37M.group.com.example.App` and `group.com.example.App` give `com.example.App`.
