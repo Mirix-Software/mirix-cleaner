@@ -270,22 +270,33 @@ enum LeftoverChecks {
     /// What a running program works with is found by the program itself, not only by files that change.
     private static func runningPrograms() {
         let mac = FixtureMac()
-        for name in ["folder", "argument", "option", "opened", "free"] { mac.file("~/\(name)/data") }
-        func start(_ arguments: [String], in folder: String = "/") -> Process {
+        for name in ["folder", "argument", "option", "opened", "indexed", "free"] { mac.file("~/\(name)/data") }
+        func start(_ arguments: [String], in folder: String = "/", program: String = "/bin/sh", input: Any = Pipe()) -> Process {
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", "read line", "sh"] + arguments
+            process.executableURL = URL(fileURLWithPath: program)
+            process.arguments = arguments
             process.currentDirectoryURL = URL(fileURLWithPath: folder)
-            process.standardInput = Pipe()
+            process.standardInput = input
             try! process.run()
             return process
         }
-        let programs = [start([], in: mac.path("~/folder")), start([mac.path("~/argument/run.js"), "--data=\(mac.path("~/option/db"))"])]
+        let wait = ["-c", "read line", "sh"]
+        let spotlight = mac.path("/Metadata.framework/Support/mdworker")
+        mac.file("/Metadata.framework/Support/mdworker", try! Data(contentsOf: URL(fileURLWithPath: "/bin/sleep")))
+        try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: spotlight)
+        let indexed = FileHandle(forReadingAtPath: mac.path("~/indexed/data"))!
+        let programs = [
+            start(wait, in: mac.path("~/folder")), start(wait + [mac.path("~/argument/run.js"), "--data=\(mac.path("~/option/db"))"]),
+            start(["30"], program: spotlight, input: indexed)
+        ]
+        try! indexed.close()
         let opened = FileHandle(forReadingAtPath: mac.path("~/opened/data"))
         usleep(300_000)
         let used = FoldersInUse.current()
         for name in ["folder", "argument", "option", "opened"] { check("running program: \(name)", used.contains(mac.path("~/\(name)"))) }
         check("running program: nothing else", !used.contains(mac.path("~/free")))
+        check("running program: not Spotlight", !used.contains(mac.path("~/indexed")))
+        check("running program: of another user", used.contains("/sbin/launchd"))
         check("running program: itself", used.contains((CommandLine.arguments[0] as NSString).deletingLastPathComponent))
         try? opened?.close()
         programs.forEach { $0.terminate() }

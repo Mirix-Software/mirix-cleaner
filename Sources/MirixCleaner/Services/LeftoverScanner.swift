@@ -222,13 +222,14 @@ struct FoldersInUse: Sendable {
         var pids = [pid_t](repeating: 0, count: 8192)
         let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
         return FoldersInUse(paths: pids.prefix(Int(max(0, count))).filter { $0 > 0 }.flatMap { pid -> [String] in
-            var program = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-            let hasPath = proc_pidpath(pid, &program, UInt32(program.count)) > 0
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            let program = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
+            // Spotlight opens files only to index them.
+            guard !program.contains("/Metadata.framework/") else { return [] }
             var info = proc_vnodepathinfo()
             let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
             let hasFolder = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size
-            return (hasPath ? [String(cString: program)] : []) + (hasFolder ? [path(info.pvi_cdir.vip_path)] : [])
-                + arguments(of: pid) + openFiles(of: pid)
+            return [program] + (hasFolder ? [path(info.pvi_cdir.vip_path)] : []) + arguments(of: pid) + openFiles(of: pid)
         })
     }
 
