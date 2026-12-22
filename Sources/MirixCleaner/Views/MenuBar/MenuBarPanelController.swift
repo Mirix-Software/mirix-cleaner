@@ -228,7 +228,7 @@ final class MenuBarPanelController: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            // A question of macOS takes the focus too, and the panel itself brings up the one about the local network
+            // A question of macOS takes the focus too, the panel stays open under it
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app != .current, app.activationPolicy == .regular else { return }
             Task { @MainActor in

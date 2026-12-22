@@ -278,7 +278,8 @@ final class StatusService: @unchecked Sendable {
             let gpuName = gpuHW.name.isEmpty ? cpuModel : gpuHW.name
 
             return StaticHostProfile(
-                host: ProcessInfo.processInfo.hostName,
+                // ProcessInfo.hostName looks the name up on the network, and macOS asks about local devices because of it
+                host: StatusService.sysctlString("kern.hostname"),
                 platform: "darwin \(verStr)",
                 hardware: HardwareInfo(
                     model: model.isEmpty ? "Mac" : model,
