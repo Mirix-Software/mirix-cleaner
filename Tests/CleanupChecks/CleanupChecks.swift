@@ -15,7 +15,7 @@ enum CleanupChecks {
         await documentsOfRemovedApp()
         await projects()
         await projectIsUsedAgain()
-        await downloads()
+        await downloadsAreLeftAlone()
         await updatePackages()
         questionBeforeDeleting()
     }
@@ -108,32 +108,15 @@ enum CleanupChecks {
         check("cleanup: build is removed, sources stay", !exists("\(home)/code/shop/node_modules") && exists("\(home)/code/shop/src/index.js"))
     }
 
-    private static func downloads() async {
+    /// People keep their own files here, so only installers and unfinished downloads are offered.
+    private static func downloadsAreLeftAlone() async {
         let mac = FixtureMac(home: home)
-        let video = Data(count: 1_500_000)
-        mac.file("~/Downloads/lecture.mp4", video)
-        mac.file("~/Downloads/recent.mp4", video, daysAgo: 40)
-        mac.file("~/Downloads/photos/one.jpg", video)
-        mac.file("~/Downloads/sources/main.c", video)
-        mac.file("~/Downloads/sources/.git/HEAD")
-        mac.file("~/Downloads/vault.kdbx", video)
-        mac.file("~/Downloads/small.txt")
-        mac.file("~/Downloads/Setup.dmg", video)
-        // The installer in it is a separate row, and an unchecked row must stay.
-        mac.file("~/Downloads/printer/Driver.dmg", video)
-        mac.file("~/Downloads/printer/manual.pdf", video)
-        mac.file("~/Downloads/platform-tools/adb", video)
-        mac.file("~/.zshrc", text: "export PATH=\"$PATH:$HOME/Downloads/platform-tools\"\n")
-        // An app does not change when it is launched, only its settings do.
-        for (app, launched) in [("Daily", 3.0), ("Forgotten", 200.0)] {
-            mac.bundle("~/Downloads/\(app).app", id: "com.zorblax.\(app)")
-            mac.file("~/Downloads/\(app).app/Contents/MacOS/\(app)", video)
-            mac.file("~/Library/Preferences/com.zorblax.\(app).plist", daysAgo: launched)
+        for name in ["lecture.mp4", "photos/one.jpg", "shop/node_modules/lib.js", "Tool.app/Contents/MacOS/Tool", "Setup.dmg"] {
+            mac.file("~/Downloads/\(name)", Data(count: 1_500_000))
         }
-        let found = await scan(mac)
-        let items = found.first { $0.id == "old_downloads" }?.items ?? []
-        check("cleanup: old downloads", Set(items.map(\.name)) == ["lecture.mp4", "photos", "Forgotten.app"], "\(items.map(\.name))")
-        check("cleanup: downloads are not selected", items.allSatisfy { !$0.isSelected })
+        mac.file("~/Downloads/shop/package.json")
+        let found = await scan(mac).flatMap(\.items).filter { $0.path.contains("/Downloads/") }
+        check("cleanup: downloads are left alone", found.map(\.name) == ["Setup.dmg"], "\(found.map(\.path))")
     }
 
     private static func updatePackages() async {
@@ -154,10 +137,10 @@ enum CleanupChecks {
         func asks(_ rows: [CleanCategory], moveToTrash: Bool = true) -> [String] {
             rows.userDataDeletedForGood(moveToTrash: moveToTrash).map(\.name)
         }
-        let data = [row("app_leftovers", selected: true), row("old_downloads", selected: true), row("stale_projects", selected: true)]
-        check("question: Trash is emptied", asks(data + [row("trash", selected: true)]) == ["app_leftovers", "old_downloads"])
+        let data = [row("app_leftovers", selected: true), row("stale_projects", selected: true)]
+        check("question: Trash is emptied", asks(data + [row("trash", selected: true)]) == ["app_leftovers"])
         check("question: Trash is kept", asks(data + [row("trash", selected: false)]).isEmpty)
-        check("question: direct removal is on", asks(data, moveToTrash: false) == ["app_leftovers", "old_downloads"])
+        check("question: direct removal is on", asks(data, moveToTrash: false) == ["app_leftovers"])
         check("question: only caches", asks([row("app_caches", selected: true), row("app_leftovers", selected: false), row("trash", selected: true)]).isEmpty)
     }
 

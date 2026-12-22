@@ -324,7 +324,7 @@ private struct CleanReviewView: View {
             .padding(.vertical, 16)
             .background(Color.black.opacity(0.14))
         }
-        .alert("Delete app data and files permanently?", isPresented: $confirmsUserData) {
+        .alert("Delete app data permanently?", isPresented: $confirmsUserData) {
             Button("Cancel", role: .cancel) {}
             Button("Keep in Trash") {
                 Task { await state.runCleanSelected(keepsUserData: true) }
@@ -342,7 +342,7 @@ private struct CleanReviewView: View {
         let names = items.prefix(5).map(\.name).joined(separator: ", ")
         let more = items.count > 5 ? ", and \(items.count - 5) more" : ""
         let size = ByteFormatter.format(items.reduce(0) { $0 + $1.sizeBytes })
-        return "\(names)\(more)\n\nThis cleanup deletes them (\(size)) right away, so they cannot be restored."
+        return "\(names)\(more)\n\nThis cleanup deletes this data (\(size)) right away, so it cannot be restored."
     }
 }
 

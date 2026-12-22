@@ -92,8 +92,8 @@ struct CleanCategory: Identifiable, Sendable {
     /// Shown instead of a size while the row has no items.
     var emptyLabel: String = "Empty"
 
-    /// App data and personal files. Unlike caches and builds, nothing can create them again.
-    var holdsUserData: Bool { id == "app_leftovers" || id == "old_downloads" }
+    /// Data of removed apps. Unlike caches and builds, nothing can create it again.
+    var holdsUserData: Bool { id == "app_leftovers" }
 
     var totalBytes: Int64 {
         items.reduce(0) { $0 + $1.sizeBytes }
@@ -117,7 +117,7 @@ struct CleanCategory: Identifiable, Sendable {
 }
 
 extension [CleanCategory] {
-    /// Selected app data and personal files that a cleanup deletes right away instead of leaving them in Trash.
+    /// Selected data of removed apps that a cleanup deletes right away instead of leaving it in Trash.
     func userDataDeletedForGood(moveToTrash: Bool) -> [CleanItem] {
         let emptiesTrash = first { $0.id == "trash" }?.allSelected == true
         guard emptiesTrash || !moveToTrash else { return [] }

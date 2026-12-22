@@ -138,7 +138,7 @@ struct InstalledSoftwareIndex: Sendable {
     /// Spotlight and from what the app keeps at home.
     func lastLaunch(in folder: String) -> Date? {
         var found = apps.filter { $0.hasPrefix(folder + "/") }
-        if folder.hasSuffix(".app") { found.insert(folder) } else { Self.collectApps(in: folder, depth: 1, into: &found) }
+        Self.collectApps(in: folder, depth: 1, into: &found)
         return found.flatMap { app -> [Date] in
             let opened = MDItemCreate(kCFAllocatorDefault, app as CFString).flatMap { MDItemCopyAttribute($0, kMDItemLastUsedDate) as? Date }
             let id = Self.plist("\(app)/Contents/Info.plist")?["CFBundleIdentifier"] as? String ?? ""

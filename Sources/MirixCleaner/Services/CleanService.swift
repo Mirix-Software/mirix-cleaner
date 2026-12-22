@@ -57,7 +57,6 @@ final class CleanService: @unchecked Sendable {
             case appCaches(category: CleanCategory?, claimedPrefixes: Set<String>)
             case systemCaches(CleanCategory?)
             case projects(CleanCategory?)
-            case downloads(CleanCategory?)
         }
 
         var collectedCategories: [CleanCategory] = []
@@ -198,27 +197,9 @@ final class CleanService: @unchecked Sendable {
                 return .projects(cat)
             }
 
-            group.addTask(priority: .userInitiated) {
-                let days = max(effectiveStaleDays, 90)
-                let items = await Self.scanOldDownloads(
-                    home: homePath, olderThanDays: days, now: now, installed: await installedIndex.value, foldersInUse: foldersInUse,
-                    guardEngine: guardEngine, snapshot: snapshot
-                )
-                let cat = items.isEmpty ? nil : CleanCategory(
-                    id: "old_downloads",
-                    title: "Old Downloads",
-                    subtitle: "Files in Downloads untouched for \(days)+ days",
-                    safetyNote: "Your files, unchecked by default",
-                    iconName: "arrow.down.circle",
-                    items: items
-                )
-                reportCategory("Old Downloads", items)
-                return .downloads(cat)
-            }
-
             for await outcome in group {
                 switch outcome {
-                case .trash(let c), .tempFiles(let c), .firmware(let c), .installers(let c), .systemCaches(let c), .projects(let c), .downloads(let c):
+                case .trash(let c), .tempFiles(let c), .firmware(let c), .installers(let c), .systemCaches(let c), .projects(let c):
                     if let c { collectedCategories.append(c) }
                 case .browsers(let c, let claims), .devTools(let c, let claims), .appCaches(let c, let claims):
                     claimedPrefixes.formUnion(claims)
@@ -284,10 +265,9 @@ final class CleanService: @unchecked Sendable {
             "app_caches": 5,
             "system_caches": 6,
             "temp_files": 7,
-            "old_downloads": 8,
-            "stale_projects": 9,
-            "app_leftovers": 10,
-            "user_essentials": 11
+            "stale_projects": 8,
+            "app_leftovers": 9,
+            "user_essentials": 10
         ]
         let prioritized = collectedCategories.sorted {
             (categoryPriority[$0.id] ?? Int.max) < (categoryPriority[$1.id] ?? Int.max)
@@ -305,7 +285,7 @@ final class CleanService: @unchecked Sendable {
     /// emptying Trash strictly last. With the Trash row checked, items are deleted right away: moving them to
     /// Trash first would leave them there on Macs where the app cannot read `~/.Trash`.
     ///
-    /// With `keepsUserData` app data and personal files go to Trash in any case and stay there, like installers do.
+    /// With `keepsUserData` data of removed apps goes to Trash in any case and stays there, like installers do.
     func executeClean(
         categories: [CleanCategory],
         moveToTrash: Bool,
@@ -3572,7 +3552,7 @@ final class CleanService: @unchecked Sendable {
         return found
     }
 
-    // MARK: - Old project builds and downloads
+    // MARK: - Old project builds
 
     private static func scanStaleProjects(
         _ scanner: StaleProjectScanner,
@@ -3594,45 +3574,6 @@ final class CleanService: @unchecked Sendable {
                 requiresAdmin: needsAdminPrivilege(path: folder.path),
                 unchangedSince: scanner.now,
                 project: folder.repository,
-                isSelected: false
-            )
-        }.sorted { $0.sizeBytes > $1.sizeBytes }
-    }
-
-    private static func scanOldDownloads(
-        home: String,
-        olderThanDays days: Int,
-        now: Date,
-        installed: InstalledSoftwareIndex,
-        foldersInUse: FoldersInUse,
-        guardEngine: SafeDeleteGuard,
-        snapshot: RunningAppSnapshot
-    ) async -> [CleanItem] {
-        let limit = now.addingTimeInterval(-TimeInterval(days) * daySeconds)
-        let root = "\(home)/Downloads"
-        guard isDirectoryNoFollow(root), let entries = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
-
-        // macOS writes the date of opening into a document itself, which changes its inode, so the newest change covers
-        // documents that were only opened or moved here. Apps do not get such a date.
-        let found = entries.filter { !$0.hasPrefix(".") }.compactMap { entry -> (path: String, lastUse: Date)? in
-            let path = "\(root)/\(entry)"
-            // Tools such as platform-tools are often unpacked right here and used every day from a shell.
-            guard !foldersInUse.contains(path), !installed.isReferenced(path),
-                  let change = DataAge.newestChange(atPath: path, stopAfter: limit, countsFolders: true), change <= limit,
-                  let lastUse = [change, installed.lastLaunch(in: path)].compactMap({ $0 }).max(), lastUse <= limit,
-                  !LeftoverScanner.isIrreplaceable(path),
-                  guardEngine.allowsPath(path, snapshot: snapshot, allowUnusedData: true, checkRunningOwner: false) else { return nil }
-            return (path, lastUse)
-        }
-        let sizes = await parallelSizes(paths: found.map(\.path))
-        return zip(found, sizes).filter { $0.1 >= 1_000_000 }.map { file, size in
-            CleanItem(
-                name: (file.path as NSString).lastPathComponent,
-                path: file.path,
-                sizeBytes: size,
-                detail: "untouched \(DataAge.days(since: file.lastUse, now: now)) days · \(ShellRunner.displayPath(file.path))",
-                requiresAdmin: needsAdminPrivilege(path: file.path),
-                unchangedSince: file.lastUse,
                 isSelected: false
             )
         }.sorted { $0.sizeBytes > $1.sizeBytes }

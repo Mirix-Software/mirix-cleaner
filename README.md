@@ -42,7 +42,7 @@ Requires macOS 14.0 or newer on Apple Silicon.
 
 ## Features
 
-- **Clean** finds system caches, app logs, developer artifacts, and installers, along with data that apps left behind, builds of projects you have not touched for a while, and old downloads. Review categories before deleting, and choose between Trash and direct removal. Includes a separate AI Tool Cleanup view for Claude, Codex, Cursor, Antigravity, Gemini CLI, and Ollama caches.
+- **Clean** finds system caches, app logs, developer artifacts, and installers, along with data that apps left behind and builds of projects you have not touched for a while. Review categories before deleting, and choose between Trash and direct removal. Includes a separate AI Tool Cleanup view for Claude, Codex, Cursor, Antigravity, Gemini CLI, and Ollama caches.
 - **Apps** uninstalls macOS apps along with their leftover support files, shows bundle and data sizes, tracks Homebrew Cask updates, and toggles login items and background services.
 - **Optimize** runs safe macOS maintenance tasks including DNS cache flush, QuickLook and icon cache reset, corrupted preference repair, SQLite database vacuuming, and Spotlight checks.
 - **Analyze** scans the whole disk or any folder into an interactive treemap with breadcrumb navigation, a Largest Files view, multi-select, Reveal in Finder, and Move to Trash.
