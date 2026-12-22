@@ -973,6 +973,7 @@ struct StatusView: View {
         .onTapGesture {
             state.openProcessInspector(for: proc)
         }
+        .keepsWindowStill()
         .onHover { hovering in
             hoveredProcessPID = hovering ? pid : (hoveredProcessPID == pid ? nil : hoveredProcessPID)
         }

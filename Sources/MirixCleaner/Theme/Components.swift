@@ -40,12 +40,14 @@ private struct HandCursorRepresentable: NSViewRepresentable {
 extension View {
     /// Reliable macOS pointing-hand cursor that works everywhere including inside hidden titlebar,
     /// nav pills, Menu Bar popover, and buttons containing embedded NSViews (such as SceneKit moons).
+    /// It marks an active element, so the window does not move by it.
     @ViewBuilder
     func handCursor(_ enabled: Bool = true) -> some View {
         if #available(macOS 15.0, *) {
-            self.pointerStyle(enabled ? .link : .default)
+            self.keepsWindowStill(enabled)
+                .pointerStyle(enabled ? .link : .default)
         } else {
-            self
+            self.keepsWindowStill(enabled)
                 .background(HandCursorRepresentable(enabled: enabled))
                 .onContinuousHover { phase in
                     switch phase {
