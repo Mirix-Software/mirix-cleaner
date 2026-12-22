@@ -123,6 +123,7 @@ struct MainWindowView: View {
         .animation(.easeInOut(duration: 0.18), value: state.inspectedProcess != nil)
         .animation(.easeInOut(duration: 0.20), value: state.showingAboutModal)
         .animation(.easeInOut(duration: 0.20), value: state.showingSettingsModal)
+        .actsAsWindowFrame(headerHeight: 64)
         .onAppear {
             state.startOnLaunch()
         }

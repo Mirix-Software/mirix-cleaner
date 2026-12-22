@@ -59,6 +59,7 @@ struct AICleanupView: View {
                     VStack(spacing: 14) {
                         PlanetSceneView(planet: .moon, isFastSpinning: true)
                             .frame(width: 72, height: 72)
+                            .keepsWindowStill()
                         Text("Scanning AI tool caches, sessions and worktrees...")
                             .font(.system(size: 13))
                             .foregroundStyle(Color.white.opacity(0.62))

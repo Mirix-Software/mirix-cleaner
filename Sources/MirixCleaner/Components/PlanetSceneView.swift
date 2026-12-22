@@ -959,6 +959,7 @@ struct CelestialPlanetView: View {
                 compactRender: size <= 130 ? true : nil
             )
                 .frame(width: size, height: size)
+                .keepsWindowStill(interactiveDrag)
         }
         .animation(.easeInOut(duration: 0.35), value: isScanning)
         .frame(width: size, height: size)
