@@ -299,11 +299,21 @@ enum LeftoverChecks {
             ("Zorblax", "wallets/default_wallet"), ("Quibble", "keys/id_ed25519"), ("Wibbleton", "vault.kdbx"),
             ("Frobnicate", "projects/mine/.git/HEAD"), ("Marblewood", "android/release.keystore"), ("Electrum", "config"),
             ("Ledger Live", "app.json"), ("Some Coin", "peers.dat"), ("Glimmerdeep", "mbhd-1/mbhd.wallet.aes"),
-            ("Snarkfield", "Default/Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn/000003.log")
+            ("Snarkfield", "Default/Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn/000003.log"),
+            ("sops", "age/config"), ("Quill Password Manager", "store.db"), ("Dwarves", "main.psafe3"), ("Secrets", "store.db")
         ] {
             mac.file("~/Library/Application Support/\(folder)/\(file)")
         }
+        mac.file("~/Library/Application Support/Fernwood/keys.txt", text: "# created today\nAGE-SECRET-KEY-1QQ\n")
+        mac.file("~/Library/Application Support/Marsh/office.ovpn", text: "client\n<key>\n-----BEGIN PRIVATE KEY-----\nTWFyc2g=\n")
+        mac.file("~/Library/Application Support/Harbor/wg0.conf", text: "[Interface]\nPrivateKey = aGFyYm9y\n")
+        mac.file("~/Library/Application Support/Tidal/account-key.json", text: #"{"private_key": "-----BEGIN PRIVATE KEY-----\nVGlkYWw=\n"}"#)
         check("wallets, keys and source code", mac.offered().isEmpty, "\(mac.offered())")
+        mac.file("~/Library/Application Support/Briar/roots.pem", text: "-----BEGIN CERTIFICATE-----\n")
+        mac.file("~/Library/Application Support/Briar/keymap.json", text: "{}")
+        mac.file("~/Library/Application Support/Briar/window.conf", text: "width = 900")
+        mac.file("~/Library/Application Support/Briar/jre/man/keytool.1", text: "PrivateKeyEntry, -----BEGIN PRIVATE KEY----- and -----END PRIVATE KEY-----")
+        check("certificates and manuals are no keys", mac.offered() == ["Briar": .unknownOwner], "\(mac.offered())")
 
         let used = FixtureMac()
         used.job("~/Library/LaunchAgents/a.plist", ["ProgramArguments": [used.path("~/Library/Application Support/Zorblax/agent"), "run"]])

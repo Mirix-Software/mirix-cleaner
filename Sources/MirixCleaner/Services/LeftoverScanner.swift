@@ -189,12 +189,25 @@ struct LeftoverScanner: Sendable {
     static func isIrreplaceable(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
         let folder = InstalledSoftwareIndex.key(name)
-        if isIrreplaceable(file: name) || secretFolders.contains(where: folder.contains) { return true }
+        if isIrreplaceable(file: name) || holdsPrivateKey(path) || secretFolders.contains(where: folder.contains) { return true }
         guard let files = FileManager.default.enumerator(atPath: path) else { return true }
         while let file = files.nextObject() as? String {
-            if isIrreplaceable(file: (file as NSString).lastPathComponent) { return true }
+            if isIrreplaceable(file: (file as NSString).lastPathComponent) || holdsPrivateKey("\(path)/\(file)") { return true }
         }
         return false
+    }
+
+    /// A private key can be in a text file with any name: `client.ovpn`, `wg0.conf`, `server.pem`, `age/keys.txt`. Manuals
+    /// mention keys too, but no key follows there.
+    private static func holdsPrivateKey(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent.lowercased()
+        var info = stat()
+        guard name.contains("key") || ["pem", "ovpn", "conf", "asc"].contains((name as NSString).pathExtension),
+              lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, let file = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? file.close() }
+        let text = String(decoding: (try? file.read(upToCount: 16_384)) ?? Data(), as: UTF8.self)
+        let key = #"PRIVATE KEY( BLOCK)?-----(\\n|\s)+[A-Za-z0-9+/]{4}|(^|\n)PrivateKey *= *[A-Za-z0-9+/]{4}|AGE-SECRET-KEY-1"#
+        return text.range(of: key, options: .regularExpression) != nil
     }
 
     private static func isIrreplaceable(file: String) -> Bool {
@@ -206,12 +219,13 @@ struct LeftoverScanner: Sendable {
     private static let secretFolders = [
         "wallet", "coin", "ethereum", "monero", "zcash", "electrum", "exodus", "ledger", "trezor", "daedalus", "wasabi", "sparrow",
         "specter", "atomic", "jaxx", "guarda", "mycrypto", "rabby", "onekey", "metamask", "tonkeeper",
-        "lastpass", "dashlane", "enpass", "nordpass", "keepass", "keeper", "roboform", "strongbox", "protonpass", "1password",
-        "bitwarden", "authy", "authenticator", "2fas", "raivo"
+        "lastpass", "dashlane", "enpass", "nordpass", "keepass", "keeper", "keeweb", "macpass", "buttercup", "passbolt", "padloc",
+        "safeincloud", "msecure", "roboform", "strongbox", "protonpass", "1password", "bitwarden", "elpass", "authpass", "codebook",
+        "password", "secret", "vault", "pwsafe", "sops", "authy", "authenticator", "enteauth", "2fas", "raivo"
     ]
     private static let secretFiles: Set<String> = ["seed.seco", "keystore", "id_rsa", "id_ed25519", "id_ecdsa", "secring.gpg"]
     private static let secretExtensions: Set<String> = [
-        "kdbx", "kdb", "keychain", "keychain-db", "keystore", "jks", "p8", "p12", "pfx", "ppk", "agekey"
+        "kdbx", "kdb", "psafe3", "keychain", "keychain-db", "keystore", "jks", "p8", "p12", "pfx", "ppk", "agekey"
     ]
     /// Chromium keeps the data of an extension in a folder named after its identifier. MetaMask in two stores, Phantom,
     /// Coinbase, Trust, Ronin, OKX, Rabby, Keplr, Solflare, TronLink, Yoroi, Tonkeeper.
