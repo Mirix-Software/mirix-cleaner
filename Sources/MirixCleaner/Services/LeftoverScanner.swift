@@ -25,8 +25,8 @@ struct LeftoverScanner: Sendable {
     /// Meaningful parts of their identifiers, the product is last.
     private let removedNames: [[String]]
 
-    /// `removedIdentifiers` are those that apps left in preferences, caches and install receipts and that nothing installed
-    /// uses anymore.
+    /// `removedIdentifiers` are those that apps left in preferences, caches and containers and that nothing installed uses
+    /// anymore.
     init(index: InstalledSoftwareIndex, foldersInUse: FoldersInUse, removedIdentifiers: Set<String>, staleDays: Int, now: Date) {
         self.index = index
         self.foldersInUse = foldersInUse
@@ -51,8 +51,7 @@ struct LeftoverScanner: Sendable {
             let path = "\(root)/\(name)"
             guard !Self.isIdentifier(name), !index.isSystem(folder: name), !index.owns(identifier: name) else { return nil }
             let isRemovedApp = hasTraceOfRemovedApp(folder: name)
-            guard isRemovedApp || !(isShared || index.owns(folder: name)), !isShared || !holdsPrograms(path),
-                  !holdsInstalledApp(path) else { return nil }
+            guard !index.owns(folder: name), !isShared || (isRemovedApp && !holdsPrograms(path)), !holdsInstalledApp(path) else { return nil }
 
             let isApp = isRemovedApp || looksLikeWebAppProfile(path)
             guard let change = quietSince(path, days: isApp ? staleDays : unknownOwnerDays) else { return nil }
@@ -66,13 +65,12 @@ struct LeftoverScanner: Sendable {
     }
 
     /// An app that is gone often leaves its identifier in preferences: `company.thebrowser.dia` explains the folder `Dia`.
-    /// A product name proves the owner even when the vendor still has other apps here, the name of the vendor does not.
+    /// An installed app can leave its old identifier too, so a trace never outvotes `owns(folder:)`.
     private func hasTraceOfRemovedApp(folder: String) -> Bool {
         let key = InstalledSoftwareIndex.key(folder)
-        guard key.count >= 3, !index.hasName(folder) else { return false }
-        let mayBeVendor = key.count >= 5 && !index.owns(folder: folder)
+        guard key.count >= 3 else { return false }
         return removedNames.contains { parts in
-            key == parts.last || key == parts.suffix(2).joined() || (mayBeVendor && parts.contains { $0.hasPrefix(key) })
+            key == parts.last || key == parts.suffix(2).joined() || (key.count >= 5 && parts.contains { $0.hasPrefix(key) })
         }
     }
 
@@ -116,8 +114,10 @@ struct LeftoverScanner: Sendable {
             guard Self.isVersionedIDEFolder(name) else { return nil }
             let product = String(name.prefix(while: \.isLetter))
             let versions = index.ideDataFolders.filter { $0.prefix(while: \.isLetter) == product.lowercased() }
+            // A new version takes the settings over when it is first opened, until then the old folder is the only copy.
+            let isMoved = Self.folders(in: root).contains { versions.contains($0.lowercased()) }
             // The IDE is here but its version could not be read, so any of the folders may be the current one.
-            guard !versions.contains(name.lowercased()), !versions.isEmpty || !index.owns(folder: product),
+            guard !versions.contains(name.lowercased()), versions.isEmpty ? !index.owns(folder: product) : isMoved,
                   let change = quietSince("\(root)/\(name)", days: staleDays) else { return nil }
             return Leftover(name: name, path: "\(root)/\(name)", reason: versions.isEmpty ? .notInstalled : .oldVersion, lastChange: change)
         }
@@ -127,20 +127,29 @@ struct LeftoverScanner: Sendable {
         name.range(of: #"^[A-Za-z]+20\d\d\.\d{1,2}$"#, options: .regularExpression) != nil
     }
 
-    // MARK: - Shared containers
+    // MARK: - Data shared by apps or users
+
+    /// Folders and helper tools in `/Library` that are named after an identifier. They need the same proof as other folders
+    /// there: a trace of the removed app and no programs inside.
+    func isLeftForAllUsers(identifier: String, at path: String) -> Bool {
+        isOfRemovedVendor(identifier) && !holdsPrograms(path)
+    }
 
     /// `~/Library/Group Containers` holds data shared by several apps of a vendor. Its name alone proves little, so a
     /// trace of a removed app of the same vendor is required.
     func groupContainers(in root: String) -> [Leftover] {
         Self.folders(in: root).compactMap { name in
             let id = Self.groupBase(name)
-            guard !name.lowercased().contains("com.apple."), let vendor = InstalledSoftwareIndex.vendor(of: id),
-                  !index.owns(identifier: id),
-                  !index.bundleIDs.contains(where: { InstalledSoftwareIndex.vendor(of: $0) == vendor }),
-                  removedVendors.contains(vendor),
+            guard !name.lowercased().contains("com.apple."), !index.owns(identifier: id), isOfRemovedVendor(id),
                   let change = quietSince("\(root)/\(name)", days: staleDays) else { return nil }
             return Leftover(name: id, path: "\(root)/\(name)", reason: .notInstalled, lastChange: change)
         }
+    }
+
+    /// Something of this vendor was here and nothing is left of it.
+    private func isOfRemovedVendor(_ identifier: String) -> Bool {
+        guard let vendor = InstalledSoftwareIndex.vendor(of: identifier), removedVendors.contains(vendor) else { return false }
+        return !index.bundleIDs.contains { InstalledSoftwareIndex.vendor(of: $0) == vendor }
     }
 
     /// `8DKG4XB37M.group.com.example.App` and `group.com.example.App` give `com.example.App`.

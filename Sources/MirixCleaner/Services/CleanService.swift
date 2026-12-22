@@ -3398,7 +3398,8 @@ final class CleanService: @unchecked Sendable {
                     rawID = entry
                 }
                 let full = "\(root.path)/\(entry)"
-                guard isOrphanIdentifier(rawID), let change = scanner.quietSince(full) else { continue }
+                guard isOrphanIdentifier(rawID), !root.path.hasPrefix("/Library/") || scanner.isLeftForAllUsers(identifier: rawID, at: full),
+                      let change = scanner.quietSince(full) else { continue }
                 addLeftover("\(root.label) · \(rawID)", full, lastChange: change)
             }
         }
@@ -3533,17 +3534,18 @@ final class CleanService: @unchecked Sendable {
         return (userItems.sorted { $0.sizeBytes > $1.sizeBytes }, leftoverItems)
     }
 
-    /// Identifiers that apps leave in preferences, caches, containers and install receipts.
+    /// Identifiers that apps leave in preferences, caches and containers. Install receipts are no proof: packages without an
+    /// app have one while they are installed.
     private static func leftIdentifiers(home: String) -> Set<String> {
         var found = Set<String>()
         let folders = [
             "Preferences", "Preferences/ByHost", "Caches", "HTTPStorages", "WebKit", "Saved Application State",
             "Application Scripts", "Containers"
-        ].map { "\(home)/Library/\($0)" } + ["/private/var/db/receipts"]
+        ].map { "\(home)/Library/\($0)" }
         for folder in folders {
             for entry in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] where !entry.hasPrefix(".") {
                 var id = entry
-                for suffix in [".plist", ".bom", ".binarycookies", ".savedState"] where id.hasSuffix(suffix) {
+                for suffix in [".plist", ".binarycookies", ".savedState"] where id.hasSuffix(suffix) {
                     id.removeLast(suffix.count)
                 }
                 // Per-machine preferences end with the hardware UUID.
