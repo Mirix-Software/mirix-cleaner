@@ -12,7 +12,9 @@ enum CleanupChecks {
         await leftoverWithCaches()
         await changedAfterTheScan()
         await personalDataAndTrash()
+        await documentsOfRemovedApp()
         await projects()
+        await projectIsUsedAgain()
         await downloads()
         await updatePackages()
         questionBeforeDeleting()
@@ -66,6 +68,31 @@ enum CleanupChecks {
         }
     }
 
+    private static func documentsOfRemovedApp() async {
+        let mac = FixtureMac(home: home)
+        mac.file("~/Library/Containers/com.zorblax.notes/Data/Documents/Diary.note")
+        mac.file("~/Library/Containers/com.zorblax.timer/Data/Library/state")
+        let rows = await scan(mac).first { $0.id == "app_leftovers" }?.items ?? []
+        let marked = rows.filter { $0.detail.contains("has documents") }.map(\.name)
+        check("cleanup: documents in a container are mentioned", rows.count == 2 && marked == ["Container · com.zorblax.notes"], "\(rows.map(\.detail))")
+    }
+
+    private static func projectIsUsedAgain() async {
+        for change in ["edited", "opened", "nothing"] {
+            let mac = FixtureMac(home: home)
+            mac.file("~/code/shop/package.json")
+            mac.file("~/code/shop/src/index.js")
+            mac.file("~/code/shop/node_modules/a/index.js", Data(count: 12_000_000))
+            var found = await scan(mac)
+            select(&found) { $0.path.contains("/code/") }
+            if change == "edited" { mac.file("~/code/shop/src/index.js", daysAgo: -1) }
+            let editor = change == "opened" ? FileHandle(forReadingAtPath: "\(home)/code/shop/src/index.js") : nil
+            _ = await clean(found)
+            try? editor?.close()
+            check("cleanup: project after the scan: \(change)", exists("\(home)/code/shop/node_modules") == (change != "nothing"))
+        }
+    }
+
     private static func projects() async {
         let mac = FixtureMac(home: home)
         mac.file("~/code/shop/package.json")
@@ -92,9 +119,20 @@ enum CleanupChecks {
         mac.file("~/Downloads/vault.kdbx", video)
         mac.file("~/Downloads/small.txt")
         mac.file("~/Downloads/Setup.dmg", video)
+        // The installer in it is a separate row, and an unchecked row must stay.
+        mac.file("~/Downloads/printer/Driver.dmg", video)
+        mac.file("~/Downloads/printer/manual.pdf", video)
+        mac.file("~/Downloads/platform-tools/adb", video)
+        mac.file("~/.zshrc", text: "export PATH=\"$PATH:$HOME/Downloads/platform-tools\"\n")
+        // An app does not change when it is launched, only its settings do.
+        for (app, launched) in [("Daily", 3.0), ("Forgotten", 200.0)] {
+            mac.bundle("~/Downloads/\(app).app", id: "com.zorblax.\(app)")
+            mac.file("~/Downloads/\(app).app/Contents/MacOS/\(app)", video)
+            mac.file("~/Library/Preferences/com.zorblax.\(app).plist", daysAgo: launched)
+        }
         let found = await scan(mac)
         let items = found.first { $0.id == "old_downloads" }?.items ?? []
-        check("cleanup: old downloads", Set(items.map(\.name)) == ["lecture.mp4", "photos"], "\(items.map(\.name))")
+        check("cleanup: old downloads", Set(items.map(\.name)) == ["lecture.mp4", "photos", "Forgotten.app"], "\(items.map(\.name))")
         check("cleanup: downloads are not selected", items.allSatisfy { !$0.isSelected })
     }
 

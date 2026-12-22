@@ -30,6 +30,8 @@ struct InstalledSoftwareIndex: Sendable {
         var home = ""
     }
 
+    private var apps = Set<String>()
+    private let home: String
     private(set) var bundleIDs = Set<String>()
     /// Data folder names of installed JetBrains IDEs, such as `WebStorm2024.3`.
     private(set) var ideDataFolders = Set<String>()
@@ -37,6 +39,8 @@ struct InstalledSoftwareIndex: Sendable {
     /// Names of apps and vendors that may also match a longer or a slightly different folder name.
     private var looseNames = Set<String>()
     private var appNames = Set<String>()
+    /// Packages and command line tools.
+    private var toolNames = Set<String>()
     /// `HP` from "HP Smart": such a vendor is too short to be compared in any other way.
     private var firstWords = Set<String>()
     private var systemNames = Set<String>()
@@ -46,7 +50,7 @@ struct InstalledSoftwareIndex: Sendable {
     private var references = ""
 
     init(layout: Layout) {
-        var apps = Set<String>()
+        home = layout.home
         for root in layout.appRoots {
             Self.collectApps(in: root.path, depth: root.depth, into: &apps)
         }
@@ -66,10 +70,11 @@ struct InstalledSoftwareIndex: Sendable {
                 let path = "\(root)/\(entry)"
                 // A broken link is what a removed app leaves behind.
                 guard let target = Self.realPath(path), !Self.isRemovedCask(target) else { continue }
-                names.formUnion([Self.key(entry), Self.unversioned(entry)])
+                toolNames.formUnion([Self.key(entry), Self.unversioned(entry)])
                 if target != path, target.hasPrefix(layout.home + "/") { mentioned.append(target) }
             }
         }
+        names.formUnion(toolNames)
         for root in layout.jobRoots {
             for entry in Self.entries(of: root) where entry.hasSuffix(".plist") {
                 let job = Self.plist("\(root)/\(entry)") ?? [:]
@@ -129,6 +134,23 @@ struct InstalledSoftwareIndex: Sendable {
         return references.range(of: pattern, options: .regularExpression) != nil
     }
 
+    /// When an app inside this folder was last launched. A launch does not change the app itself, so the date comes from
+    /// Spotlight and from what the app keeps at home.
+    func lastLaunch(in folder: String) -> Date? {
+        var found = apps.filter { $0.hasPrefix(folder + "/") }
+        if folder.hasSuffix(".app") { found.insert(folder) } else { Self.collectApps(in: folder, depth: 1, into: &found) }
+        return found.flatMap { app -> [Date] in
+            let opened = MDItemCreate(kCFAllocatorDefault, app as CFString).flatMap { MDItemCopyAttribute($0, kMDItemLastUsedDate) as? Date }
+            let id = Self.plist("\(app)/Contents/Info.plist")?["CFBundleIdentifier"] as? String ?? ""
+            let traces = ["Preferences/\(id).plist", "Caches/\(id)", "HTTPStorages/\(id)", "Saved Application State/\(id).savedState"]
+            return [opened].compactMap { $0 } + (id.isEmpty ? [] : traces).compactMap { trace in
+                var info = stat()
+                guard lstat("\(home)/Library/\(trace)", &info) == 0 else { return nil }
+                return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+            }
+        }.max()
+    }
+
     /// True when an installed app, plug-in or helper uses this identifier, its parent or its extension.
     func owns(identifier: String) -> Bool {
         let lower = identifier.lowercased()
@@ -139,9 +161,9 @@ struct InstalledSoftwareIndex: Sendable {
         }
         let children = lower + "."
         if bundleIDs.contains(parent) || bundleIDs.contains(where: { $0.hasPrefix(children) }) { return true }
-        // Packages and command line tools have no identifier, so the last part is compared with their names.
-        guard let last = lower.split(separator: ".").last.map(String.init), last.count >= 3 else { return false }
-        return !Self.genericParts.contains(last) && names.contains(Self.key(last))
+        // Tools have no identifier and an app may have changed its own, so the last part is compared with their names.
+        guard let last = lower.split(separator: ".").last.map(String.init), last.count >= 3, !Self.genericParts.contains(last) else { return false }
+        return toolNames.contains(Self.key(last)) || appNames.contains(Self.key(last))
     }
 
     /// True for the exact name of an installed app.
@@ -408,6 +430,7 @@ extension InstalledSoftwareIndex.Layout {
                 ("\(root)/Applications", 4), ("\(home)/Applications", 4), ("\(root)/Users/Shared", 4),
                 ("\(root)/System/Applications", 2), ("\(root)/System/Library/CoreServices", 2),
                 ("\(home)/Library/Application Support/Steam/steamapps/common", 2),
+                ("\(home)/Library/Application Support/itch/apps", 2),
                 ("\(home)/Library/Application Support/JetBrains/Toolbox/apps", 5)
             ]
                 + packagePrefixes.map { ("\($0)/Caskroom", 3) }
@@ -416,7 +439,8 @@ extension InstalledSoftwareIndex.Layout {
             knownApps: knownApps,
             pluginRoots: ["\(root)/Library", "\(home)/Library"].flatMap { root in pluginFolders.map { "\(root)/\($0)" } },
             packageRoots: packagePrefixes.flatMap { ["\($0)/Caskroom", "\($0)/Cellar", "\($0)/lib/node_modules"] }
-                + ["\(root)/opt/local/var/macports/software"],
+                + ["\(root)/opt/local/var/macports/software", "\(home)/Library/Application Support/Steam/steamapps/common"]
+                + disks.map { "\($0)/SteamLibrary/steamapps/common" },
             toolRoots: toolRoots(root: root, home: home, packagePrefixes: packagePrefixes),
             systemRoots: [
                 "/System/Library/Frameworks", "/System/Library/PrivateFrameworks", "/System/Library/CoreServices",

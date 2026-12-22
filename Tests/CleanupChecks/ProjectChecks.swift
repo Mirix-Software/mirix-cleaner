@@ -83,6 +83,17 @@ enum ProjectChecks {
         fetched.file("~/code/app/.git/index", gitIndex(version: 2, ["package.json"]), daysAgo: 1)
         check("an editor refreshed git", fetched.builds() == ["code/app/node_modules"])
 
+        let copied = FixtureMac()
+        project(copied, daysAgo: 900)
+        check("the date of copying counts for a project", copied.builds(staleDays: 500).isEmpty)
+
+        let launched = FixtureMac()
+        launched.file("~/code/tool/Cargo.toml")
+        launched.bundle("~/code/tool/target/release/bundle/macos/Tool.app", id: "com.me.tool")
+        check("an app nobody launches from its build folder", launched.builds() == ["code/tool/target"], "\(launched.builds())")
+        launched.file("~/Library/Preferences/com.me.tool.plist", daysAgo: 2)
+        check("an app launched from its build folder", launched.builds().isEmpty)
+
         let installed = FixtureMac()
         project(installed)
         installed.file("~/code/app/node_modules/.package-lock.json", daysAgo: 2)
@@ -127,5 +138,17 @@ enum ProjectChecks {
         project(submodule, "~/code/app/vendor-ui")
         submodule.file("~/code/app/vendor-ui/.git", text: "gitdir: ../.git/modules/vendor-ui")
         check("a submodule follows its repository", submodule.builds().isEmpty)
+
+        // A worktree and a submodule keep their index in another folder.
+        let linked = FixtureMac()
+        linked.file("~/code/main/.git/worktrees/branch/index", gitIndex(version: 2, ["node_modules/a/index.js"]))
+        project(linked, "~/code/branch")
+        linked.file("~/code/branch/.git", text: "gitdir: \(linked.path("~/code/main/.git/worktrees/branch"))\n")
+        linked.file("~/code/app/.git/HEAD")
+        linked.file("~/code/app/.git/modules/ui/index", gitIndex(version: 2, ["node_modules/a/index.js"]))
+        project(linked, "~/code/app/ui")
+        linked.file("~/code/app/ui/.git", text: "gitdir: ../.git/modules/ui\n")
+        check("folders kept in a worktree or a submodule stay", linked.builds().isEmpty, "\(linked.builds())")
+        linked.file("~/code/main/.git/worktrees/branch/logs/HEAD", daysAgo: 1)
     }
 }

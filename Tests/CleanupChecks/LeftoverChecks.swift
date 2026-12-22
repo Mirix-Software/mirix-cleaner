@@ -13,6 +13,7 @@ enum LeftoverChecks {
         sharedFolder()
         developmentTools()
         sharedContainers()
+        runningPrograms()
     }
 
     // MARK: - Installed
@@ -44,11 +45,12 @@ enum LeftoverChecks {
         mac.bundle("/Applications/Discord.app", id: "com.hnc.Discord")
         mac.bundle("/Applications/Snarkfield.app", id: "org.example.snark")
         mac.data("Studio Of Nobody/Snarkfield")
+        mac.data("Godot/app_userdata/Snarkfield")
 
         let folders = [
             "Slack", "Code", "YandexMusic", "Google", "BraveSoftware", "Wavebox Labs", "Mozilla", "Firefox", "Team Cherry",
             "Valve Corporation", "Epic", "obs-studio", "Anki2", "DxO Labs", "Blackmagic Design", "网易云音乐", "HP", "BetterDiscord",
-            "Studio Of Nobody"
+            "Studio Of Nobody", "Godot"
         ]
         folders.forEach { mac.data($0) }
         let offered = mac.offered()
@@ -67,7 +69,8 @@ enum LeftoverChecks {
         mac.bundle("/nix/store/abc-wibble/Applications/Wibbleton.app", id: nil)
         mac.link("~/Applications/Home Manager Apps", to: "/nix/store/abc-wibble/Applications")
         mac.bundle("~/Library/Application Support/Steam/steamapps/common/Snarkfield/Snarkfield.app", id: nil)
-        let folders = ["Zorblax", "Quibble", "Frobnicate", "Glimmerdeep", "Wibbleton", "Snarkfield"]
+        mac.file("/Volumes/Work/SteamLibrary/steamapps/common/Marblewood/run.sh")
+        let folders = ["Zorblax", "Quibble", "Frobnicate", "Glimmerdeep", "Wibbleton", "Snarkfield", "Marblewood"]
         folders.forEach { mac.data($0) }
         let offered = mac.offered()
         for folder in folders {
@@ -164,6 +167,13 @@ enum LeftoverChecks {
         version.data("Zorblax 5.2.1")
         check("version in the name", version.offered()["Zorblax 5.2.1"] == .unknownOwner)
 
+        // Apple has an app called Notes too.
+        let notes = FixtureMac()
+        notes.bundle("/System/Applications/Notes.app", id: "com.apple.Notes")
+        notes.bundle("/Applications/Timer.app", id: "com.newvendor.timer")
+        check("removed app named like an Apple app", !notes.index.owns(identifier: "com.zorblax.notes"))
+        check("installed app with a new identifier", notes.index.owns(identifier: "com.oldvendor.timer"))
+
         let similar = FixtureMac()
         similar.bundle("/Applications/Postico.app", id: "com.eggerapps.postico")
         similar.bundle("/Applications/Mirix Cleaner.app", id: "com.mirix.cleaner")
@@ -255,6 +265,30 @@ enum LeftoverChecks {
         mac.job("/Library/LaunchDaemons/helper.plist", ["Program": "/Library/PrivilegedHelperTools/com.vendor.helper"])
         check("helper started by a job", mac.index.isReferenced("/Library/PrivilegedHelperTools/com.vendor.helper"))
         check("helper with a similar name", !mac.index.isReferenced("/Library/PrivilegedHelperTools/com.vendor.help"))
+    }
+
+    /// What a running program works with is found by the program itself, not only by files that change.
+    private static func runningPrograms() {
+        let mac = FixtureMac()
+        for name in ["folder", "argument", "option", "opened", "free"] { mac.file("~/\(name)/data") }
+        func start(_ arguments: [String], in folder: String = "/") -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", "read line", "sh"] + arguments
+            process.currentDirectoryURL = URL(fileURLWithPath: folder)
+            process.standardInput = Pipe()
+            try! process.run()
+            return process
+        }
+        let programs = [start([], in: mac.path("~/folder")), start([mac.path("~/argument/run.js"), "--data=\(mac.path("~/option/db"))"])]
+        let opened = FileHandle(forReadingAtPath: mac.path("~/opened/data"))
+        usleep(300_000)
+        let used = FoldersInUse.current()
+        for name in ["folder", "argument", "option", "opened"] { check("running program: \(name)", used.contains(mac.path("~/\(name)"))) }
+        check("running program: nothing else", !used.contains(mac.path("~/free")))
+        check("running program: itself", used.contains((CommandLine.arguments[0] as NSString).deletingLastPathComponent))
+        try? opened?.close()
+        programs.forEach { $0.terminate() }
     }
 
     // MARK: - Vendors with many products

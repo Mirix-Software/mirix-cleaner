@@ -5,8 +5,9 @@ import Foundation
 /// touched for a while. A folder counts only next to the file it is rebuilt from.
 struct StaleProjectScanner: Sendable {
     struct BuildFolder: Sendable {
-        let project: String
         let path: String
+        /// The repository around it, or the project itself when there is none.
+        let repository: String
         let lastActivity: Date
     }
 
@@ -85,6 +86,8 @@ struct StaleProjectScanner: Sendable {
         let path: String
         /// The repository or the project around this folder.
         let repository: String?
+        /// The nearest folder with `.git`. For a submodule it is not the repository around it.
+        let checkout: String?
     }
 
     func buildFolders(in home: String) -> [BuildFolder] {
@@ -92,7 +95,7 @@ struct StaleProjectScanner: Sendable {
         var builds: [Folder] = []
         var level = Self.list(home).folders
             .filter { !$0.hasPrefix(".") && !Self.skippedInHome.contains($0) }
-            .map { Folder(path: "\(home)/\($0)", repository: nil) }
+            .map { Folder(path: "\(home)/\($0)", repository: nil, checkout: nil) }
         var depth = 1, visited = 0
         while !level.isEmpty, visited < 200_000 {
             visited += level.count
@@ -107,8 +110,9 @@ struct StaleProjectScanner: Sendable {
         return Array(Dictionary(grouping: builds, by: \.repository)).concurrentMap { repository, folders -> [BuildFolder] in
             guard let repository, !foldersInUse.contains(repository), !index.isReferenced(repository),
                   let last = Self.lastActivity(in: repository, builds: folders.map(\.path), stopAfter: limit), last <= limit else { return [] }
-            return folders.filter { !Self.isCommitted($0.path, in: repository) }.map {
-                BuildFolder(project: ($0.path as NSString).deletingLastPathComponent, path: $0.path, lastActivity: last)
+            // The developer may use the app right from its build folder.
+            return folders.filter { !Self.isCommitted($0.path, in: $0.checkout) && index.lastLaunch(in: $0.path) ?? last <= limit }.map {
+                BuildFolder(path: $0.path, repository: repository, lastActivity: last)
             }
         }.flatMap { $0 }
     }
@@ -122,15 +126,16 @@ struct StaleProjectScanner: Sendable {
         guard !content.folders.contains("conda-meta") else { return ([], []) }
 
         // Submodules and worktrees have a file instead of a folder. A submodule belongs to the repository around it.
-        let repository = content.folders.contains(".git") ? folder.path
-            : folder.repository ?? (content.files.contains(".git") ? folder.path : nil)
+        let isCheckout = content.folders.contains(".git") || content.files.contains(".git")
+        let checkout = isCheckout ? folder.path : folder.checkout
+        let repository = content.folders.contains(".git") ? folder.path : folder.repository ?? checkout
         var builds: [Folder] = [], folders: [Folder] = []
         for name in content.folders {
             let path = "\(folder.path)/\(name)"
             if isRebuildable(name, at: path, next: content) {
-                builds.append(Folder(path: path, repository: repository ?? folder.path))
+                builds.append(Folder(path: path, repository: repository ?? folder.path, checkout: checkout))
             } else if !name.hasPrefix("."), name != "node_modules", !packages.contains((name as NSString).pathExtension.lowercased()) {
-                folders.append(Folder(path: path, repository: repository))
+                folders.append(Folder(path: path, repository: repository, checkout: checkout))
             }
         }
         return (builds, folders)
@@ -147,15 +152,24 @@ struct StaleProjectScanner: Sendable {
         }
     }
 
+    /// Where git keeps its data: `.git` itself or the folder that this file of a worktree or a submodule points to.
+    private static func gitFolder(of checkout: String) -> String {
+        let git = "\(checkout)/.git"
+        guard let text = try? String(contentsOfFile: git, encoding: .utf8), text.hasPrefix("gitdir:") else { return git }
+        let target = text.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        return target.hasPrefix("/") ? target : "\(checkout)/\(target)"
+    }
+
     /// Some teams commit such folders, `Pods` for example. Removing one would show up in git as a change.
-    private static func isCommitted(_ path: String, in repository: String) -> Bool {
-        let file = "\(repository)/.git/index"
+    private static func isCommitted(_ path: String, in checkout: String?) -> Bool {
+        guard let checkout else { return false }
+        let file = "\(gitFolder(of: checkout))/index"
         guard access(file, F_OK) == 0 else { return false }
         // Up to version 3 the index holds full paths, newer ones are shortened and cannot be searched.
         guard let index = try? Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe), index.count > 12, index[7] < 4 else {
             return true
         }
-        let folder = Data("\(path.dropFirst(repository.count + 1))/".utf8)
+        let folder = Data("\(path.dropFirst(checkout.count + 1))/".utf8)
         var rest = index.startIndex..<index.endIndex
         while let match = index.range(of: folder, in: rest) {
             // After a slash it is a folder with the same name somewhere deeper.
@@ -171,7 +185,8 @@ struct StaleProjectScanner: Sendable {
     /// the rest of it all the time.
     private static func lastActivity(in repository: String, builds: [String], stopAfter limit: Date) -> Date? {
         let stopAt = limit.timeIntervalSince1970
-        var newest = ([".git/HEAD", ".git/logs/HEAD"].map { modified("\(repository)/\($0)") } + builds.map(lastBuild)).max() ?? 0
+        let git = gitFolder(of: repository)
+        var newest = (["HEAD", "logs/HEAD"].map { modified("\(git)/\($0)") } + builds.map(lastBuild)).max() ?? 0
 
         guard let root = strdup(repository) else { return nil }
         defer { free(root) }
@@ -190,7 +205,8 @@ struct StaleProjectScanner: Sendable {
                 let path = String(cString: entry.pointee.fts_path)
                 if skipped.contains(path) || path.hasSuffix("/.git") { fts_set(tree, entry, FTS_SKIP) }
             case FTS_F:
-                if entry.name != ".DS_Store" { newest = max(newest, TimeInterval(info.st_mtimespec.tv_sec)) }
+                // The inode tells about a project that was copied here with its old dates.
+                if entry.name != ".DS_Store" { newest = max(newest, TimeInterval(max(info.st_mtimespec.tv_sec, info.st_ctimespec.tv_sec))) }
             default:
                 continue
             }

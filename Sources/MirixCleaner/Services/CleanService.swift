@@ -84,7 +84,7 @@ final class CleanService: @unchecked Sendable {
             }
 
             group.addTask(priority: .userInitiated) {
-                let items = await Self.scanTempFiles(home: homePath, guardEngine: guardEngine, snapshot: snapshot)
+                let items = await Self.scanTempFiles(home: homePath, foldersInUse: foldersInUse, guardEngine: guardEngine, snapshot: snapshot)
                 let cat = items.isEmpty ? nil : CleanCategory(
                     id: "temp_files",
                     title: "Temporary Files (/tmp)",
@@ -201,12 +201,13 @@ final class CleanService: @unchecked Sendable {
             group.addTask(priority: .userInitiated) {
                 let days = max(effectiveStaleDays, 90)
                 let items = await Self.scanOldDownloads(
-                    home: homePath, olderThanDays: days, now: now, foldersInUse: foldersInUse, guardEngine: guardEngine, snapshot: snapshot
+                    home: homePath, olderThanDays: days, now: now, installed: await installedIndex.value, foldersInUse: foldersInUse,
+                    guardEngine: guardEngine, snapshot: snapshot
                 )
                 let cat = items.isEmpty ? nil : CleanCategory(
                     id: "old_downloads",
                     title: "Old Downloads",
-                    subtitle: "Files in Downloads not opened or changed for \(days)+ days",
+                    subtitle: "Files in Downloads untouched for \(days)+ days",
                     safetyNote: "Your files, unchecked by default",
                     iconName: "arrow.down.circle",
                     items: items
@@ -316,6 +317,7 @@ final class CleanService: @unchecked Sendable {
 
         let homePath = self.home
         let snapshot = await RunningAppSnapshot.capture()
+        let foldersInUse = FoldersInUse.current()
         let guardEngine = SafeDeleteGuard(home: homePath)
         let emptiesTrash = categories.first(where: { $0.id == "trash" })?.allSelected == true
         let keepsInTrash = moveToTrash && !emptiesTrash
@@ -351,9 +353,7 @@ final class CleanService: @unchecked Sendable {
                     let isICloudInstaller = isInstallerCategory && Self.isICloudDownloadsPath(norm, home: homePath)
                     guard Self.lstatExists(norm) else { continue }
                     // Checked before anything is removed: clearing caches inside such a folder changes its date too.
-                    if let seen = item.unchangedSince {
-                        guard let latest = DataAge.newestChange(atPath: norm, stopAfter: seen, maxEntries: .max), latest <= seen else { continue }
-                    }
+                    guard Self.isStillUnused(item, foldersInUse: foldersInUse) else { continue }
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,
@@ -535,6 +535,16 @@ final class CleanService: @unchecked Sendable {
 
         onProgress("Cleanup complete", 1.0)
         return (totalFreed, totalRemoved)
+    }
+
+    /// Hours can pass between the scan and the cleanup. An item offered because nobody uses it is skipped when that is no
+    /// longer true, for a build when somebody is back at the project.
+    private static func isStillUnused(_ item: CleanItem, foldersInUse: FoldersInUse) -> Bool {
+        guard let seen = item.unchangedSince else { return true }
+        let folder = item.project ?? normalizePath(item.path)
+        guard !foldersInUse.contains(folder),
+              let latest = DataAge.newestChange(atPath: folder, stopAfter: seen, maxEntries: .max) else { return false }
+        return latest <= seen
     }
 
     /// Returns true when `~/.Trash` exists as a directory but macOS denies enumeration (Full Disk Access missing).
@@ -2025,6 +2035,7 @@ final class CleanService: @unchecked Sendable {
 
     private static func scanTempFiles(
         home: String,
+        foldersInUse: FoldersInUse,
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
     ) async -> [CleanItem] {
@@ -2051,7 +2062,7 @@ final class CleanService: @unchecked Sendable {
                 let minAge = st.st_uid != geteuid() ? daySeconds : tenMinutes
                 let age = ageSeconds(of: full, now: now)
                 if mode == S_IFDIR {
-                    guard isDirectoryStale(atPath: full, olderThanSeconds: minAge, now: now) else { continue }
+                    guard !foldersInUse.contains(full), isDirectoryStale(atPath: full, olderThanSeconds: minAge, now: now) else { continue }
                 } else {
                     guard age >= minAge else { continue }
                 }
@@ -2081,7 +2092,7 @@ final class CleanService: @unchecked Sendable {
                 }
                 let age = ageSeconds(of: full, now: now)
                 if mode == S_IFDIR {
-                    guard isDirectoryStale(atPath: full, olderThanSeconds: sixtyMinutes, now: now) else { continue }
+                    guard !foldersInUse.contains(full), isDirectoryStale(atPath: full, olderThanSeconds: sixtyMinutes, now: now) else { continue }
                 } else {
                     guard age >= sixtyMinutes else { continue }
                 }
@@ -3215,10 +3226,12 @@ final class CleanService: @unchecked Sendable {
 
         /// Adds data of a removed app. Caches inside may already be listed in other categories, `deduplicateCategories`
         /// takes their size off.
-        func addLeftover(_ name: String, _ path: String, reason: LeftoverScanner.Reason = .notInstalled, lastChange: Date) {
+        func addLeftover(_ name: String, _ path: String, reason: LeftoverScanner.Reason = .notInstalled, note: String = "", lastChange: Date) {
             guard guardEngine.allowsPath(path, snapshot: snapshot, allowUnusedData: true) else { return }
             let days = DataAge.days(since: lastChange, now: now)
-            leftoverPending.append((name, path, "\(reason.rawValue), untouched \(days) days · \(ShellRunner.displayPath(path))", lastChange))
+            leftoverPending.append((
+                name, path, "\(reason.rawValue)\(note), untouched \(days) days · \(ShellRunner.displayPath(path))", lastChange
+            ))
         }
 
         // 1. ~/Library/Caches/*
@@ -3375,7 +3388,10 @@ final class CleanService: @unchecked Sendable {
                     resolvedID = nil
                 }
                 guard let bundleID = resolvedID, isOrphanIdentifier(bundleID), let change = scanner.quietSince(full) else { continue }
-                addLeftover("Container · \(bundleID)", full, lastChange: change)
+                // Sandboxed apps keep what the user made with them right here.
+                let documents = (try? fm.contentsOfDirectory(atPath: "\(full)/Data/Documents")) ?? []
+                let hasDocuments = documents.contains { !$0.hasPrefix(".") }
+                addLeftover("Container · \(bundleID)", full, note: hasDocuments ? ", has documents" : "", lastChange: change)
             }
         }
 
@@ -3571,12 +3587,13 @@ final class CleanService: @unchecked Sendable {
         return zip(folders, sizes).filter { $0.1 >= 10_000_000 }.map { folder, size in
             let days = DataAge.days(since: folder.lastActivity, now: scanner.now)
             return CleanItem(
-                name: (folder.project as NSString).lastPathComponent,
+                name: ((folder.path as NSString).deletingLastPathComponent as NSString).lastPathComponent,
                 path: folder.path,
                 sizeBytes: size,
                 detail: "project untouched \(days) days · \(ShellRunner.displayPath(folder.path))",
                 requiresAdmin: needsAdminPrivilege(path: folder.path),
                 unchangedSince: scanner.now,
+                project: folder.repository,
                 isSelected: false
             )
         }.sorted { $0.sizeBytes > $1.sizeBytes }
@@ -3586,6 +3603,7 @@ final class CleanService: @unchecked Sendable {
         home: String,
         olderThanDays days: Int,
         now: Date,
+        installed: InstalledSoftwareIndex,
         foldersInUse: FoldersInUse,
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
@@ -3594,12 +3612,14 @@ final class CleanService: @unchecked Sendable {
         let root = "\(home)/Downloads"
         guard isDirectoryNoFollow(root), let entries = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
 
-        // macOS writes the date of every opening into the file itself, which changes its inode, so the newest change covers
-        // downloads that were only opened or moved here.
+        // macOS writes the date of opening into a document itself, which changes its inode, so the newest change covers
+        // documents that were only opened or moved here. Apps do not get such a date.
         let found = entries.filter { !$0.hasPrefix(".") }.compactMap { entry -> (path: String, lastUse: Date)? in
             let path = "\(root)/\(entry)"
-            guard !foldersInUse.contains(path),
-                  let lastUse = DataAge.newestChange(atPath: path, stopAfter: limit, countsFolders: true), lastUse <= limit,
+            // Tools such as platform-tools are often unpacked right here and used every day from a shell.
+            guard !foldersInUse.contains(path), !installed.isReferenced(path),
+                  let change = DataAge.newestChange(atPath: path, stopAfter: limit, countsFolders: true), change <= limit,
+                  let lastUse = [change, installed.lastLaunch(in: path)].compactMap({ $0 }).max(), lastUse <= limit,
                   !LeftoverScanner.isIrreplaceable(path),
                   guardEngine.allowsPath(path, snapshot: snapshot, allowUnusedData: true, checkRunningOwner: false) else { return nil }
             return (path, lastUse)
@@ -3610,7 +3630,7 @@ final class CleanService: @unchecked Sendable {
                 name: (file.path as NSString).lastPathComponent,
                 path: file.path,
                 sizeBytes: size,
-                detail: "not opened for \(DataAge.days(since: file.lastUse, now: now)) days · \(ShellRunner.displayPath(file.path))",
+                detail: "untouched \(DataAge.days(since: file.lastUse, now: now)) days · \(ShellRunner.displayPath(file.path))",
                 requiresAdmin: needsAdminPrivilege(path: file.path),
                 unchangedSince: file.lastUse,
                 isSelected: false
@@ -4252,9 +4272,9 @@ final class CleanService: @unchecked Sendable {
                 if claimedExactLower.contains(lower) { continue }
                 var item = item
                 if claimedAncestorsLower.contains(lower) {
-                    // Part of this folder is already listed. A folder nobody uses is still offered as a whole, without
+                    // Part of this folder is already listed. Data of a removed app is still offered as a whole, without
                     // the size of that part.
-                    guard item.unchangedSince != nil else { continue }
+                    guard cat.id == "app_leftovers", item.unchangedSince != nil else { continue }
                     let listed = out.flatMap(\.items).filter { normalizePath($0.path).lowercased().hasPrefix(lower + "/") }
                     item = item.with(sizeBytes: max(0, item.sizeBytes - listed.reduce(0) { $0 + $1.sizeBytes }))
                 }

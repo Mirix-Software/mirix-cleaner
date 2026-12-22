@@ -52,8 +52,7 @@ struct LeftoverScanner: Sendable {
             guard !Self.isIdentifier(name), !index.isSystem(folder: name), !index.owns(identifier: name) else { return nil }
             let isRemovedApp = hasTraceOfRemovedApp(folder: name)
             guard isRemovedApp || !(isShared || index.owns(folder: name)), !isShared || !holdsPrograms(path),
-                  // A vendor or a game engine with a folder per app: `Epic/Fortnite`.
-                  !Self.folders(in: path).contains(where: index.isApp) else { return nil }
+                  !holdsInstalledApp(path) else { return nil }
 
             let isApp = isRemovedApp || looksLikeWebAppProfile(path)
             guard let change = quietSince(path, days: isApp ? staleDays : unknownOwnerDays) else { return nil }
@@ -85,6 +84,12 @@ struct LeftoverScanner: Sendable {
         ]
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
         return entries.filter(marks.contains).count >= 3
+    }
+
+    /// A vendor or a game engine with a folder per app: `Epic/Fortnite`, `Godot/app_userdata/Brotato`.
+    private func holdsInstalledApp(_ path: String) -> Bool {
+        let folders = Self.folders(in: path)
+        return folders.contains(where: index.isApp) || folders.contains { Self.folders(in: "\(path)/\($0)").contains(where: index.isApp) }
     }
 
     private func holdsPrograms(_ path: String) -> Bool {
@@ -194,33 +199,72 @@ struct LeftoverScanner: Sendable {
     }
 }
 
-/// Folders that running programs were started from or work in.
+/// Folders that running programs work with: they were started from there, have it as the working folder or in their
+/// arguments, or keep a file open in it.
 struct FoldersInUse: Sendable {
-    private let paths: Set<String>
+    private var folders = Set<String>()
 
-    init(paths: Set<String>) {
-        self.paths = Set(paths.map { $0.lowercased() })
+    init(paths: some Sequence<String>) {
+        for path in paths {
+            var path = path.lowercased()
+            // Every folder around a used file is in use too.
+            while folders.insert(path).inserted, let slash = path.lastIndex(of: "/"), slash != path.startIndex {
+                path = String(path[..<slash])
+            }
+        }
+    }
+
+    func contains(_ folder: String) -> Bool {
+        folders.contains(folder.lowercased())
     }
 
     static func current() -> FoldersInUse {
         var pids = [pid_t](repeating: 0, count: 8192)
         let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        var found = Set<String>()
-        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        for pid in pids.prefix(Int(max(0, count))) where pid > 0 {
-            if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 { found.insert(String(cString: buffer)) }
+        return FoldersInUse(paths: pids.prefix(Int(max(0, count))).filter { $0 > 0 }.flatMap { pid -> [String] in
+            var program = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            let hasPath = proc_pidpath(pid, &program, UInt32(program.count)) > 0
             var info = proc_vnodepathinfo()
             let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
-            if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size {
-                found.insert(withUnsafeBytes(of: &info.pvi_cdir.vip_path) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) })
-            }
-        }
-        return FoldersInUse(paths: found)
+            let hasFolder = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size
+            return (hasPath ? [String(cString: program)] : []) + (hasFolder ? [path(info.pvi_cdir.vip_path)] : [])
+                + arguments(of: pid) + openFiles(of: pid)
+        })
     }
 
-    func contains(_ folder: String) -> Bool {
-        let folder = folder.lowercased()
-        return paths.contains { $0 == folder || $0.hasPrefix(folder + "/") }
+    /// Paths in the command line, for scripts that an interpreter runs from another folder.
+    private static func arguments(of pid: pid_t) -> [String] {
+        var name = [CTL_KERN, KERN_PROCARGS2, pid], size = 0
+        guard sysctl(&name, 3, nil, &size, nil, 0) == 0, size > 4 else { return [] }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&name, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return [] }
+        // The number of arguments, the path of the program, the arguments. The environment after them is left alone.
+        let count = buffer.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
+        return buffer[4..<size].split(separator: 0).prefix(max(0, count) + 1).compactMap { bytes in
+            let word = String(decoding: bytes, as: UTF8.self)
+            if word.hasPrefix("/") { return word }
+            return word.range(of: "=/").map { String(word[word.index(before: $0.upperBound)...]) }
+        }
+    }
+
+    /// A virtual machine keeps thousands of files open after it has seen a shared folder once. That says nothing about
+    /// their use, so such programs are left out.
+    private static func openFiles(of pid: pid_t) -> [String] {
+        let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        let entry = MemoryLayout<proc_fdinfo>.stride
+        guard size > 0, Int(size) / entry < 5_000 else { return [] }
+        var files = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / entry)
+        let filled = Int(max(0, proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &files, size))) / entry
+        return files.prefix(filled).filter { $0.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) }.compactMap { file in
+            var info = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            return proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size ? path(info.pvip.vip_path) : nil
+        }
+    }
+
+    /// The system returns a path as a fixed array of characters.
+    private static func path<Characters>(_ characters: Characters) -> String {
+        withUnsafeBytes(of: characters) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
     }
 }
 
