@@ -88,6 +88,12 @@ enum LeftoverChecks {
         other.data("Zorblax")
         check("in a folder that Spotlight skips", other.offered().isEmpty)
 
+        // The app was moved to a disk that is not connected now, a link to it is still here.
+        let moved = FixtureMac()
+        moved.link("/Applications/Zorblax.app", to: "/Volumes/Big/Zorblax.app")
+        moved.webData("Zorblax")
+        check("an app on a disk that is not connected", moved.offered().isEmpty && moved.index.owns(identifier: "com.marsh.zorblax"), "\(moved.offered())")
+
         // Saves are in a folder of the publisher, and the app inside has another name.
         let game = FixtureMac()
         game.bundle("/Applications/Steam.app", id: "com.valvesoftware.steam")

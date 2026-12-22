@@ -407,7 +407,12 @@ struct InstalledSoftwareIndex: Sendable {
         for entry in entries(of: dir) {
             let full = "\(dir)/\(entry)"
             if entry.lowercased().hasSuffix(".app") {
-                if let app = realPath(full) { apps.insert(app) }
+                if let app = realPath(full) {
+                    apps.insert(app)
+                } else if (try? FileManager.default.destinationOfSymbolicLink(atPath: full))?.contains("/Volumes/") == true {
+                    // The app was moved to a disk that is not connected now. Its name is still known.
+                    apps.insert(full)
+                }
             } else if depth > 0, isFolder(full), !entry.contains(".") || depth > 1 {
                 collectApps(in: full, depth: depth - 1, into: &apps)
             }
