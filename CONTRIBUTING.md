@@ -89,4 +89,5 @@ Build and verify the macOS app bundle locally:
 ```sh
 ./Scripts/build_app.sh
 codesign --verify --deep --strict "dist/Mirix Cleaner.app"
+./Scripts/run_checks.sh
 ```

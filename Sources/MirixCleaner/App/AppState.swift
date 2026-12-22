@@ -686,6 +686,10 @@ final class AppState {
         cleanCategories.reduce(0) { $0 + $1.selectedCount }
     }
 
+    var userDataDeletedForGood: [CleanItem] {
+        cleanCategories.userDataDeletedForGood(moveToTrash: moveCachesToTrash)
+    }
+
     func startCleanScan() async {
         if case .scanning = cleanPhase { return }
         if case .cleaning = cleanPhase { return }
@@ -722,7 +726,7 @@ final class AppState {
         cleanCategories[idx].isExpanded.toggle()
     }
 
-    func runCleanSelected() async {
+    func runCleanSelected(keepsUserData: Bool = false) async {
         if case .cleaning = cleanPhase { return }
         if case .scanning = cleanPhase { return }
         guard !isEmptyingTrash else { return }
@@ -732,7 +736,8 @@ final class AppState {
         cleanPhase = .cleaning(currentItem: selected[0].name, progress: 0)
         let result = await cleanService.executeClean(
             categories: cleanCategories,
-            moveToTrash: moveCachesToTrash
+            moveToTrash: moveCachesToTrash,
+            keepsUserData: keepsUserData
         ) { [weak self] name, progress in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -747,6 +752,7 @@ final class AppState {
         for idx in cleanCategories.indices {
             cleanCategories[idx].items.removeAll { removedPaths.contains($0.path) && !AppsService.pathExists($0.path) }
         }
+        cleanCategories.showInTrash(await cleanService.itemsInTrash())
         dropEmptyCleanCategories()
 
         if result.freedBytes > 0 {

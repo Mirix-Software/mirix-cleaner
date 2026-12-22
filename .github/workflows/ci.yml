@@ -23,6 +23,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Check cleanup rules
+        run: ./Scripts/run_checks.sh
+
       - name: Compile and package Mirix Cleaner.app
         run: ./Scripts/build_app.sh
 

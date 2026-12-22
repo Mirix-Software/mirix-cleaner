@@ -19,6 +19,7 @@ final class CleanService: @unchecked Sendable {
     /// Pure native parallel scanner covering all macOS cleanup categories using `FastDiskScanner`.
     func scanAllCategories(
         staleDays: Int = 30,
+        now: Date = Date(),
         onProgress: @escaping @Sendable (String, Int64, Int) -> Void
     ) async -> [CleanCategory] {
         let effectiveStaleDays = max(1, staleDays)
@@ -37,6 +38,14 @@ final class CleanService: @unchecked Sendable {
             onProgress(title, totals.0, totals.1)
         }
 
+        let installedIndex = Task.detached(priority: .userInitiated) {
+            let schedule = await ShellRunner.run(executable: "/usr/bin/crontab", arguments: ["-l"], timeoutSeconds: 3).stdout
+            return InstalledSoftwareIndex(layout: .mac(
+                home: homePath, knownApps: InstalledSoftwareIndex.Layout.spotlightApps(), schedule: schedule
+            ))
+        }
+        let foldersInUse = await Self.foldersInUse(home: homePath)
+
         // Phase 1: Scan specialized categories in parallel so ownership claims prevent double-counting.
         enum Phase1Result: Sendable {
             case trash(CleanCategory?)
@@ -47,6 +56,7 @@ final class CleanService: @unchecked Sendable {
             case devTools(category: CleanCategory?, claimedPrefixes: Set<String>)
             case appCaches(category: CleanCategory?, claimedPrefixes: Set<String>)
             case systemCaches(CleanCategory?)
+            case projects(CleanCategory?)
         }
 
         var collectedCategories: [CleanCategory] = []
@@ -61,7 +71,7 @@ final class CleanService: @unchecked Sendable {
                     title: "Trash",
                     subtitle: isDenied
                         ? "Full Disk Access is needed to empty what is already inside"
-                        : "Emptied last, so nothing removed by this cleanup stays here",
+                        : "Emptied last when checked, only installers and data you keep stay here",
                     safetyNote: "Permanently emptied when cleaned",
                     iconName: "trash",
                     items: items,
@@ -73,7 +83,7 @@ final class CleanService: @unchecked Sendable {
             }
 
             group.addTask(priority: .userInitiated) {
-                let items = await Self.scanTempFiles(home: homePath, guardEngine: guardEngine, snapshot: snapshot)
+                let items = await Self.scanTempFiles(home: homePath, foldersInUse: foldersInUse, guardEngine: guardEngine, snapshot: snapshot)
                 let cat = items.isEmpty ? nil : CleanCategory(
                     id: "temp_files",
                     title: "Temporary Files (/tmp)",
@@ -170,9 +180,26 @@ final class CleanService: @unchecked Sendable {
                 return .systemCaches(cat)
             }
 
+            group.addTask(priority: .userInitiated) {
+                let scanner = StaleProjectScanner(
+                    index: await installedIndex.value, foldersInUse: foldersInUse, staleDays: effectiveStaleDays, now: now
+                )
+                let items = await Self.scanStaleProjects(scanner, home: homePath, guardEngine: guardEngine, snapshot: snapshot)
+                let cat = items.isEmpty ? nil : CleanCategory(
+                    id: "stale_projects",
+                    title: "Old Project Builds",
+                    subtitle: "node_modules, target, .venv and similar in projects untouched for \(effectiveStaleDays)+ days",
+                    safetyNote: "Unchecked by default, rebuilt by the next install or build",
+                    iconName: "shippingbox",
+                    items: items
+                )
+                reportCategory("Old Project Builds", items)
+                return .projects(cat)
+            }
+
             for await outcome in group {
                 switch outcome {
-                case .trash(let c), .tempFiles(let c), .firmware(let c), .installers(let c), .systemCaches(let c):
+                case .trash(let c), .tempFiles(let c), .firmware(let c), .installers(let c), .systemCaches(let c), .projects(let c):
                     if let c { collectedCategories.append(c) }
                 case .browsers(let c, let claims), .devTools(let c, let claims), .appCaches(let c, let claims):
                     claimedPrefixes.formUnion(claims)
@@ -196,14 +223,17 @@ final class CleanService: @unchecked Sendable {
             guardEngine: guardEngine,
             snapshot: snapshot,
             claimedPrefixes: claimedPrefixes,
-            claimedExactPaths: claimedExactPaths
+            claimedExactPaths: claimedExactPaths,
+            installed: await installedIndex.value,
+            foldersInUse: foldersInUse,
+            now: now
         )
 
         if !phase2.leftovers.isEmpty {
             let cat = CleanCategory(
                 id: "app_leftovers",
-                title: "App Leftovers & Orphaned Caches",
-                subtitle: "Inactive reverse-DNS folders, containers, saved states and broken agents from uninstalled apps (\(effectiveStaleDays)+ days)",
+                title: "Leftovers of Removed Apps",
+                subtitle: "Data of apps not found on this Mac or its connected disks, untouched for \(effectiveStaleDays)+ days",
                 safetyNote: "Unchecked by default, review before removing",
                 iconName: "tray.2",
                 items: phase2.leftovers
@@ -235,8 +265,9 @@ final class CleanService: @unchecked Sendable {
             "app_caches": 5,
             "system_caches": 6,
             "temp_files": 7,
-            "app_leftovers": 8,
-            "user_essentials": 9
+            "stale_projects": 8,
+            "app_leftovers": 9,
+            "user_essentials": 10
         ]
         let prioritized = collectedCategories.sorted {
             (categoryPriority[$0.id] ?? Int.max) < (categoryPriority[$1.id] ?? Int.max)
@@ -253,9 +284,12 @@ final class CleanService: @unchecked Sendable {
     /// before removal, batching root-owned paths into a single `osascript` administrator prompt, and
     /// emptying Trash strictly last. With the Trash row checked, items are deleted right away: moving them to
     /// Trash first would leave them there on Macs where the app cannot read `~/.Trash`.
+    ///
+    /// With `keepsUserData` data of removed apps goes to Trash in any case and stays there, like installers do.
     func executeClean(
         categories: [CleanCategory],
         moveToTrash: Bool,
+        keepsUserData: Bool = false,
         onProgress: @escaping @Sendable (String, Double) -> Void,
         passwordProvider: (@Sendable (Int) async -> String?)? = nil
     ) async -> (freedBytes: Int64, removedCount: Int) {
@@ -263,13 +297,14 @@ final class CleanService: @unchecked Sendable {
 
         let homePath = self.home
         let snapshot = await RunningAppSnapshot.capture()
+        let foldersInUse = await Self.foldersInUse(home: homePath)
         let guardEngine = SafeDeleteGuard(home: homePath)
         let emptiesTrash = categories.first(where: { $0.id == "trash" })?.allSelected == true
         let keepsInTrash = moveToTrash && !emptiesTrash
 
-        var nonTrashUserItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool)] = []
+        var nonTrashUserItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool, staysInTrash: Bool)] = []
         var trashUserItems: [CleanItem] = []
-        var adminItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool)] = []
+        var adminItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool, staysInTrash: Bool)] = []
         var trashAdminItems: [CleanItem] = []
         var toolItems: [CleanItem] = []
         var seenPaths = Set<String>()
@@ -277,6 +312,7 @@ final class CleanService: @unchecked Sendable {
         for category in categories {
             let isTrashCategory = category.id == "trash"
             let isInstallerCategory = category.id == "installers"
+            let staysInTrash = isInstallerCategory || (keepsUserData && category.holdsUserData)
             for item in category.items where item.isSelected {
                 switch item.action {
                 case .removePath:
@@ -296,11 +332,16 @@ final class CleanService: @unchecked Sendable {
 
                     let isICloudInstaller = isInstallerCategory && Self.isICloudDownloadsPath(norm, home: homePath)
                     guard Self.lstatExists(norm) else { continue }
+                    // Checked before anything is removed: clearing caches inside such a folder changes its date too.
+                    guard Self.isStillUnused(item, foldersInUse: foldersInUse, home: homePath) else { continue }
+                    // The scan leaves out caches and temporary folders that a program works with, so they are asked about again.
+                    if ["user_essentials", "temp_files"].contains(category.id), foldersInUse.contains(norm) { continue }
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,
                         allowExplicitAICleanupSubpaths: false,
                         allowLocalICloudInstaller: isICloudInstaller,
+                        allowUnusedData: item.unchangedSince != nil,
                         checkRunningOwner: !isInstallerCategory,
                         checkLiveFiles: !isInstallerCategory
                     ) else {
@@ -308,9 +349,9 @@ final class CleanService: @unchecked Sendable {
                     }
 
                     if item.requiresAdmin || Self.needsAdminPrivilege(path: norm) {
-                        adminItems.append((item, isInstallerCategory, isICloudInstaller))
+                        adminItems.append((item, isInstallerCategory, isICloudInstaller, staysInTrash))
                     } else {
-                        nonTrashUserItems.append((item, isInstallerCategory, isICloudInstaller))
+                        nonTrashUserItems.append((item, isInstallerCategory, isICloudInstaller, staysInTrash))
                     }
 
                 case .simctlDeleteUnavailable, .brewCleanup, .dockerPrune, .goCleanCache, .goCleanModCache, .tmutilDelete:
@@ -318,6 +359,9 @@ final class CleanService: @unchecked Sendable {
                 }
             }
         }
+
+        // Folders of removed apps go after the caches inside them, so every item is counted once.
+        nonTrashUserItems = nonTrashUserItems.filter { $0.item.unchangedSince == nil } + nonTrashUserItems.filter { $0.item.unchangedSince != nil }
 
         let totalWork = max(
             nonTrashUserItems.count
@@ -330,7 +374,7 @@ final class CleanService: @unchecked Sendable {
         var completedWork = 0
         var totalFreed: Int64 = 0
         var totalRemoved = 0
-        var trashedInstallerPaths = Set<String>()
+        var keptTrashPaths = Set<String>()
 
         // 1. Non-Trash user-writable path removals run first.
         if !nonTrashUserItems.isEmpty {
@@ -350,18 +394,19 @@ final class CleanService: @unchecked Sendable {
                         snapshot: snapshot,
                         allowExplicitAICleanupSubpaths: false,
                         allowLocalICloudInstaller: entry.isICloudInstaller,
+                        allowUnusedData: item.unchangedSince != nil,
                         checkRunningOwner: !entry.isInstaller,
                         checkLiveFiles: !entry.isInstaller
                     ) else {
                         continue
                     }
 
-                    let shouldTrash = entry.isInstaller ? true : keepsInTrash
+                    let shouldTrash = entry.staysInTrash || keepsInTrash
                     let outcome = ShellRunner.removeItemReturningTrashedPath(atPath: norm, moveToTrash: shouldTrash)
                     if !Self.lstatExists(norm) {
                         freed += item.sizeBytes
                         removed += 1
-                        if entry.isInstaller, let trashedPath = outcome.trashedPath {
+                        if entry.staysInTrash, let trashedPath = outcome.trashedPath {
                             trashed.append(trashedPath)
                         }
                     }
@@ -371,7 +416,7 @@ final class CleanService: @unchecked Sendable {
 
             totalFreed += userResult.0
             totalRemoved += userResult.1
-            trashedInstallerPaths.formUnion(userResult.2.map { Self.normalizePath($0).lowercased() })
+            keptTrashPaths.formUnion(userResult.2.map { Self.normalizePath($0).lowercased() })
             completedWork += nonTrashUserItems.count
         }
 
@@ -386,6 +431,7 @@ final class CleanService: @unchecked Sendable {
                     snapshot: snapshot,
                     allowExplicitAICleanupSubpaths: false,
                     allowLocalICloudInstaller: entry.isICloudInstaller,
+                    allowUnusedData: entry.item.unchangedSince != nil,
                     checkRunningOwner: !entry.isInstaller,
                     checkLiveFiles: !entry.isInstaller
                 ) && Self.isSafeAdminPath(norm, home: homePath)
@@ -399,7 +445,7 @@ final class CleanService: @unchecked Sendable {
                 )
                 totalFreed += adminResult.freedBytes
                 totalRemoved += adminResult.removedCount
-                trashedInstallerPaths.formUnion(adminResult.trashedInstallerPaths.map { Self.normalizePath($0).lowercased() })
+                keptTrashPaths.formUnion(adminResult.keptTrashPaths.map { Self.normalizePath($0).lowercased() })
             }
             completedWork += 1
         }
@@ -416,10 +462,10 @@ final class CleanService: @unchecked Sendable {
         }
 
         // 4. Trash emptying runs strictly last. A checked row means the whole Trash as it is now, not as it was
-        //    during the scan; only installers moved by this run stay there for recovery.
+        //    during the scan; only installers and data moved by this run on purpose stay there for recovery.
         if emptiesTrash {
             let current = await Self.scanTrash(home: homePath).filter {
-                !trashedInstallerPaths.contains(Self.normalizePath($0.path).lowercased())
+                !keptTrashPaths.contains(Self.normalizePath($0.path).lowercased())
             }
             trashUserItems = current.filter { !$0.requiresAdmin }
             trashAdminItems = current.filter(\.requiresAdmin)
@@ -471,6 +517,38 @@ final class CleanService: @unchecked Sendable {
 
         onProgress("Cleanup complete", 1.0)
         return (totalFreed, totalRemoved)
+    }
+
+    /// Containers work with folders of this Mac too, and Docker tells about them at its socket. `curl` of macOS asks, because
+    /// the tool of Docker can be in the home folder, and a program from there must not get the rights of this app.
+    private static func foldersInUse(home: String) async -> FoldersInUse {
+        let sockets = [".docker/run/docker.sock", ".orbstack/run/docker.sock", ".colima/default/docker.sock", ".rd/docker.sock"]
+        var containers: [String] = []
+        for socket in ["/var/run/docker.sock"] + sockets.map({ "\(home)/\($0)" }) where FileManager.default.fileExists(atPath: socket) {
+            containers.append(await ShellRunner.run(
+                executable: "/usr/bin/curl",
+                arguments: ["-q", "--silent", "--noproxy", "*", "--unix-socket", socket, "http://localhost/containers/json"],
+                timeoutSeconds: 1
+            ).stdout)
+        }
+        return .current(containers: containers)
+    }
+
+    /// Hours can pass between the scan and the cleanup. An item offered because nobody uses it is skipped when that is no
+    /// longer true, for a build when somebody is back at the project.
+    private static func isStillUnused(_ item: CleanItem, foldersInUse: FoldersInUse, home: String) -> Bool {
+        guard let seen = item.unchangedSince else { return true }
+        let path = normalizePath(item.path)
+        if let project = item.project {
+            return !foldersInUse.contains(project) && StaleProjectScanner.isQuiet(project, build: path, since: seen)
+                && InstalledSoftwareIndex.lastLaunch(anywhereIn: path, home: home).map { $0 <= seen } ?? true
+        }
+        return !foldersInUse.contains(path)
+            && LeftoverScanner.lastActivity(in: path, home: home, stopAfter: seen, maxEntries: .max).map { $0 <= seen } ?? false
+    }
+
+    func itemsInTrash() async -> [CleanItem] {
+        await Self.scanTrash(home: home)
     }
 
     /// Returns true when `~/.Trash` exists as a directory but macOS denies enumeration (Full Disk Access missing).
@@ -1566,6 +1644,7 @@ final class CleanService: @unchecked Sendable {
             snapshot: RunningAppSnapshot,
             allowExplicitAICleanupSubpaths: Bool = false,
             allowLocalICloudInstaller: Bool = false,
+            allowUnusedData: Bool = false,
             checkRunningOwner: Bool = true,
             checkLiveFiles: Bool = true
         ) -> Bool {
@@ -1621,8 +1700,13 @@ final class CleanService: @unchecked Sendable {
                 lowerPath == comfyUICacheRoot || lowerPath.hasPrefix(comfyUICacheRoot + "/")
             )
 
+            // Settings of an IDE version that is not installed. The rest of the JetBrains folder stays protected.
+            let isUnusedIDEFolder = allowUnusedData
+                && LeftoverScanner.isVersionedIDEFolder((path as NSString).lastPathComponent)
+                && lowerComponents.dropLast().last == "jetbrains"
+
             // Layer 2: default whitelist patterns + optional user patterns (case-folded).
-            if !isPermittedICloudInstaller && !isAllowedPlaywrightCache && !isAllowedComfyUICache {
+            if !isPermittedICloudInstaller && !isAllowedPlaywrightCache && !isAllowedComfyUICache && !isUnusedIDEFolder {
                 if Self.matchesAnyPattern(lowerPath: lowerPath, lowerPatterns: defaultWhitelistPatterns) {
                     return false
                 }
@@ -1801,7 +1885,8 @@ final class CleanService: @unchecked Sendable {
             }
 
             // Layer 4/5 filesystem checks: live UNIX sockets, active SQLite sidecars, compiled model caches.
-            if checkLiveFiles {
+            // Unused data is proven idle by its age instead: a removed app leaves its database journals behind forever.
+            if checkLiveFiles && !allowUnusedData {
                 if mode == S_IFDIR {
                     if CleanService.containsLiveSocketOrActiveSQLite(atPath: path, maxDepth: 2) {
                         return false
@@ -1954,6 +2039,7 @@ final class CleanService: @unchecked Sendable {
 
     private static func scanTempFiles(
         home: String,
+        foldersInUse: FoldersInUse,
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
     ) async -> [CleanItem] {
@@ -1980,7 +2066,7 @@ final class CleanService: @unchecked Sendable {
                 let minAge = st.st_uid != geteuid() ? daySeconds : tenMinutes
                 let age = ageSeconds(of: full, now: now)
                 if mode == S_IFDIR {
-                    guard isDirectoryStale(atPath: full, olderThanSeconds: minAge, now: now) else { continue }
+                    guard !foldersInUse.contains(full), isDirectoryStale(atPath: full, olderThanSeconds: minAge, now: now) else { continue }
                 } else {
                     guard age >= minAge else { continue }
                 }
@@ -2010,7 +2096,7 @@ final class CleanService: @unchecked Sendable {
                 }
                 let age = ageSeconds(of: full, now: now)
                 if mode == S_IFDIR {
-                    guard isDirectoryStale(atPath: full, olderThanSeconds: sixtyMinutes, now: now) else { continue }
+                    guard !foldersInUse.contains(full), isDirectoryStale(atPath: full, olderThanSeconds: sixtyMinutes, now: now) else { continue }
                 } else {
                     guard age >= sixtyMinutes else { continue }
                 }
@@ -3058,14 +3144,14 @@ final class CleanService: @unchecked Sendable {
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot,
         claimedPrefixes: Set<String>,
-        claimedExactPaths: Set<String>
+        claimedExactPaths: Set<String>,
+        installed: InstalledSoftwareIndex,
+        foldersInUse: FoldersInUse,
+        now: Date
     ) async -> (userEssentials: [CleanItem], leftovers: [CleanItem]) {
         let fm = FileManager.default
-        let now = Date()
-        let staleSeconds = TimeInterval(staleDays) * daySeconds
         let safetyFloorDays = max(staleDays, 30)
         let safetyFloorSeconds = TimeInterval(safetyFloorDays) * daySeconds
-        let installed = collectInstalledIdentifiers(home: home, snapshot: snapshot)
 
         // Build case-folded exact + ancestor sets so ancestor/descendant claims resolve in O(depth).
         var claimedLowerExact = Set<String>()
@@ -3123,8 +3209,8 @@ final class CleanService: @unchecked Sendable {
                 && !lower.hasPrefix("group.")
                 && !lowerStripped.hasPrefix("com.apple.")
                 && !lowerStripped.hasPrefix("group.")
-                && !installed.matches(identifier: rawID)
-                && !installed.matches(identifier: stripped)
+                && !installed.owns(identifier: rawID)
+                && !installed.owns(identifier: stripped)
                 && !snapshot.isOwnerLikelyRunning(forIdentifier: rawID)
                 && !snapshot.isOwnerLikelyRunning(forIdentifier: stripped)
                 && !isRegisteredInstalledApp(rawID)
@@ -3132,24 +3218,47 @@ final class CleanService: @unchecked Sendable {
         }
 
         var userPending: [(name: String, path: String, detail: String)] = []
-        var leftoverPending: [(name: String, path: String, detail: String)] = []
+        var leftoverPending: [(name: String, path: String, detail: String, lastChange: Date?)] = []
+
+        let scanner = LeftoverScanner(
+            index: installed,
+            foldersInUse: foldersInUse,
+            removedIdentifiers: Set(leftIdentifiers(home: home).filter(isOrphanIdentifier)),
+            staleDays: staleDays,
+            now: now
+        )
+
+        /// Adds data of a removed app. Caches inside may already be listed in other categories, `deduplicateCategories`
+        /// takes their size off.
+        func addLeftover(_ item: LeftoverScanner.Leftover, hasDocuments: Bool = false) {
+            guard guardEngine.allowsPath(item.path, snapshot: snapshot, allowUnusedData: true) else { return }
+            // A narrow window cuts the middle of the line, so warnings go first.
+            let detail = [
+                LeftoverScanner.mayHoldPasswords(item.path) ? "may hold passwords" : nil, hasDocuments ? "has documents" : nil,
+                item.reason.rawValue, "untouched \(DataAge.days(since: item.lastChange, now: now)) days"
+            ].compactMap { $0 }.joined(separator: ", ")
+            leftoverPending.append((item.name, item.path, "\(detail) · \(ShellRunner.displayPath(item.path))", item.lastChange))
+        }
+
+        /// A quiet folder of a removed app in `Caches` or `Logs` is a leftover, everything else there is an ordinary cache.
+        /// A folder that has to stay is neither: a job or a running program can live right in its cache.
+        func addCache(_ name: String, _ path: String, identifier: String) {
+            guard !isClaimed(path), !scanner.isUsed(path) else { return }
+            if isReverseDNSIdentifier(identifier), isDirectoryNoFollow(path) {
+                if isOrphanIdentifier(identifier), let item = scanner.leftover(name, at: path, identifier: identifier, unsureDays: staleDays) {
+                    return addLeftover(item)
+                }
+                if LeftoverScanner.isIrreplaceable(path) { return }
+            }
+            guard guardEngine.allowsPath(path, snapshot: snapshot, checkRunningOwner: true) else { return }
+            userPending.append((name, path, ShellRunner.displayPath(path)))
+        }
 
         // 1. ~/Library/Caches/*
         let userCaches = "\(home)/Library/Caches"
         if !isSymlink(userCaches), let entries = try? fm.contentsOfDirectory(atPath: userCaches) {
             for entry in entries where !entry.hasPrefix(".") {
-                let full = "\(userCaches)/\(entry)"
-                guard !isClaimed(full),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) else {
-                    continue
-                }
-                if isOrphanIdentifier(entry),
-                   isDirectoryNoFollow(full),
-                   isDirectoryStale(atPath: full, olderThanSeconds: staleSeconds, now: now) {
-                    leftoverPending.append((entry, full, ShellRunner.displayPath(full)))
-                } else {
-                    userPending.append((entry, full, ShellRunner.displayPath(full)))
-                }
+                addCache(entry, "\(userCaches)/\(entry)", identifier: entry)
             }
         }
 
@@ -3157,18 +3266,7 @@ final class CleanService: @unchecked Sendable {
         let userLogs = "\(home)/Library/Logs"
         if !isSymlink(userLogs), let entries = try? fm.contentsOfDirectory(atPath: userLogs) {
             for entry in entries where !entry.hasPrefix(".") {
-                let full = "\(userLogs)/\(entry)"
-                guard !isClaimed(full),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) else {
-                    continue
-                }
-                if isOrphanIdentifier(entry),
-                   isDirectoryNoFollow(full),
-                   isDirectoryStale(atPath: full, olderThanSeconds: staleSeconds, now: now) {
-                    leftoverPending.append(("\(entry) Logs", full, ShellRunner.displayPath(full)))
-                } else {
-                    userPending.append(("\(entry) Logs", full, ShellRunner.displayPath(full)))
-                }
+                addCache("\(entry) Logs", "\(userLogs)/\(entry)", identifier: entry)
             }
         }
 
@@ -3186,21 +3284,27 @@ final class CleanService: @unchecked Sendable {
             }
         }
 
+        // 3b. Update packages that Electron apps keep after installing them. A fresh one may wait for a restart.
+        let updatePackages = "\(home)/Library/Application Support/Caches"
+        if isDirectoryNoFollow(updatePackages), let entries = try? fm.contentsOfDirectory(atPath: updatePackages) {
+            for entry in entries where entry.hasSuffix("-updater") {
+                let full = "\(updatePackages)/\(entry)"
+                guard !isClaimed(full), isDirectoryNoFollow(full), scanner.quietSince(full, days: 7) != nil,
+                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) else { continue }
+                userPending.append(("Downloaded Update · \(entry.dropLast("-updater".count))", full, ShellRunner.displayPath(full)))
+            }
+        }
+
         // 4. ~/Library/Saved Application State/* (> staleDays)
         let savedState = "\(home)/Library/Saved Application State"
         if isDirectoryNoFollow(savedState), let entries = try? fm.contentsOfDirectory(atPath: savedState) {
             for entry in entries where !entry.hasPrefix(".") {
                 let full = "\(savedState)/\(entry)"
                 let rawID = entry.hasSuffix(".savedState") ? String(entry.dropLast(".savedState".count)) : entry
-                guard !isClaimed(full),
-                      ageSeconds(of: full, now: now) >= staleSeconds,
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false),
-                      !snapshot.isOwnerLikelyRunning(forIdentifier: rawID) else {
-                    continue
-                }
+                guard !isClaimed(full), !snapshot.isOwnerLikelyRunning(forIdentifier: rawID) else { continue }
                 if isOrphanIdentifier(rawID) {
-                    leftoverPending.append(("Saved State · \(rawID)", full, ShellRunner.displayPath(full)))
-                } else {
+                    if let item = scanner.leftover("Saved State · \(rawID)", at: full, identifier: rawID) { addLeftover(item) }
+                } else if scanner.quietSince(full) != nil, guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) {
                     userPending.append(("Saved State · \(rawID)", full, ShellRunner.displayPath(full)))
                 }
             }
@@ -3232,7 +3336,7 @@ final class CleanService: @unchecked Sendable {
                     continue
                 }
                 let missingName = (missingApp as NSString).lastPathComponent
-                leftoverPending.append(("Broken Launch Agent · \(entry)", full, "\(ShellRunner.displayPath(full)) · Missing \(missingName)"))
+                leftoverPending.append(("Broken Launch Agent · \(entry)", full, "missing \(missingName) · \(ShellRunner.displayPath(full))", nil))
             }
         }
 
@@ -3269,7 +3373,7 @@ final class CleanService: @unchecked Sendable {
                         continue
                     }
                     let missingName = (missingApp as NSString).lastPathComponent
-                    leftoverPending.append(("Broken Native Host · \(entry)", full, "\(ShellRunner.displayPath(full)) · Missing \(missingName)"))
+                    leftoverPending.append(("Broken Native Host · \(entry)", full, "missing \(missingName) · \(ShellRunner.displayPath(full))", nil))
                 }
             }
         }
@@ -3279,7 +3383,7 @@ final class CleanService: @unchecked Sendable {
         if isDirectoryNoFollow(containersDir), let entries = try? fm.contentsOfDirectory(atPath: containersDir) {
             for entry in entries where !entry.hasPrefix(".") {
                 let full = "\(containersDir)/\(entry)"
-                guard !isClaimed(full), isDirectoryNoFollow(full) else { continue }
+                guard isDirectoryNoFollow(full) else { continue }
                 let resolvedID: String?
                 if isReverseDNSIdentifier(entry) {
                     resolvedID = entry
@@ -3290,13 +3394,11 @@ final class CleanService: @unchecked Sendable {
                 } else {
                     resolvedID = nil
                 }
-                guard let bundleID = resolvedID,
-                      isOrphanIdentifier(bundleID),
-                      isDirectoryStale(atPath: full, olderThanSeconds: staleSeconds, now: now),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true, checkLiveFiles: true) else {
-                    continue
-                }
-                leftoverPending.append(("Container · \(bundleID)", full, ShellRunner.displayPath(full)))
+                guard let bundleID = resolvedID, isOrphanIdentifier(bundleID),
+                      let item = scanner.leftover("Container · \(bundleID)", at: full, identifier: bundleID) else { continue }
+                // Sandboxed apps keep what the user made with them right here.
+                let documents = (try? fm.contentsOfDirectory(atPath: "\(full)/Data/Documents")) ?? []
+                addLeftover(item, hasDocuments: documents.contains { !$0.hasPrefix(".") })
             }
         }
 
@@ -3305,7 +3407,9 @@ final class CleanService: @unchecked Sendable {
             ("Support", "\(home)/Library/Application Support", nil),
             ("HTTP Storage", "\(home)/Library/HTTPStorages", ".binarycookies"),
             ("WebKit", "\(home)/Library/WebKit", nil),
-            ("App Scripts", "\(home)/Library/Application Scripts", nil)
+            ("App Scripts", "\(home)/Library/Application Scripts", nil),
+            ("Support", "/Library/Application Support", nil),
+            ("Helper Tool", "/Library/PrivilegedHelperTools", nil)
         ]
         for root in orphanFolderRoots where isDirectoryNoFollow(root.path) {
             guard let entries = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
@@ -3317,25 +3421,25 @@ final class CleanService: @unchecked Sendable {
                     rawID = entry
                 }
                 let full = "\(root.path)/\(entry)"
-                guard !isClaimed(full),
-                      isOrphanIdentifier(rawID) else {
-                    continue
-                }
-                var st = stat()
-                guard lstat(full, &st) == 0 else { continue }
-                let mode = st.st_mode & S_IFMT
-                guard mode == S_IFDIR || mode == S_IFREG,
-                      (st.st_flags & sfDataless) == 0 else { continue }
-                let stale = mode == S_IFDIR
-                    ? isDirectoryStale(atPath: full, olderThanSeconds: staleSeconds, now: now)
-                    : ageSeconds(of: full, now: now) >= staleSeconds
-                guard stale,
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) else {
-                    continue
-                }
-                leftoverPending.append(("\(root.label) · \(rawID)", full, ShellRunner.displayPath(full)))
+                guard isOrphanIdentifier(rawID), !root.path.hasPrefix("/Library/") || scanner.isLeftForAllUsers(identifier: rawID, at: full),
+                      let item = scanner.leftover("\(root.label) · \(rawID)", at: full, identifier: rawID) else { continue }
+                addLeftover(item)
             }
         }
+
+        // 8b. Folders with any other name: matched against everything installed on this Mac.
+        var found = scanner.supportFolders(in: "\(home)/Library/Application Support")
+        found += scanner.supportFolders(in: "/Library/Application Support", isShared: true)
+        for vendor in ["JetBrains", "Google"] {
+            for root in ["Application Support", "Caches", "Logs"] {
+                found += scanner.oldIDEFolders(in: "\(home)/Library/\(root)/\(vendor)")
+            }
+        }
+        // Reading other apps' shared containers without Full Disk Access makes macOS ask about every one of them.
+        if ShellRunner.hasFullDiskAccess() {
+            found += scanner.groupContainers(in: "\(home)/Library/Group Containers")
+        }
+        found.forEach { addLeftover($0) }
 
         // 9. Orphaned reverse-DNS preference plists (Preferences and Preferences/ByHost).
         let prefsDir = "\(home)/Library/Preferences"
@@ -3343,17 +3447,8 @@ final class CleanService: @unchecked Sendable {
             for entry in entries where !entry.hasPrefix(".") && entry.lowercased().hasSuffix(".plist") {
                 let rawID = (entry as NSString).deletingPathExtension
                 let full = "\(prefsDir)/\(entry)"
-                var st = stat()
-                guard !isClaimed(full),
-                      lstat(full, &st) == 0,
-                      (st.st_mode & S_IFMT) == S_IFREG,
-                      (st.st_flags & sfDataless) == 0,
-                      ageSeconds(of: full, now: now) >= staleSeconds,
-                      isOrphanIdentifier(rawID),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else {
-                    continue
-                }
-                leftoverPending.append(("Prefs · \(rawID)", full, ShellRunner.displayPath(full)))
+                guard isOrphanIdentifier(rawID), let item = scanner.leftover("Prefs · \(rawID)", at: full, identifier: rawID) else { continue }
+                addLeftover(item)
             }
         }
 
@@ -3368,17 +3463,8 @@ final class CleanService: @unchecked Sendable {
                 }
                 let rawID = String(stem[..<dot])
                 let full = "\(byHostDir)/\(entry)"
-                var st = stat()
-                guard !isClaimed(full),
-                      lstat(full, &st) == 0,
-                      (st.st_mode & S_IFMT) == S_IFREG,
-                      (st.st_flags & sfDataless) == 0,
-                      ageSeconds(of: full, now: now) >= staleSeconds,
-                      isOrphanIdentifier(rawID),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else {
-                    continue
-                }
-                leftoverPending.append(("ByHost Prefs · \(rawID)", full, ShellRunner.displayPath(full)))
+                guard isOrphanIdentifier(rawID), let item = scanner.leftover("ByHost Prefs · \(rawID)", at: full, identifier: rawID) else { continue }
+                addLeftover(item)
             }
         }
 
@@ -3429,7 +3515,8 @@ final class CleanService: @unchecked Sendable {
         }
 
         let uniqueUser = deduplicatePending(userPending)
-        let uniqueLeftovers = deduplicatePending(leftoverPending)
+        var seenLeftovers = Set<String>()
+        let uniqueLeftovers = leftoverPending.filter { seenLeftovers.insert(normalizePath($0.path).lowercased()).inserted }
         let userSizes = await parallelSizes(paths: uniqueUser.map(\.path))
         let leftoverSizes = await parallelSizes(paths: uniqueLeftovers.map(\.path))
 
@@ -3455,6 +3542,7 @@ final class CleanService: @unchecked Sendable {
                 detail: entry.detail,
                 requiresAdmin: needsAdminPrivilege(path: entry.path),
                 action: .removePath,
+                unchangedSince: entry.lastChange,
                 isSelected: false
             ))
         }
@@ -3465,6 +3553,57 @@ final class CleanService: @unchecked Sendable {
         }
 
         return (userItems.sorted { $0.sizeBytes > $1.sizeBytes }, leftoverItems)
+    }
+
+    /// Identifiers that apps leave in preferences, caches and containers. Install receipts are no proof: packages without an
+    /// app have one while they are installed.
+    private static func leftIdentifiers(home: String) -> Set<String> {
+        var found = Set<String>()
+        let folders = [
+            "Preferences", "Preferences/ByHost", "Caches", "HTTPStorages", "WebKit", "Saved Application State",
+            "Application Scripts", "Containers"
+        ].map { "\(home)/Library/\($0)" }
+        for folder in folders {
+            for entry in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] where !entry.hasPrefix(".") {
+                var id = entry
+                for suffix in [".plist", ".binarycookies", ".savedState"] where id.hasSuffix(suffix) {
+                    id.removeLast(suffix.count)
+                }
+                // Per-machine preferences end with the hardware UUID.
+                if let dot = id.lastIndex(of: "."), UUID(uuidString: String(id[id.index(after: dot)...])) != nil {
+                    id = String(id[..<dot])
+                }
+                found.insert(id)
+            }
+        }
+        return found
+    }
+
+    // MARK: - Old project builds
+
+    private static func scanStaleProjects(
+        _ scanner: StaleProjectScanner,
+        home: String,
+        guardEngine: SafeDeleteGuard,
+        snapshot: RunningAppSnapshot
+    ) async -> [CleanItem] {
+        let folders = scanner.buildFolders(in: home).filter {
+            guardEngine.allowsPath($0.path, snapshot: snapshot, allowUnusedData: true, checkRunningOwner: false)
+        }
+        let sizes = await parallelSizes(paths: folders.map(\.path))
+        return zip(folders, sizes).filter { $0.1 >= 10_000_000 }.map { folder, size in
+            let days = DataAge.days(since: folder.lastActivity, now: scanner.now)
+            return CleanItem(
+                name: ((folder.path as NSString).deletingLastPathComponent as NSString).lastPathComponent,
+                path: folder.path,
+                sizeBytes: size,
+                detail: "project untouched \(days) days · \(ShellRunner.displayPath(folder.path))",
+                requiresAdmin: needsAdminPrivilege(path: folder.path),
+                unchangedSince: scanner.now,
+                project: folder.repository,
+                isSelected: false
+            )
+        }.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 
     // MARK: - Category 7: Device Firmware (*.ipsw)
@@ -3785,123 +3924,6 @@ final class CleanService: @unchecked Sendable {
             | (UInt64(readUInt32LE(bytes, at: offset + 4)) << 32)
     }
 
-    // MARK: - Installed App & Caskroom Index (for App Leftovers)
-
-    private struct InstalledIndex: Sendable {
-        let bundleIDs: Set<String>
-        let caskTokens: Set<String>
-
-        func matches(identifier: String) -> Bool {
-            let lower = identifier.lowercased()
-            if bundleIDs.contains(lower) { return true }
-            if bundleIDs.contains(where: { lower.hasPrefix($0 + ".") || $0.hasPrefix(lower + ".") }) {
-                return true
-            }
-            let parts = lower.split(separator: ".")
-            if let last = parts.last, last.count >= 3, caskTokens.contains(String(last)) {
-                return true
-            }
-            return false
-        }
-    }
-
-    private static func collectInstalledIdentifiers(home: String, snapshot: RunningAppSnapshot) -> InstalledIndex {
-        let fm = FileManager.default
-        var bundleIDs = snapshot.bundleIDs
-
-        func recordBundleID(fromBundle bundlePath: String) {
-            let resolvedBundle = isSymlink(bundlePath) ? canonicalizePath(bundlePath) : bundlePath
-            guard let resolvedBundle, !isInsideTrash(resolvedBundle, home: home) else { return }
-            let plistPath = "\(resolvedBundle)/Contents/Info.plist"
-            guard let dict = readSmallPlist(atPath: plistPath),
-                  let bid = dict["CFBundleIdentifier"] as? String,
-                  !bid.isEmpty else {
-                return
-            }
-            bundleIDs.insert(bid.lowercased())
-        }
-
-        func recordEmbeddedBundles(inApp appPath: String) {
-            let embeddedDirs: [(path: String, suffixes: [String])] = [
-                ("\(appPath)/Contents/PlugIns", [".appex", ".app"]),
-                ("\(appPath)/Contents/Library/LoginItems", [".app"]),
-                ("\(appPath)/Contents/XPCServices", [".xpc"]),
-                ("\(appPath)/Contents/Frameworks", [".app"])
-            ]
-            for target in embeddedDirs where isDirectoryNoFollow(target.path) {
-                guard let children = try? fm.contentsOfDirectory(atPath: target.path) else { continue }
-                for child in children where !child.hasPrefix(".") {
-                    let lower = child.lowercased()
-                    if target.suffixes.contains(where: { lower.hasSuffix($0) }) {
-                        let full = "\(target.path)/\(child)"
-                        recordBundleID(fromBundle: full)
-                        if lower.hasSuffix(".app") {
-                            let nestedPlugins = "\(full)/Contents/PlugIns"
-                            if isDirectoryNoFollow(nestedPlugins),
-                               let pChildren = try? fm.contentsOfDirectory(atPath: nestedPlugins) {
-                                for pChild in pChildren where pChild.lowercased().hasSuffix(".appex") {
-                                    recordBundleID(fromBundle: "\(nestedPlugins)/\(pChild)")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let appRoots: [(path: String, maxDepth: Int)] = [
-            ("/Applications", 2),
-            ("/System/Applications", 2),
-            ("/System/Applications/Utilities", 2),
-            ("/System/Library/CoreServices", 2),
-            ("\(home)/Applications", 3),
-            ("/Library/PreferencePanes", 1),
-            ("\(home)/Library/PreferencePanes", 1)
-        ]
-
-        func scanAppDir(_ dir: String, depth: Int, maxDepth: Int) {
-            guard isDirectoryNoFollow(dir),
-                  let entries = try? fm.contentsOfDirectory(atPath: dir) else { return }
-            for entry in entries where !entry.hasPrefix(".") {
-                let full = "\(dir)/\(entry)"
-                let lower = entry.lowercased()
-                if lower.hasSuffix(".app") {
-                    let resolved = isSymlink(full) ? canonicalizePath(full) : full
-                    if let resolved, !isInsideTrash(resolved, home: home) {
-                        recordBundleID(fromBundle: resolved)
-                        recordEmbeddedBundles(inApp: resolved)
-                    }
-                } else if lower.hasSuffix(".appex") || lower.hasSuffix(".xpc") || lower.hasSuffix(".prefpane") {
-                    recordBundleID(fromBundle: full)
-                } else if depth < maxDepth && isDirectoryNoFollow(full) {
-                    let ext = (lower as NSString).pathExtension
-                    if ext == "framework" || ext == "bundle" || ext == "plugin" || ext == "prefpane" {
-                        continue
-                    }
-                    scanAppDir(full, depth: depth + 1, maxDepth: maxDepth)
-                }
-            }
-        }
-        for root in appRoots {
-            scanAppDir(root.path, depth: 0, maxDepth: root.maxDepth)
-        }
-
-        var packageTokens = Set<String>()
-        for root in [
-            "/opt/homebrew/Caskroom",
-            "/usr/local/Caskroom",
-            "/opt/homebrew/Cellar",
-            "/usr/local/Cellar"
-        ] {
-            if isDirectoryNoFollow(root), let entries = try? fm.contentsOfDirectory(atPath: root) {
-                for entry in entries where !entry.hasPrefix(".") {
-                    packageTokens.insert(entry.lowercased())
-                }
-            }
-        }
-        return InstalledIndex(bundleIDs: bundleIDs, caskTokens: packageTokens)
-    }
-
     // MARK: - Admin Batch Elevation & Tool Actions
 
     private static func isSafeAdminPath(_ path: String, home: String) -> Bool {
@@ -3961,27 +3983,27 @@ final class CleanService: @unchecked Sendable {
     }
 
     private static func removeAdminItemsBatched(
-        _ items: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool)],
+        _ items: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool, staysInTrash: Bool)],
         moveToTrash: Bool,
         home: String
-    ) async -> (freedBytes: Int64, removedCount: Int, trashedInstallerPaths: [String]) {
+    ) async -> (freedBytes: Int64, removedCount: Int, keptTrashPaths: [String]) {
         let uid = getuid()
         let gid = getgid()
-        var planned: [(item: CleanItem, norm: String, dest: String?, isInstaller: Bool)] = []
+        var planned: [(item: CleanItem, norm: String, dest: String?, staysInTrash: Bool)] = []
         var commands: [String] = []
 
         for entry in items {
             let norm = normalizePath(entry.item.path)
             guard isSafeAdminPath(norm, home: home) else { continue }
-            if moveToTrash || entry.isInstaller {
+            if moveToTrash || entry.staysInTrash {
                 guard let dest = safeTrashDestinationPath(for: norm, home: home) else { continue }
                 commands.append(
                     "/bin/mv -n -- \(shellSingleQuote(norm)) \(shellSingleQuote(dest)) && /usr/sbin/chown -Rh \(uid):\(gid) -- \(shellSingleQuote(dest))"
                 )
-                planned.append((entry.item, norm, dest, entry.isInstaller))
+                planned.append((entry.item, norm, dest, entry.staysInTrash))
             } else {
                 commands.append("/bin/rm -rf -- \(shellSingleQuote(norm))")
-                planned.append((entry.item, norm, nil, entry.isInstaller))
+                planned.append((entry.item, norm, nil, entry.staysInTrash))
             }
         }
         guard !commands.isEmpty else { return (0, 0, []) }
@@ -4008,17 +4030,17 @@ final class CleanService: @unchecked Sendable {
         // Verify actual removals directly on disk rather than trusting exit code alone.
         var freed: Int64 = 0
         var removed = 0
-        var trashedInstallerPaths: [String] = []
+        var keptTrashPaths: [String] = []
         for entry in planned {
             if !lstatExists(entry.norm) {
                 freed += entry.item.sizeBytes
                 removed += 1
-                if entry.isInstaller, let dest = entry.dest, lstatExists(dest) {
-                    trashedInstallerPaths.append(dest)
+                if entry.staysInTrash, let dest = entry.dest, lstatExists(dest) {
+                    keptTrashPaths.append(dest)
                 }
             }
         }
-        return (freed, removed, trashedInstallerPaths)
+        return (freed, removed, keptTrashPaths)
     }
 
     private static func removeAdminTrashItemsBatched(_ rawPaths: [String], home: String) async -> Set<String> {
@@ -4215,8 +4237,14 @@ final class CleanService: @unchecked Sendable {
             uniqueItems.reserveCapacity(cat.items.count)
             for item in cat.items {
                 let lower = normalizePath(item.path).lowercased()
-                if claimedExactLower.contains(lower) || claimedAncestorsLower.contains(lower) {
-                    continue
+                if claimedExactLower.contains(lower) { continue }
+                var item = item
+                if claimedAncestorsLower.contains(lower) {
+                    // Part of this folder is already listed. Data of a removed app is still offered as a whole, without
+                    // the size of that part.
+                    guard cat.id == "app_leftovers", item.unchangedSince != nil else { continue }
+                    let listed = out.flatMap(\.items).filter { normalizePath($0.path).lowercased().hasPrefix(lower + "/") }
+                    item = item.with(sizeBytes: max(0, item.sizeBytes - listed.reduce(0) { $0 + $1.sizeBytes }))
                 }
                 var hasClaimedAncestor = false
                 var cursor = (lower as NSString).deletingLastPathComponent
@@ -4775,58 +4803,9 @@ final class CleanService: @unchecked Sendable {
     }
 
     private static func isDirectoryStale(atPath path: String, olderThanSeconds: TimeInterval, now: Date) -> Bool {
-        var rootSt = stat()
-        guard lstat(path, &rootSt) == 0 else { return false }
-        let threshold = now.timeIntervalSince1970 - olderThanSeconds
-        if TimeInterval(rootSt.st_mtimespec.tv_sec) > threshold {
-            return false
-        }
-        guard (rootSt.st_mode & S_IFMT) == S_IFDIR else {
-            return true
-        }
-
-        let maxDepth = 4
-        let maxChecked = 1024
-        var checked = 0
-        var stack: [(path: String, depth: Int)] = [(path, 0)]
-
-        while let current = stack.popLast() {
-            guard let dir = opendir(current.path) else {
-                // Fail safe: unreadable subdirectory counts as not stale.
-                return false
-            }
-            defer { closedir(dir) }
-
-            while let entryPtr = readdir(dir) {
-                let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr -> String in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                        String(cString: $0)
-                    }
-                }
-                if name == "." || name == ".." { continue }
-                checked += 1
-                if checked > maxChecked {
-                    // Fail safe: entry cap hit -> treat as not stale.
-                    return false
-                }
-                let child = "\(current.path)/\(name)"
-                var cst = stat()
-                guard lstat(child, &cst) == 0 else { return false }
-                let mode = cst.st_mode & S_IFMT
-                if mode == S_IFLNK { continue }
-                if TimeInterval(cst.st_mtimespec.tv_sec) > threshold {
-                    return false
-                }
-                if mode == S_IFDIR {
-                    if current.depth >= maxDepth {
-                        // Fail safe: deeper tree not inspected -> treat as not stale.
-                        return false
-                    }
-                    stack.append((child, current.depth + 1))
-                }
-            }
-        }
-        return true
+        let limit = now.addingTimeInterval(-olderThanSeconds)
+        guard let newest = DataAge.newestChange(atPath: path, stopAfter: limit, countsFolders: true) else { return false }
+        return newest <= limit
     }
 
     private static func readableSubdirs(of dirPath: String) -> [String]? {

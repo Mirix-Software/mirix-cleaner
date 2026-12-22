@@ -41,6 +41,10 @@ struct CleanItem: Identifiable, Hashable, Sendable {
     let detail: String
     let requiresAdmin: Bool
     let action: CleanItemAction
+    /// Set for items offered because nobody uses them. The cleanup skips the item when anything inside is newer.
+    let unchangedSince: Date?
+    /// The project around a build. It has to stay unused as well.
+    let project: String?
     var isSelected: Bool
 
     init(
@@ -51,6 +55,8 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         detail: String = "",
         requiresAdmin: Bool = false,
         action: CleanItemAction = .removePath,
+        unchangedSince: Date? = nil,
+        project: String? = nil,
         isSelected: Bool = true
     ) {
         self.id = id
@@ -60,7 +66,16 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         self.detail = detail
         self.requiresAdmin = requiresAdmin
         self.action = action
+        self.unchangedSince = unchangedSince
+        self.project = project
         self.isSelected = isSelected
+    }
+
+    func with(sizeBytes: Int64) -> CleanItem {
+        CleanItem(
+            id: id, name: name, path: path, sizeBytes: sizeBytes, detail: detail,
+            requiresAdmin: requiresAdmin, action: action, unchangedSince: unchangedSince, project: project, isSelected: isSelected
+        )
     }
 }
 
@@ -76,6 +91,9 @@ struct CleanCategory: Identifiable, Sendable {
     var isSelectedWhenEmpty: Bool = false
     /// Shown instead of a size while the row has no items.
     var emptyLabel: String = "Empty"
+
+    /// Data of removed apps. Unlike caches and builds, nothing can create it again.
+    var holdsUserData: Bool { id == "app_leftovers" }
 
     var totalBytes: Int64 {
         items.reduce(0) { $0 + $1.sizeBytes }
@@ -95,6 +113,26 @@ struct CleanCategory: Identifiable, Sendable {
 
     var partiallySelected: Bool {
         selectedCount > 0 && selectedCount < items.count
+    }
+}
+
+extension [CleanCategory] {
+    /// Selected data of removed apps that a cleanup deletes right away instead of leaving it in Trash.
+    func userDataDeletedForGood(moveToTrash: Bool) -> [CleanItem] {
+        let emptiesTrash = first { $0.id == "trash" }?.allSelected == true
+        guard emptiesTrash || !moveToTrash else { return [] }
+        return filter(\.holdsUserData).flatMap(\.items).filter(\.isSelected)
+    }
+
+    /// Whatever is in Trash after a cleanup was kept there on purpose or was not selected. The row shows it unchecked, so the
+    /// next cleanup of the same list does not empty it silently.
+    mutating func showInTrash(_ items: [CleanItem]) {
+        guard let trash = firstIndex(where: { $0.id == "trash" }) else { return }
+        self[trash].items = items.map { item in
+            var item = item
+            item.isSelected = false
+            return item
+        }
     }
 }
 

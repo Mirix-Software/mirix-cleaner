@@ -16,13 +16,15 @@ Mirix Cleaner is a 100% pure native macOS 14+ (Apple Silicon) SwiftUI desktop ap
   - `NativeSMCReader.swift` - In-process IOKit `AppleSMC` reader (`<0.15ms`, zero subprocesses) for `PSTR` system watts, CPU/GPU/Storage/Airflow/Wi-Fi temperatures, and fan RPMs.
   - `StatusService.swift` - Native system telemetry service reading live `AppleSmartBattery` telemetry (`IsCharging`, `ExternalConnected`, `TimeRemaining`, `PowerTelemetryData`), Mach memory breakdown, `getifaddrs` network counters + VPN detection, `CoreWLAN`, `IOPSCopyPowerSourcesByType(4)` accessory rings (`airpodspro.chargingcase.wireless`, `airpodspro`, etc.), grouped `phys_footprint` processes (with `responsibility_get_pid_responsible_for_pid` XPC/VM attribution and `.app` bundle resolution), `ProcessDetailSnapshot` inspector, `nettop`, and `networkQuality`.
   - `CleanService.swift`, `OptimizeService.swift` - Pure native Swift/Darwin cleaning and macOS maintenance engines using direct filesystem probes, Trash/direct removal, and macOS system utilities.
+  - `InstalledSoftwareIndex.swift`, `LeftoverScanner.swift`, `StaleProjectScanner.swift` - Search for data of removed apps and builds of old projects. The index collects everything installed on the Mac (apps on any disk, plug-ins, package managers, command line tools, macOS components) with the data folder names that apps declare themselves.
   - `AppsService.swift`, `AnalyzeService.swift` - High-speed pure native Swift/Darwin engines powered by `FastDiskScanner` (`getattrlistbulk(2)`), parallel Caskroom/leftover discovery, safe Trash + single-prompt admin elevation uninstall, and instant `<1 ms` in-memory folder navigation.
   - `AppUpdateService.swift` - GitHub Releases self-updater with HTTPS + GitHub host validation (`github.com`, `*.github.com`, `*.githubusercontent.com`), non-symlink `.app` check, `Bundle.main.bundleIdentifier` + codesign verification, and atomic rollback app swap.
 - `Sources/MirixCleaner/Views/` - SwiftUI screens grouped by feature (`Clean/`, `Apps/`, `Optimize/`, `Analyze/`, `Status/`, `MenuBar/`, `Modals/`), including native `NSStatusItem` + borderless floating `MenuBarPanelController.swift` centered beneath the status icon and `UpdateModalView.swift`.
 - `Sources/MirixCleaner/Components/` - 3D SceneKit rotating planets with ProMotion VSync `SCNSceneRendererDelegate` (`PlanetSceneView.swift`), animated monochrome menu bar icon frames (`MenuBarIconAnimator.swift`), fullscreen wipe overlay (`CleanScreenOverlay.swift`).
 - `Sources/MirixCleaner/Theme/` - Planetary palettes, `ByteFormatter` (decimal for disk/files vs binary 1024-base `formatMemory` for RAM/processes), reusable cards, badges, bottom-anchored popovers (`ClickableBadgePill`), sparklines, `ScreenWiperIcon`, and `handCursor()`.
 - `Sources/SMCHelper/mirix-smc.c` - Native C helper compiled into `Contents/MacOS/mirix-smc` for admin-authorized SMC fan preset writes (`Auto`, `Cool`, `Max`).
-- `Scripts/` - `build_app.sh` (compiles Swift + `mirix-smc` + builds `.app`), `package_release.sh` (builds `.dmg`, `.zip`, and `SHA256SUMS.txt`), `check-git-conventions.sh` (enforces Conventional Commits and branch naming locally via `.githooks/` and in CI).
+- `Tests/CleanupChecks/` - Cleanup rules checked on made-up Macs in temporary folders.
+- `Scripts/` - `build_app.sh` (compiles Swift + `mirix-smc` + builds `.app`), `run_checks.sh` (runs `Tests/CleanupChecks`), `compile_swift.sh` (compiler flags and the parallel compile step shared by both), `package_release.sh` (builds `.dmg`, `.zip`, and `SHA256SUMS.txt`), `check-git-conventions.sh` (enforces Conventional Commits and branch naming locally via `.githooks/` and in CI).
 
 ## Building & Packaging
 
@@ -35,14 +37,17 @@ Always build through the shell scripts rather than raw `swift build`:
 # Verify bundle signature
 codesign --verify --deep --strict "dist/Mirix Cleaner.app"
 
+# Check the cleanup rules on made-up Macs
+./Scripts/run_checks.sh
+
 # Build full release artifacts (.dmg, .zip, SHA256SUMS.txt)
 APP_VERSION=1.1.0 ./Scripts/package_release.sh
 ```
 
 Notes for agents:
-- `Scripts/build_app.sh` invokes `swiftc` directly and automatically applies a VFS overlay when macOS Command Line Tools contain duplicate `module.modulemap` and `bridging.modulemap` files (`redefinition of module 'SwiftBridging'`). Never modify files under `/Library/Developer/CommandLineTools`.
+- The scripts invoke `swiftc` directly and `Scripts/compile_swift.sh` automatically applies a VFS overlay when macOS Command Line Tools contain duplicate `module.modulemap` and `bridging.modulemap` files (`redefinition of module 'SwiftBridging'`). Never modify files under `/Library/Developer/CommandLineTools`.
 - Do not commit compiled binaries into `dist/` or `.build/`.
-- Remember to add any newly imported system framework to `SWIFTC_FLAGS` in `Scripts/build_app.sh` and `Package.swift`.
+- Remember to add any newly imported system framework to `Scripts/compile_swift.sh` and `Package.swift`.
 
 ## Architecture & Performance Rules
 
@@ -53,13 +58,15 @@ Notes for agents:
 - **SceneKit efficiency.** Keep `PlanetSceneView` driven by `SCNSceneRendererDelegate` with `ImageIO`-downsampled textures (`1024px` hero / `512px` compact), `.multisampling2X` on hero planets and `.none` on compact planets, adaptive refresh (`60...120` FPS ProMotion during active scan/drag/inertia, `24...30` FPS calm focused, `8` FPS visible unfocused, paused when hidden or occluded), and keep live `SCNView` free of SwiftUI `.shadow()`/`.clipShape()` offscreen compositing passes.
 - **Background disk scans.** Keep parallel recursive filesystem sizing (`AnalyzeService`, `CleanService`, `AppsService`) off `@MainActor` at `.utility` / `.userInitiated` priority so UI and Metal render loops stay stutter-free.
 - **Cursor & hit testing.** Interactive controls inside the transparent titlebar/nav bar must apply `.handCursor()`, and `MenuBarPanelController` must keep the floating panel anchored below the macOS menu bar (`visibleFrame.maxY - 6`), centered under the status icon, with child `.popover(arrowEdge: .bottom)` panels staying open on click.
-- **Safe destructive operations & updater hardening.** Respect `moveCachesToTrash` for cache cleanup while the `Trash` row in Clean is unchecked (a checked row deletes items directly and empties the whole Trash last, except installers moved by that run), move uninstalled apps/leftovers to Trash (`FileManager.trashItem`), and preserve all security checks in `AppUpdateService.swift` (HTTPS + GitHub host check, non-symlink `.app` check, bundle identifier + codesign verification, atomic rollback).
+- **Leftovers on any Mac.** Never list apps, vendors or paths of a particular Mac: other Macs have other apps, languages, disks and package managers. Read names from the apps and from macOS itself, treat everything unclear as installed, keep such items unchecked, and add a made-up Mac to `Tests/CleanupChecks` for every new rule.
+- **Safe destructive operations & updater hardening.** Respect `moveCachesToTrash` for cache cleanup while the `Trash` row in Clean is unchecked (a checked row deletes items directly and empties the whole Trash last, except installers and app data that the run keeps there), ask before data of removed apps is deleted for good, offer nothing from Downloads except installers and unfinished downloads, move uninstalled apps/leftovers to Trash (`FileManager.trashItem`), and preserve all security checks in `AppUpdateService.swift` (HTTPS + GitHub host check, non-symlink `.app` check, bundle identifier + codesign verification, atomic rollback).
 
 ## Testing & Verification
 
 - Never touch the user's real cursor, keyboard, or active window focus for UI tests; use offscreen SwiftUI `ImageRenderer` snapshots or headless Swift harnesses instead, and verify runtime changes in a separate bundle copy (`dist/Mirix Cleaner.app`) before replacing `/Applications/Mirix Cleaner.app`.
 - After code edits, rebuild `./Scripts/build_app.sh` and verify:
   - Zero Swift compiler warnings or errors.
+  - `./Scripts/run_checks.sh` passes after changes in cleaning.
   - `codesign --verify --deep --strict "dist/Mirix Cleaner.app"` passes.
   - Layout fits cleanly at default (`1101x864`), minimum (`920x610`), and Menu Bar (`340x836`) sizes.
   - Menu bar icon animates smoothly, detail popovers open strictly below badges (`arrowEdge: .bottom`), and settled idle CPU stays low.

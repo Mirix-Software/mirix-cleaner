@@ -234,7 +234,7 @@ struct SettingsModalView: View {
             }
             rowDivider
 
-            settingRow(title: "Stale items age", subtitle: "Age threshold for old AI sessions, worktrees, and orphaned app leftovers") {
+            settingRow(title: "Stale items age", subtitle: "Age threshold for AI sessions, worktrees, app leftovers, and project builds") {
                 styledCapsuleMenu(title: "\(state.aiAgeFilterDays) days") {
                     ForEach([7, 14, 30, 60, 90], id: \.self) { days in
                         Button("\(days) days") { state.aiAgeFilterDays = days }
