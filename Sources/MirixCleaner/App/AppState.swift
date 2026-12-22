@@ -80,7 +80,7 @@ final class AppState {
             UserDefaults.standard.set(showAICleanupMoon, forKey: Self.showAICleanupMoonKey)
         }
     }
-    var hideDockIcon: Bool = (UserDefaults.standard.object(forKey: AppState.hideDockIconKey) as? Bool) ?? false {
+    var hideDockIcon: Bool = (UserDefaults.standard.object(forKey: AppState.hideDockIconKey) as? Bool) ?? true {
         didSet {
             UserDefaults.standard.set(hideDockIcon, forKey: Self.hideDockIconKey)
         }
@@ -614,7 +614,6 @@ final class AppState {
 
     func toggleHideDockIcon() {
         hideDockIcon.toggle()
-        NSApp.setActivationPolicy(hideDockIcon ? .accessory : .regular)
     }
 
     func refreshNetProcessesOnce() async {

@@ -10,14 +10,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func setupMenuBarIfNeeded(state: AppState, onOpenMainWindow: @escaping () -> Void) {
         observedAppState = state
-        let targetPolicy: NSApplication.ActivationPolicy = state.hideDockIcon ? .accessory : .regular
-        if NSApp.activationPolicy() != targetPolicy {
-            NSApp.setActivationPolicy(targetPolicy)
-        }
+        showDockIcon()
         installWindowVisibilityObserversIfNeeded()
         updateMainWindowActivity()
         guard menuBarController == nil else { return }
         menuBarController = MenuBarPanelController(state: state, onOpenMainWindow: onOpenMainWindow)
+    }
+
+    /// The Dock icon comes together with a window, before the app is activated, or its menus would not appear.
+    func showDockIcon() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
+    /// The last closed window takes the Dock icon with it. A minimized one leaves it, that is where the window comes back from.
+    private func hideDockIconWithoutWindows() {
+        guard observedAppState?.hideDockIcon == true,
+              !NSApp.windows.contains(where: { $0.isMiniaturized || ($0.isVisible && isMainAppWindow($0)) }) else { return }
+        NSApp.setActivationPolicy(.accessory)
     }
 
     private func isMainAppWindow(_ window: NSWindow) -> Bool {
@@ -99,6 +110,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         appHidden: appHidden,
                         checkReleaseAnalyzeCache: checkReleaseAnalyzeCache
                     )
+                    if closingID != nil {
+                        // The window is still on the screen here
+                        DispatchQueue.main.async { self.hideDockIconWithoutWindows() }
+                    }
                 }
             }
             windowObservers.append(token)
@@ -106,8 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let hideDock = observedAppState?.hideDockIcon ?? UserDefaults.standard.bool(forKey: AppState.hideDockIconKey)
-        NSApp.setActivationPolicy(hideDock ? .accessory : .regular)
+        NSApp.setActivationPolicy(.regular)
         if let appIcon = ResourceLoader.image(named: "AppIcon", ext: "png") {
             NSApp.applicationIconImage = appIcon
         }
@@ -153,6 +167,7 @@ struct MirixCleanerApp: App {
     @State private var state = AppState()
 
     private func bringMainWindowToFront() {
+        appDelegate.showDockIcon()
         NSApp.activate(ignoringOtherApps: true)
         if let win = NSApp.windows.first(where: { !($0 is NSPanel) && $0.level != .statusBar && !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
             win.makeKeyAndOrderFront(nil)
