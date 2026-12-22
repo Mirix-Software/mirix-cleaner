@@ -233,6 +233,7 @@ struct CleanView: View {
 private struct CleanReviewView: View {
     @Bindable var state: AppState
     let needsFullDiskAccess: Bool
+    @State private var confirmsUserData = false
     private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
 
     var body: some View {
@@ -312,13 +313,36 @@ private struct CleanReviewView: View {
                     height: 44,
                     isDisabled: state.selectedCleanItemsCount == 0
                 ) {
-                    Task { await state.runCleanSelected() }
+                    if state.userDataDeletedForGood.isEmpty {
+                        Task { await state.runCleanSelected() }
+                    } else {
+                        confirmsUserData = true
+                    }
                 }
             }
             .padding(.horizontal, 36)
             .padding(.vertical, 16)
             .background(Color.black.opacity(0.14))
         }
+        .alert("Delete app data and files permanently?", isPresented: $confirmsUserData) {
+            Button("Cancel", role: .cancel) {}
+            Button("Keep in Trash") {
+                Task { await state.runCleanSelected(keepsUserData: true) }
+            }
+            Button("Delete Permanently", role: .destructive) {
+                Task { await state.runCleanSelected() }
+            }
+        } message: {
+            Text(userDataMessage)
+        }
+    }
+
+    private var userDataMessage: String {
+        let items = state.userDataDeletedForGood
+        let names = items.prefix(5).map(\.name).joined(separator: ", ")
+        let more = items.count > 5 ? ", and \(items.count - 5) more" : ""
+        let size = ByteFormatter.format(items.reduce(0) { $0 + $1.sizeBytes })
+        return "\(names)\(more)\n\nThis cleanup deletes them (\(size)) right away, so they cannot be restored."
     }
 }
 

@@ -303,9 +303,12 @@ final class CleanService: @unchecked Sendable {
     /// before removal, batching root-owned paths into a single `osascript` administrator prompt, and
     /// emptying Trash strictly last. With the Trash row checked, items are deleted right away: moving them to
     /// Trash first would leave them there on Macs where the app cannot read `~/.Trash`.
+    ///
+    /// With `keepsUserData` app data and personal files go to Trash in any case and stay there, like installers do.
     func executeClean(
         categories: [CleanCategory],
         moveToTrash: Bool,
+        keepsUserData: Bool = false,
         onProgress: @escaping @Sendable (String, Double) -> Void,
         passwordProvider: (@Sendable (Int) async -> String?)? = nil
     ) async -> (freedBytes: Int64, removedCount: Int) {
@@ -317,9 +320,9 @@ final class CleanService: @unchecked Sendable {
         let emptiesTrash = categories.first(where: { $0.id == "trash" })?.allSelected == true
         let keepsInTrash = moveToTrash && !emptiesTrash
 
-        var nonTrashUserItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool)] = []
+        var nonTrashUserItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool, staysInTrash: Bool)] = []
         var trashUserItems: [CleanItem] = []
-        var adminItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool)] = []
+        var adminItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool, staysInTrash: Bool)] = []
         var trashAdminItems: [CleanItem] = []
         var toolItems: [CleanItem] = []
         var seenPaths = Set<String>()
@@ -327,6 +330,7 @@ final class CleanService: @unchecked Sendable {
         for category in categories {
             let isTrashCategory = category.id == "trash"
             let isInstallerCategory = category.id == "installers"
+            let staysInTrash = isInstallerCategory || (keepsUserData && category.holdsUserData)
             for item in category.items where item.isSelected {
                 switch item.action {
                 case .removePath:
@@ -363,9 +367,9 @@ final class CleanService: @unchecked Sendable {
                     }
 
                     if item.requiresAdmin || Self.needsAdminPrivilege(path: norm) {
-                        adminItems.append((item, isInstallerCategory, isICloudInstaller))
+                        adminItems.append((item, isInstallerCategory, isICloudInstaller, staysInTrash))
                     } else {
-                        nonTrashUserItems.append((item, isInstallerCategory, isICloudInstaller))
+                        nonTrashUserItems.append((item, isInstallerCategory, isICloudInstaller, staysInTrash))
                     }
 
                 case .simctlDeleteUnavailable, .brewCleanup, .dockerPrune, .goCleanCache, .goCleanModCache, .tmutilDelete:
@@ -388,7 +392,7 @@ final class CleanService: @unchecked Sendable {
         var completedWork = 0
         var totalFreed: Int64 = 0
         var totalRemoved = 0
-        var trashedInstallerPaths = Set<String>()
+        var keptTrashPaths = Set<String>()
 
         // 1. Non-Trash user-writable path removals run first.
         if !nonTrashUserItems.isEmpty {
@@ -415,12 +419,12 @@ final class CleanService: @unchecked Sendable {
                         continue
                     }
 
-                    let shouldTrash = entry.isInstaller ? true : keepsInTrash
+                    let shouldTrash = entry.staysInTrash || keepsInTrash
                     let outcome = ShellRunner.removeItemReturningTrashedPath(atPath: norm, moveToTrash: shouldTrash)
                     if !Self.lstatExists(norm) {
                         freed += item.sizeBytes
                         removed += 1
-                        if entry.isInstaller, let trashedPath = outcome.trashedPath {
+                        if entry.staysInTrash, let trashedPath = outcome.trashedPath {
                             trashed.append(trashedPath)
                         }
                     }
@@ -430,7 +434,7 @@ final class CleanService: @unchecked Sendable {
 
             totalFreed += userResult.0
             totalRemoved += userResult.1
-            trashedInstallerPaths.formUnion(userResult.2.map { Self.normalizePath($0).lowercased() })
+            keptTrashPaths.formUnion(userResult.2.map { Self.normalizePath($0).lowercased() })
             completedWork += nonTrashUserItems.count
         }
 
@@ -459,7 +463,7 @@ final class CleanService: @unchecked Sendable {
                 )
                 totalFreed += adminResult.freedBytes
                 totalRemoved += adminResult.removedCount
-                trashedInstallerPaths.formUnion(adminResult.trashedInstallerPaths.map { Self.normalizePath($0).lowercased() })
+                keptTrashPaths.formUnion(adminResult.keptTrashPaths.map { Self.normalizePath($0).lowercased() })
             }
             completedWork += 1
         }
@@ -476,10 +480,10 @@ final class CleanService: @unchecked Sendable {
         }
 
         // 4. Trash emptying runs strictly last. A checked row means the whole Trash as it is now, not as it was
-        //    during the scan; only installers moved by this run stay there for recovery.
+        //    during the scan; only installers and data moved by this run on purpose stay there for recovery.
         if emptiesTrash {
             let current = await Self.scanTrash(home: homePath).filter {
-                !trashedInstallerPaths.contains(Self.normalizePath($0.path).lowercased())
+                !keptTrashPaths.contains(Self.normalizePath($0.path).lowercased())
             }
             trashUserItems = current.filter { !$0.requiresAdmin }
             trashAdminItems = current.filter(\.requiresAdmin)
@@ -3991,27 +3995,27 @@ final class CleanService: @unchecked Sendable {
     }
 
     private static func removeAdminItemsBatched(
-        _ items: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool)],
+        _ items: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool, staysInTrash: Bool)],
         moveToTrash: Bool,
         home: String
-    ) async -> (freedBytes: Int64, removedCount: Int, trashedInstallerPaths: [String]) {
+    ) async -> (freedBytes: Int64, removedCount: Int, keptTrashPaths: [String]) {
         let uid = getuid()
         let gid = getgid()
-        var planned: [(item: CleanItem, norm: String, dest: String?, isInstaller: Bool)] = []
+        var planned: [(item: CleanItem, norm: String, dest: String?, staysInTrash: Bool)] = []
         var commands: [String] = []
 
         for entry in items {
             let norm = normalizePath(entry.item.path)
             guard isSafeAdminPath(norm, home: home) else { continue }
-            if moveToTrash || entry.isInstaller {
+            if moveToTrash || entry.staysInTrash {
                 guard let dest = safeTrashDestinationPath(for: norm, home: home) else { continue }
                 commands.append(
                     "/bin/mv -n -- \(shellSingleQuote(norm)) \(shellSingleQuote(dest)) && /usr/sbin/chown -Rh \(uid):\(gid) -- \(shellSingleQuote(dest))"
                 )
-                planned.append((entry.item, norm, dest, entry.isInstaller))
+                planned.append((entry.item, norm, dest, entry.staysInTrash))
             } else {
                 commands.append("/bin/rm -rf -- \(shellSingleQuote(norm))")
-                planned.append((entry.item, norm, nil, entry.isInstaller))
+                planned.append((entry.item, norm, nil, entry.staysInTrash))
             }
         }
         guard !commands.isEmpty else { return (0, 0, []) }
@@ -4038,17 +4042,17 @@ final class CleanService: @unchecked Sendable {
         // Verify actual removals directly on disk rather than trusting exit code alone.
         var freed: Int64 = 0
         var removed = 0
-        var trashedInstallerPaths: [String] = []
+        var keptTrashPaths: [String] = []
         for entry in planned {
             if !lstatExists(entry.norm) {
                 freed += entry.item.sizeBytes
                 removed += 1
-                if entry.isInstaller, let dest = entry.dest, lstatExists(dest) {
-                    trashedInstallerPaths.append(dest)
+                if entry.staysInTrash, let dest = entry.dest, lstatExists(dest) {
+                    keptTrashPaths.append(dest)
                 }
             }
         }
-        return (freed, removed, trashedInstallerPaths)
+        return (freed, removed, keptTrashPaths)
     }
 
     private static func removeAdminTrashItemsBatched(_ rawPaths: [String], home: String) async -> Set<String> {
