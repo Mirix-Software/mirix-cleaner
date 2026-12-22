@@ -191,7 +191,7 @@ enum ProjectChecks {
         secrets.file("~/code/game/.godot/export_credentials.cfg")
         secrets.file("~/code/program/Cargo.toml")
         secrets.file("~/code/program/target/deploy/program-keypair.json")
-        for (name, script, daysAgo) in [("own", "activate", 200.0), ("fish", "activate.fish", 200), ("plain", "activate", 400)] {
+        for (name, script, daysAgo) in [("own", "activate", 200.0), ("fish", "activate.fish", 200), ("soon", "activate", 400 - 10.0 / 1_440), ("plain", "activate", 400)] {
             secrets.file("~/code/\(name)/requirements.txt")
             secrets.file("~/code/\(name)/.venv/pyvenv.cfg")
             secrets.file("~/code/\(name)/.venv/bin/\(script)", daysAgo: daysAgo)

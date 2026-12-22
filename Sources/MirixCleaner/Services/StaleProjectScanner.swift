@@ -176,11 +176,11 @@ struct StaleProjectScanner: Sendable {
 
     /// No build creates these again. Godot keeps passwords of key stores next to its cache. A Solana program has its key pair
     /// next to the binary, `anchor clean` leaves it there too. People add variables with tokens to `activate` of a Python
-    /// environment, which is written once together with `pyvenv.cfg`.
+    /// environment, which is written once, a few seconds after `pyvenv.cfg`.
     private static func holdsSecrets(_ build: String) -> Bool {
         access("\(build)/export_credentials.cfg", F_OK) == 0
             || list("\(build)/deploy").files.contains { $0.hasSuffix("-keypair.json") }
-            || ["activate", "activate.fish", "activate.csh"].contains { modified("\(build)/bin/\($0)") > modified("\(build)/pyvenv.cfg") + 3_600 }
+            || ["activate", "activate.fish", "activate.csh"].contains { modified("\(build)/bin/\($0)") > modified("\(build)/pyvenv.cfg") + 120 }
     }
 
     /// Some people keep a project inside its Python environment.
