@@ -505,15 +505,16 @@ struct InstalledSoftwareIndex: Sendable {
     /// Full paths without spaces in a script. Other disks are left out, a network one can hang for minutes.
     private static func paths(in script: String) -> [String] {
         let text = script as NSString
-        let paths = try? NSRegularExpression(pattern: #"/(?!Volumes/)[^\s:;,"'`$()<>|&\\]+"#)
+        let paths = try? NSRegularExpression(pattern: #"/(?!Volumes/)(?:[^\s:;,"'`$()<>|&\\{]+|\{[^{}\s]*\}|\{)+"#)
         return paths?.matches(in: script, range: NSRange(location: 0, length: text.length)).map { text.substring(with: $0.range) } ?? []
     }
 
-    /// The file itself, the files behind `~/.zsh/*.zsh`, and those that a shell or Oh My Zsh loads from a folder named in a profile.
+    /// The file itself, the files behind `~/.zsh/*.zsh` or `~/.{path,aliases}`, and those that a shell or Oh My Zsh loads from a
+    /// folder named in a profile.
     private static func loadedFiles(_ path: String) -> [String] {
         var found = glob_t()
         defer { globfree(&found) }
-        glob(path, 0, nil, &found)
+        glob(path, GLOB_BRACE, nil, &found)
         glob("\(path)/{.zshrc,.zprofile,.zshenv,*.zsh,custom/*.zsh}", GLOB_BRACE | GLOB_APPEND, nil, &found)
         return (0..<Int(found.gl_pathc)).compactMap { found.gl_pathv[$0].map { String(cString: $0) } }
     }

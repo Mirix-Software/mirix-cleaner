@@ -120,7 +120,7 @@ enum ProjectChecks {
         let mac = FixtureMac()
         let names = [
             "job", "shell", "quoted", "loaded", "fish", "cron", "command", "own", "terminal", "free", "free2", "nightly", "weekly", "wrapper",
-            "loop", "framework", "moved"
+            "loop", "framework", "moved", "braces"
         ]
         names.forEach { project(mac, "~/code/\($0)") }
         mac.job("~/Library/LaunchAgents/bot.plist", ["ProgramArguments": ["/bin/sh", "-c", "cd ~/code/job && node src/index.js"]])
@@ -143,6 +143,8 @@ enum ProjectChecks {
         mac.file("~/.oh-my-zsh/custom/path.zsh", text: "path+=~/code/framework/node_modules/.bin\n")
         mac.file("~/.zshenv", text: "export ZDOTDIR=\"$HOME/.config/z\"\n")
         mac.file("~/.config/z/.zshrc", text: "path+=~/code/moved/node_modules/.bin\n")
+        mac.file("~/.bash_profile", text: "for file in ~/.{path,exports}; do source \"$file\"; done\n")
+        mac.file("~/.path", text: "export PATH=\"$HOME/code/braces/node_modules/.bin:$PATH\"\n")
         mac.link("/usr/local/bin/mytool", to: "~/code/command/src/index.js")
         mac.file("~/.bashrc", text: "PATH=$PATH:~/tools\n")
         mac.link("~/tools/mytool", to: "~/code/own/src/index.js")
