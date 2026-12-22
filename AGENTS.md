@@ -74,7 +74,7 @@ Notes for agents:
 
 ## Releases & Git Conventions
 
-- Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds `Mirix Cleaner.app` on Apple Silicon (`macos-latest`), packages `.dmg` + `.zip` + `SHA256SUMS.txt`, and publishes a GitHub Release automatically.
+- Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds `Mirix Cleaner.app` on Apple Silicon (`macos-latest`, or the owner's Mac while the repository variable `MAC_RUNNER` is set), packages `.dmg` + `.zip` + `SHA256SUMS.txt`, and publishes a GitHub Release automatically.
 - Follow **Conventional Commits** (`<type>(<optional-scope>): <description>`, e.g. `feat(menubar): ...`, `fix(status): ...`, `ci: ...`) for all commit messages and PR titles, and use `<type>/<short-kebab-description>` for branch names (e.g. `feat/menubar-bottom-popovers`, `fix/xpc-process-grouping`). Enable local hooks once with `git config core.hooksPath .githooks`; CI enforces both rules via `.github/workflows/conventions.yml` and `Scripts/check-git-conventions.sh`.
 - Protected branches (`Protect main`) and version tags (`Protect version tags` for `refs/tags/v*`) are enforced via GitHub Rulesets.
 - Keep commit messages, PR descriptions, and release notes clean without AI co-author trailers.

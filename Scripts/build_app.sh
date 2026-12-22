@@ -32,7 +32,7 @@ cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
 # Build native AppleSMC telemetry & fan control helper binary
 if [[ -f "$PROJECT_DIR/Sources/SMCHelper/mirix-smc.c" ]]; then
     echo "==> Compiling mirix-smc helper..."
-    clang -O2 -arch arm64 -framework IOKit "$PROJECT_DIR/Sources/SMCHelper/mirix-smc.c" -o "$APP_BUNDLE/Contents/MacOS/mirix-smc"
+    clang -O2 -arch arm64 -mmacosx-version-min=14.0 -framework IOKit "$PROJECT_DIR/Sources/SMCHelper/mirix-smc.c" -o "$APP_BUNDLE/Contents/MacOS/mirix-smc"
     chmod +x "$APP_BUNDLE/Contents/MacOS/mirix-smc"
 fi
 cp "$PROJECT_DIR/Sources/MirixCleaner/Resources/"*.png "$APP_BUNDLE/Contents/Resources/" 2>/dev/null || true
