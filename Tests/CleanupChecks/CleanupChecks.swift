@@ -12,6 +12,7 @@ enum CleanupChecks {
         await leftoverWithCaches()
         await changedAfterTheScan()
         await personalDataAndTrash()
+        await keptDataSurvivesTheNextCleanup()
         await protectedCaches()
         await notesAboutContent()
         await projects()
@@ -67,6 +68,24 @@ enum CleanupChecks {
             let gone = !exists("\(home)/Library/Application Support/Zorblax Studio") && !exists("\(home)/Library/Caches/com.zorblax.cache")
             check("cleanup: \(keeps ? "app data waits in Trash" : "everything is deleted")", gone && trash == (keeps ? ["Zorblax Studio"] : []), "\(trash)")
         }
+    }
+
+    /// The list on the screen is used again after a cleanup.
+    private static func keptDataSurvivesTheNextCleanup() async {
+        let mac = FixtureMac(home: home)
+        mac.webData("Zorblax Studio")
+        mac.file("~/Library/Caches/com.zorblax.cache/blob", Data(count: 300_000), daysAgo: 0)
+        var found = await scan(mac)
+        select(&found) { $0.path.hasSuffix("/Zorblax Studio") }
+        _ = await clean(found, keepsUserData: true)
+        found.showInTrash(await CleanService().itemsInTrash())
+        let row = found.first { $0.id == "trash" }
+        check("cleanup: kept data is shown in Trash", row?.items.map(\.name) == ["Zorblax Studio"] && row?.allSelected == false)
+        for index in found.indices where found[index].id != "trash" {
+            for item in found[index].items.indices { found[index].items[item].isSelected = found[index].items[item].path.hasSuffix("/com.zorblax.cache") }
+        }
+        _ = await CleanService().executeClean(categories: found, moveToTrash: false) { _, _ in }
+        check("cleanup: kept data survives the next cleanup", exists("\(home)/.Trash/Zorblax Studio") && !exists("\(home)/Library/Caches/com.zorblax.cache"))
     }
 
     /// Caches are checked by default, so a folder that has to stay must not become one of them.

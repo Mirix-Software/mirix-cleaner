@@ -123,6 +123,17 @@ extension [CleanCategory] {
         guard emptiesTrash || !moveToTrash else { return [] }
         return filter(\.holdsUserData).flatMap(\.items).filter(\.isSelected)
     }
+
+    /// Whatever is in Trash after a cleanup was kept there on purpose or was not selected. The row shows it unchecked, so the
+    /// next cleanup of the same list does not empty it silently.
+    mutating func showInTrash(_ items: [CleanItem]) {
+        guard let trash = firstIndex(where: { $0.id == "trash" }) else { return }
+        self[trash].items = items.map { item in
+            var item = item
+            item.isSelected = false
+            return item
+        }
+    }
 }
 
 enum AISectionKind: String, CaseIterable, Identifiable, Sendable {

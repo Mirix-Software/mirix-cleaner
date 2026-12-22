@@ -752,6 +752,7 @@ final class AppState {
         for idx in cleanCategories.indices {
             cleanCategories[idx].items.removeAll { removedPaths.contains($0.path) && !AppsService.pathExists($0.path) }
         }
+        cleanCategories.showInTrash(await cleanService.itemsInTrash())
         dropEmptyCleanCategories()
 
         if result.freedBytes > 0 {

@@ -530,6 +530,10 @@ final class CleanService: @unchecked Sendable {
         return latest <= seen
     }
 
+    func itemsInTrash() async -> [CleanItem] {
+        await Self.scanTrash(home: home)
+    }
+
     /// Returns true when `~/.Trash` exists as a directory but macOS denies enumeration (Full Disk Access missing).
     static func isTrashAccessDenied(home: String) -> Bool {
         let trashRoot = normalizePath("\(home)/.Trash")
