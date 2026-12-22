@@ -1,0 +1,246 @@
+import Darwin
+import Foundation
+
+/// Finds folders that a project rebuilds by itself, such as `node_modules`, `target` or `.venv`, in projects nobody
+/// touched for a while. A folder counts only next to the file it is rebuilt from.
+struct StaleProjectScanner: Sendable {
+    struct BuildFolder: Sendable {
+        let project: String
+        let path: String
+        let lastActivity: Date
+    }
+
+    let index: InstalledSoftwareIndex
+    let foldersInUse: FoldersInUse
+    let staleDays: Int
+    let now: Date
+
+    private struct Rule {
+        let folder: String
+        /// Any of these next to the folder proves that it can be rebuilt. `*.x` matches by extension.
+        let sources: [String]
+        /// An entry that has to be inside, for folders with a common name.
+        var inside: String?
+    }
+
+    private static let gradle = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+    private static let python = ["pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile", "environment.yml"]
+    private static let rules: [Rule] = [
+        // JavaScript
+        Rule(folder: "node_modules", sources: ["package.json"]),
+        Rule(folder: ".next", sources: ["package.json"]),
+        Rule(folder: ".nuxt", sources: ["package.json"]),
+        Rule(folder: ".svelte-kit", sources: ["package.json"]),
+        Rule(folder: ".angular", sources: ["package.json"]),
+        Rule(folder: ".turbo", sources: ["package.json"]),
+        Rule(folder: ".parcel-cache", sources: ["package.json"]),
+        Rule(folder: ".nx", sources: ["nx.json"]),
+        Rule(folder: "bower_components", sources: ["bower.json"]),
+        Rule(folder: "elm-stuff", sources: ["elm.json"]),
+        // Rust, Java, Kotlin, Scala, Clojure
+        Rule(folder: "target", sources: ["Cargo.toml", "pom.xml", "build.sbt", "project.clj"]),
+        Rule(folder: "build", sources: gradle),
+        Rule(folder: ".gradle", sources: gradle),
+        Rule(folder: ".cxx", sources: gradle),
+        // Python
+        Rule(folder: ".venv", sources: python, inside: "pyvenv.cfg"),
+        Rule(folder: "venv", sources: python, inside: "pyvenv.cfg"),
+        Rule(folder: "env", sources: python, inside: "pyvenv.cfg"),
+        Rule(folder: ".tox", sources: python + ["tox.ini"]),
+        // Apple platforms and Flutter
+        Rule(folder: ".build", sources: ["Package.swift"]),
+        Rule(folder: "DerivedData", sources: ["*.xcodeproj", "*.xcworkspace"]),
+        Rule(folder: "Pods", sources: ["Podfile"]),
+        Rule(folder: ".dart_tool", sources: ["pubspec.yaml"]),
+        Rule(folder: "build", sources: ["pubspec.yaml"]),
+        // C, C++, Zig, .NET, PHP
+        Rule(folder: "build", sources: ["CMakeLists.txt"], inside: "CMakeCache.txt"),
+        Rule(folder: "cmake-build-*", sources: ["CMakeLists.txt"], inside: "CMakeCache.txt"),
+        Rule(folder: ".zig-cache", sources: ["build.zig"]),
+        Rule(folder: "zig-cache", sources: ["build.zig"]),
+        Rule(folder: "obj", sources: ["*.csproj", "*.fsproj", "*.vbproj"]),
+        Rule(folder: "vendor", sources: ["composer.lock"], inside: "autoload.php"),
+        // Elixir, Erlang, OCaml, Haskell
+        Rule(folder: "_build", sources: ["mix.exs", "rebar.config", "dune-project"]),
+        Rule(folder: "deps", sources: ["mix.exs"]),
+        Rule(folder: ".stack-work", sources: ["stack.yaml"]),
+        Rule(folder: "dist-newstyle", sources: ["cabal.project", "*.cabal"]),
+        // Game engines
+        Rule(folder: "Library", sources: ["ProjectSettings"], inside: "PackageCache"),
+        Rule(folder: ".godot", sources: ["project.godot"]),
+        Rule(folder: "Intermediate", sources: ["*.uproject"]),
+        Rule(folder: "DerivedDataCache", sources: ["*.uproject"])
+    ]
+
+    /// Folders in home that hold no projects, and documents that look like folders.
+    private static let skippedInHome: Set<String> = ["Library", "Applications", "Movies", "Music", "Pictures", "Public", "Downloads"]
+    private static let packages: Set<String> = [
+        "app", "framework", "bundle", "photoslibrary", "xcodeproj", "xcworkspace", "playground", "docset", "sparsebundle",
+        "vmwarevm", "pvm", "utm", "imovielibrary", "fcpbundle", "logicx", "band", "rtfd", "pages", "key", "numbers"
+    ]
+
+    // MARK: - Search
+
+    private struct Folder {
+        let path: String
+        /// The repository or the project around this folder.
+        let repository: String?
+    }
+
+    func buildFolders(in home: String) -> [BuildFolder] {
+        guard let homeDisk = Self.info(home)?.st_dev else { return [] }
+        var builds: [Folder] = []
+        var level = Self.list(home).folders
+            .filter { !$0.hasPrefix(".") && !Self.skippedInHome.contains($0) }
+            .map { Folder(path: "\(home)/\($0)", repository: nil) }
+        var depth = 1, visited = 0
+        while !level.isEmpty, visited < 200_000 {
+            visited += level.count
+            let found = level.concurrentMap { Self.look(into: $0, disk: homeDisk) }
+            builds += found.flatMap(\.builds)
+            level = depth < 8 ? found.flatMap(\.folders) : []
+            depth += 1
+        }
+
+        // A repository is quiet as a whole: one package can wait for a month while its neighbour is being changed.
+        let limit = now.addingTimeInterval(-TimeInterval(staleDays) * 86_400)
+        return Array(Dictionary(grouping: builds, by: \.repository)).concurrentMap { repository, folders -> [BuildFolder] in
+            guard let repository, !foldersInUse.contains(repository), !index.isReferenced(repository),
+                  let last = Self.lastActivity(in: repository, builds: folders.map(\.path), stopAfter: limit), last <= limit else { return [] }
+            return folders.filter { !Self.isCommitted($0.path, in: repository) }.map {
+                BuildFolder(project: ($0.path as NSString).deletingLastPathComponent, path: $0.path, lastActivity: last)
+            }
+        }.flatMap { $0 }
+    }
+
+    /// Build folders right inside this one and the folders to look into next.
+    private static func look(into folder: Folder, disk: dev_t) -> (builds: [Folder], folders: [Folder]) {
+        // Another disk holds a copy or somebody else's projects, and listing a folder from the cloud downloads it.
+        guard let info = info(folder.path), info.st_dev == disk, info.st_flags & UInt32(SF_DATALESS) == 0 else { return ([], []) }
+        let content = list(folder.path)
+        // A conda environment is installed software, although it looks like a project.
+        guard !content.folders.contains("conda-meta") else { return ([], []) }
+
+        // Submodules and worktrees have a file instead of a folder. A submodule belongs to the repository around it.
+        let repository = content.folders.contains(".git") ? folder.path
+            : folder.repository ?? (content.files.contains(".git") ? folder.path : nil)
+        var builds: [Folder] = [], folders: [Folder] = []
+        for name in content.folders {
+            let path = "\(folder.path)/\(name)"
+            if isRebuildable(name, at: path, next: content) {
+                builds.append(Folder(path: path, repository: repository ?? folder.path))
+            } else if !name.hasPrefix("."), name != "node_modules", !packages.contains((name as NSString).pathExtension.lowercased()) {
+                folders.append(Folder(path: path, repository: repository))
+            }
+        }
+        return (builds, folders)
+    }
+
+    private static func isRebuildable(_ folder: String, at path: String, next content: (folders: [String], files: [String])) -> Bool {
+        let name = folder.hasPrefix("cmake-build-") ? "cmake-build-*" : folder
+        return rules.contains { rule in
+            guard rule.folder == name else { return false }
+            if let inside = rule.inside, access("\(path)/\(inside)", F_OK) != 0 { return false }
+            return rule.sources.contains { source in
+                (content.files + content.folders).contains { source.hasPrefix("*.") ? $0.hasSuffix(source.dropFirst()) : $0 == source }
+            }
+        }
+    }
+
+    /// Some teams commit such folders, `Pods` for example. Removing one would show up in git as a change.
+    private static func isCommitted(_ path: String, in repository: String) -> Bool {
+        let file = "\(repository)/.git/index"
+        guard access(file, F_OK) == 0 else { return false }
+        // Up to version 3 the index holds full paths, newer ones are shortened and cannot be searched.
+        guard let index = try? Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe), index.count > 12, index[7] < 4 else {
+            return true
+        }
+        let folder = Data("\(path.dropFirst(repository.count + 1))/".utf8)
+        var rest = index.startIndex..<index.endIndex
+        while let match = index.range(of: folder, in: rest) {
+            // After a slash it is a folder with the same name somewhere deeper.
+            if index[match.lowerBound - 1] != UInt8(ascii: "/") { return true }
+            rest = match.upperBound..<index.endIndex
+        }
+        return false
+    }
+
+    // MARK: - Activity
+
+    /// The newest change of the sources or the newest build. From `.git` only commits and checkouts count: editors refresh
+    /// the rest of it all the time.
+    private static func lastActivity(in repository: String, builds: [String], stopAfter limit: Date) -> Date? {
+        let stopAt = limit.timeIntervalSince1970
+        var newest = ([".git/HEAD", ".git/logs/HEAD"].map { modified("\(repository)/\($0)") } + builds.map(lastBuild)).max() ?? 0
+
+        guard let root = strdup(repository) else { return nil }
+        defer { free(root) }
+        var arguments: [UnsafeMutablePointer<CChar>?] = [root, nil]
+        guard let tree = fts_open(&arguments, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return nil }
+        defer { fts_close(tree) }
+
+        let skipped = Set(builds)
+        var seen = 0
+        while newest <= stopAt, let entry = fts_read(tree) {
+            seen += 1
+            // Too large to check to the end, so it is not offered.
+            guard seen <= 300_000, let info = entry.pointee.fts_statp?.pointee, info.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
+            switch Int32(entry.pointee.fts_info) {
+            case FTS_D:
+                let path = String(cString: entry.pointee.fts_path)
+                if skipped.contains(path) || path.hasSuffix("/.git") { fts_set(tree, entry, FTS_SKIP) }
+            case FTS_F:
+                if entry.name != ".DS_Store" { newest = max(newest, TimeInterval(info.st_mtimespec.tv_sec)) }
+            default:
+                continue
+            }
+        }
+        return newest > 0 ? Date(timeIntervalSince1970: newest) : nil
+    }
+
+    /// Installs and builds change something near the top of their folder, so its first entries are enough.
+    private static func lastBuild(in folder: String) -> TimeInterval {
+        var newest = modified(folder)
+        var queue = [folder]
+        var next = 0, seen = 0
+        while next < queue.count, seen < 5_000 {
+            let parent = queue[next]
+            let content = list(parent)
+            for name in content.folders + content.files {
+                newest = max(newest, modified("\(parent)/\(name)"))
+            }
+            seen += content.folders.count + content.files.count
+            queue += content.folders.map { "\(parent)/\($0)" }
+            next += 1
+        }
+        return newest
+    }
+
+    // MARK: - Files
+
+    private static func info(_ path: String) -> stat? {
+        var info = stat()
+        return lstat(path, &info) == 0 ? info : nil
+    }
+
+    private static func modified(_ path: String) -> TimeInterval {
+        info(path).map { TimeInterval($0.st_mtimespec.tv_sec) } ?? 0
+    }
+
+    private static func list(_ path: String) -> (folders: [String], files: [String]) {
+        guard let dir = opendir(path) else { return ([], []) }
+        defer { closedir(dir) }
+        var folders: [String] = [], files: [String] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+            }
+            switch Int32(entry.pointee.d_type) {
+            case Int32(DT_DIR) where name != "." && name != "..": folders.append(name)
+            case Int32(DT_REG): files.append(name)
+            default: break
+            }
+        }
+        return (folders, files)
+    }
+}

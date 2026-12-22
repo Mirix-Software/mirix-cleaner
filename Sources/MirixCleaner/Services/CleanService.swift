@@ -56,6 +56,8 @@ final class CleanService: @unchecked Sendable {
             case devTools(category: CleanCategory?, claimedPrefixes: Set<String>)
             case appCaches(category: CleanCategory?, claimedPrefixes: Set<String>)
             case systemCaches(CleanCategory?)
+            case projects(CleanCategory?)
+            case downloads(CleanCategory?)
         }
 
         var collectedCategories: [CleanCategory] = []
@@ -179,9 +181,43 @@ final class CleanService: @unchecked Sendable {
                 return .systemCaches(cat)
             }
 
+            group.addTask(priority: .userInitiated) {
+                let scanner = StaleProjectScanner(
+                    index: await installedIndex.value, foldersInUse: foldersInUse, staleDays: effectiveStaleDays, now: now
+                )
+                let items = await Self.scanStaleProjects(scanner, home: homePath, guardEngine: guardEngine, snapshot: snapshot)
+                let cat = items.isEmpty ? nil : CleanCategory(
+                    id: "stale_projects",
+                    title: "Old Project Builds",
+                    subtitle: "node_modules, target, .venv and similar in projects untouched for \(effectiveStaleDays)+ days",
+                    safetyNote: "Unchecked by default, rebuilt by the next install or build",
+                    iconName: "shippingbox",
+                    items: items
+                )
+                reportCategory("Old Project Builds", items)
+                return .projects(cat)
+            }
+
+            group.addTask(priority: .userInitiated) {
+                let days = max(effectiveStaleDays, 90)
+                let items = await Self.scanOldDownloads(
+                    home: homePath, olderThanDays: days, now: now, foldersInUse: foldersInUse, guardEngine: guardEngine, snapshot: snapshot
+                )
+                let cat = items.isEmpty ? nil : CleanCategory(
+                    id: "old_downloads",
+                    title: "Old Downloads",
+                    subtitle: "Files in Downloads not opened or changed for \(days)+ days",
+                    safetyNote: "Your files, unchecked by default",
+                    iconName: "arrow.down.circle",
+                    items: items
+                )
+                reportCategory("Old Downloads", items)
+                return .downloads(cat)
+            }
+
             for await outcome in group {
                 switch outcome {
-                case .trash(let c), .tempFiles(let c), .firmware(let c), .installers(let c), .systemCaches(let c):
+                case .trash(let c), .tempFiles(let c), .firmware(let c), .installers(let c), .systemCaches(let c), .projects(let c), .downloads(let c):
                     if let c { collectedCategories.append(c) }
                 case .browsers(let c, let claims), .devTools(let c, let claims), .appCaches(let c, let claims):
                     claimedPrefixes.formUnion(claims)
@@ -247,8 +283,10 @@ final class CleanService: @unchecked Sendable {
             "app_caches": 5,
             "system_caches": 6,
             "temp_files": 7,
-            "app_leftovers": 8,
-            "user_essentials": 9
+            "old_downloads": 8,
+            "stale_projects": 9,
+            "app_leftovers": 10,
+            "user_essentials": 11
         ]
         let prioritized = collectedCategories.sorted {
             (categoryPriority[$0.id] ?? Int.max) < (categoryPriority[$1.id] ?? Int.max)
@@ -3221,6 +3259,17 @@ final class CleanService: @unchecked Sendable {
             }
         }
 
+        // 3b. Update packages that Electron apps keep after installing them. A fresh one may wait for a restart.
+        let updatePackages = "\(home)/Library/Application Support/Caches"
+        if isDirectoryNoFollow(updatePackages), let entries = try? fm.contentsOfDirectory(atPath: updatePackages) {
+            for entry in entries where entry.hasSuffix("-updater") {
+                let full = "\(updatePackages)/\(entry)"
+                guard !isClaimed(full), isDirectoryNoFollow(full), scanner.quietSince(full, days: 7) != nil,
+                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) else { continue }
+                userPending.append(("Downloaded Update · \(entry.dropLast("-updater".count))", full, ShellRunner.displayPath(full)))
+            }
+        }
+
         // 4. ~/Library/Saved Application State/* (> staleDays)
         let savedState = "\(home)/Library/Saved Application State"
         if isDirectoryNoFollow(savedState), let entries = try? fm.contentsOfDirectory(atPath: savedState) {
@@ -3501,6 +3550,68 @@ final class CleanService: @unchecked Sendable {
             }
         }
         return found
+    }
+
+    // MARK: - Old project builds and downloads
+
+    private static func scanStaleProjects(
+        _ scanner: StaleProjectScanner,
+        home: String,
+        guardEngine: SafeDeleteGuard,
+        snapshot: RunningAppSnapshot
+    ) async -> [CleanItem] {
+        let folders = scanner.buildFolders(in: home).filter {
+            guardEngine.allowsPath($0.path, snapshot: snapshot, allowUnusedData: true, checkRunningOwner: false)
+        }
+        let sizes = await parallelSizes(paths: folders.map(\.path))
+        return zip(folders, sizes).filter { $0.1 >= 10_000_000 }.map { folder, size in
+            let days = DataAge.days(since: folder.lastActivity, now: scanner.now)
+            return CleanItem(
+                name: (folder.project as NSString).lastPathComponent,
+                path: folder.path,
+                sizeBytes: size,
+                detail: "project untouched \(days) days · \(ShellRunner.displayPath(folder.path))",
+                requiresAdmin: needsAdminPrivilege(path: folder.path),
+                unchangedSince: scanner.now,
+                isSelected: false
+            )
+        }.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
+    private static func scanOldDownloads(
+        home: String,
+        olderThanDays days: Int,
+        now: Date,
+        foldersInUse: FoldersInUse,
+        guardEngine: SafeDeleteGuard,
+        snapshot: RunningAppSnapshot
+    ) async -> [CleanItem] {
+        let limit = now.addingTimeInterval(-TimeInterval(days) * daySeconds)
+        let root = "\(home)/Downloads"
+        guard isDirectoryNoFollow(root), let entries = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
+
+        // macOS writes the date of every opening into the file itself, which changes its inode, so the newest change covers
+        // downloads that were only opened or moved here.
+        let found = entries.filter { !$0.hasPrefix(".") }.compactMap { entry -> (path: String, lastUse: Date)? in
+            let path = "\(root)/\(entry)"
+            guard !foldersInUse.contains(path),
+                  let lastUse = DataAge.newestChange(atPath: path, stopAfter: limit, countsFolders: true), lastUse <= limit,
+                  !LeftoverScanner.isIrreplaceable(path),
+                  guardEngine.allowsPath(path, snapshot: snapshot, allowUnusedData: true, checkRunningOwner: false) else { return nil }
+            return (path, lastUse)
+        }
+        let sizes = await parallelSizes(paths: found.map(\.path))
+        return zip(found, sizes).filter { $0.1 >= 1_000_000 }.map { file, size in
+            CleanItem(
+                name: (file.path as NSString).lastPathComponent,
+                path: file.path,
+                sizeBytes: size,
+                detail: "not opened for \(DataAge.days(since: file.lastUse, now: now)) days · \(ShellRunner.displayPath(file.path))",
+                requiresAdmin: needsAdminPrivilege(path: file.path),
+                unchangedSince: file.lastUse,
+                isSelected: false
+            )
+        }.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 
     // MARK: - Category 7: Device Firmware (*.ipsw)
