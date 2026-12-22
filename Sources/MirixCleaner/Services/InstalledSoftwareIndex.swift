@@ -557,17 +557,18 @@ extension InstalledSoftwareIndex.Layout {
         // Spotlight can skip a folder or be off, so apps in home folders are looked up directly.
         let homeFolders = (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []
         let fish = "\(home)/.config/fish"
+        var appRoots: [(path: String, depth: Int)] = [
+            ("\(root)/Applications", 4), ("\(home)/Applications", 4), ("\(root)/Users/Shared", 4),
+            ("\(root)/System/Applications", 2), ("\(root)/System/Library/CoreServices", 2),
+            ("\(home)/Library/Application Support/Steam/steamapps/common", 2),
+            ("\(home)/Library/Application Support/itch/apps", 2),
+            ("\(home)/Library/Application Support/JetBrains/Toolbox/apps", 5)
+        ]
+        appRoots += packagePrefixes.map { ("\($0)/Caskroom", 3) }
+        appRoots += disks.flatMap { [($0, 1), ("\($0)/Applications", 3)] }
+        appRoots += homeFolders.filter { $0 != "Library" && !$0.hasPrefix(".") }.map { ("\(home)/\($0)", knownApps.isEmpty ? 2 : 1) }
         return Self(
-            appRoots: [
-                ("\(root)/Applications", 4), ("\(home)/Applications", 4), ("\(root)/Users/Shared", 4),
-                ("\(root)/System/Applications", 2), ("\(root)/System/Library/CoreServices", 2),
-                ("\(home)/Library/Application Support/Steam/steamapps/common", 2),
-                ("\(home)/Library/Application Support/itch/apps", 2),
-                ("\(home)/Library/Application Support/JetBrains/Toolbox/apps", 5)
-            ]
-                + packagePrefixes.map { ("\($0)/Caskroom", 3) }
-                + disks.flatMap { [($0, 1), ("\($0)/Applications", 3)] }
-                + homeFolders.filter { $0 != "Library" && !$0.hasPrefix(".") }.map { ("\(home)/\($0)", knownApps.isEmpty ? 2 : 1) },
+            appRoots: appRoots,
             knownApps: knownApps,
             pluginRoots: ["\(root)/Library", "\(home)/Library"].flatMap { root in pluginFolders.map { "\(root)/\($0)" } },
             packageRoots: packagePrefixes.flatMap { ["\($0)/Caskroom", "\($0)/Cellar", "\($0)/lib/node_modules"] }
