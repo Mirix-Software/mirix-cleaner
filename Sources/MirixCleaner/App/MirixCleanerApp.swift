@@ -171,6 +171,8 @@ struct MirixCleanerApp: App {
         NSApp.activate(ignoringOtherApps: true)
         if let win = NSApp.windows.first(where: { !($0 is NSPanel) && $0.level != .statusBar && !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
             win.makeKeyAndOrderFront(nil)
+        } else if let win = NSApp.windows.first(where: \.isMiniaturized) {
+            win.deminiaturize(nil)
         } else {
             openWindow(id: "main")
         }
