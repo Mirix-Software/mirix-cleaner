@@ -71,7 +71,7 @@ final class CleanService: @unchecked Sendable {
                     title: "Trash",
                     subtitle: isDenied
                         ? "Full Disk Access is needed to empty what is already inside"
-                        : "Emptied last, so nothing removed by this cleanup stays here",
+                        : "Emptied last when checked, only installers and data you keep stay here",
                     safetyNote: "Permanently emptied when cleaned",
                     iconName: "trash",
                     items: items,
