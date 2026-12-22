@@ -20,7 +20,8 @@ enum WindowChecks {
         )
         window.isReleasedWhenClosed = false
         window.titlebarAppearsTransparent = true
-        window.contentView = SampleView(rootView: Sample())
+        let view = SampleView(rootView: Sample())
+        window.contentView = view
         window.alphaValue = 0
         window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
         window.orderBack(nil)
@@ -62,6 +63,12 @@ enum WindowChecks {
         check("window: double click below the header", below.isEmpty, "\(below)")
         let button = await press(window, 300, 45, clicks: 2)
         check("window: double click on a button in the header", button == ["button"], "\(button)")
+        view.takesAnyPress = false
+        let behind = await press(window, 300, 300, drag: 8)
+        check("window: empty place moves it behind another app", behind == ["move"], "\(behind)")
+        let quiet = await press(window, 300, 100)
+        check("window: click on a row behind another app only activates it", quiet.isEmpty, "\(quiet)")
+        view.takesAnyPress = true
         window.isInFullScreen = true
         let fullScreen = await press(window, 150, 45, clicks: 2)
         check("window: double click in full screen", fullScreen.isEmpty, "\(fullScreen)")
@@ -123,15 +130,16 @@ enum WindowChecks {
         override func performMiniaturize(_ sender: Any?) { calls.append("minimize") }
     }
 
-    /// The checks run in the background, where the first press in a window normally only activates it.
+    /// The checks run in the background, where a press normally only activates the window.
     private final class SampleView: NSHostingView<Sample> {
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        var takesAnyPress = true
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { takesAnyPress || super.acceptsFirstMouse(for: event) }
     }
 
     private struct Sample: View {
         var body: some View {
             ZStack {
-                Color.black
+                Color.black.movesInactiveWindow()
                 Text("Some text").position(x: 100, y: 100)
                 Button { calls.append("button") } label: { Color.white.frame(width: 16, height: 16) }
                     .buttonStyle(.plain)

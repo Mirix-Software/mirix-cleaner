@@ -17,6 +17,7 @@ struct MainWindowView: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea()
+            .movesInactiveWindow()
             .animation(.easeInOut(duration: 0.45), value: state.selectedTab)
 
             // Main Layout: Floating Top Pill + Active Tab Content

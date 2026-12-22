@@ -14,6 +14,7 @@ struct AICleanupView: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea()
+            .movesInactiveWindow()
 
             VStack(spacing: 0) {
                 // Header
