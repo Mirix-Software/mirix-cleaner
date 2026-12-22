@@ -39,6 +39,8 @@ enum ReleaseNotesChecks {
         ], "\(links(release))")
         let named = "See [the issue](https://github.com/some/repo/issues/3)."
         check("release notes: a link with a name", shown(named) == ["See the issue."] && links(named) == ["https://github.com/some/repo/issues/3"], "\(links(named))")
+        let mixed = "[file](file:///Applications/Utilities/Terminal.app), [app](ssh://example.com), [relative](notes.md) and [page](https://example.com/a)"
+        check("release notes: only web pages open", shown(mixed) == ["file, app, relative and page"] && links(mixed) == ["https://example.com/a"], "\(links(mixed))")
     }
 
     private static func shown(_ markdown: String) -> [String] {

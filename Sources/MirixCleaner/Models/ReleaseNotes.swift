@@ -64,6 +64,11 @@ struct ReleaseNotes: Equatable {
             .replacingOccurrences(of: repository + #"/(?:pull|issues)/(\d+)"#, with: "[#$1]($0)", options: .regularExpression)
             .replacingOccurrences(of: repository + #"/compare/([\w.-]+)"#, with: "[$1]($0)", options: .regularExpression)
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: short, options: options)) ?? AttributedString(text)
+        var shown = (try? AttributedString(markdown: short, options: options)) ?? AttributedString(text)
+        // The text comes from the network, so a link can only lead to a web page and not to a file or another app.
+        for run in shown.runs where run.link != nil && run.link?.scheme?.lowercased() != "https" {
+            shown[run.range].link = nil
+        }
+        return shown
     }
 }
