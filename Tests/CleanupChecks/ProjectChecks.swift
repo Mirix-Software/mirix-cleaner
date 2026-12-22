@@ -1,0 +1,131 @@
+import Foundation
+
+enum ProjectChecks {
+    static func run() {
+        everyKindOfProject()
+        withoutProof()
+        activity()
+        usage()
+        repositories()
+    }
+
+    private static func everyKindOfProject() {
+        // folder, file next to it, file that has to be inside
+        let kinds: [(String, String, String)] = [
+            ("node_modules", "package.json", "left-pad/index.js"), (".next", "package.json", "trace"), (".angular", "package.json", "cache/a"),
+            (".nx", "nx.json", "cache/a"), ("target", "Cargo.toml", "debug/app"), ("target", "pom.xml", "classes/A.class"),
+            ("build", "build.gradle.kts", "outputs/a.apk"), (".gradle", "settings.gradle", "8.1/a"), (".venv", "requirements.txt", "pyvenv.cfg"),
+            ("venv", "pyproject.toml", "pyvenv.cfg"), (".build", "Package.swift", "debug/app"), ("DerivedData", "App.xcodeproj/project.pbxproj", "Build/a"),
+            ("Pods", "Podfile", "Manifest.lock"), (".dart_tool", "pubspec.yaml", "version"), ("build", "CMakeLists.txt", "CMakeCache.txt"),
+            ("cmake-build-relwithdebinfo", "CMakeLists.txt", "CMakeCache.txt"), ("obj", "Shop.csproj", "project.assets.json"),
+            ("vendor", "composer.lock", "autoload.php"), ("_build", "mix.exs", "dev/a"), ("Library", "ProjectSettings/ProjectVersion.txt", "PackageCache/a"),
+            (".godot", "project.godot", "imported/a"), ("Intermediate", "Game.uproject", "Build/a")
+        ]
+        let mac = FixtureMac()
+        for (number, kind) in kinds.enumerated() {
+            mac.file("~/code/p\(number)/\(kind.1)")
+            mac.file("~/code/p\(number)/\(kind.0)/\(kind.2)")
+        }
+        let found = Set(mac.builds())
+        for (number, kind) in kinds.enumerated() {
+            check("project: \(kind.0) next to \(kind.1)", found.contains("code/p\(number)/\(kind.0)"))
+        }
+        check("project: nothing else", found.count == kinds.count, "\(found.count) of \(kinds.count)")
+    }
+
+    private static func withoutProof() {
+        let mac = FixtureMac()
+        mac.file("~/photos/build/holiday.jpg")
+        mac.file("~/notes/target/plan.txt")
+        mac.file("~/notes/vendor/contract.pdf")
+        mac.file("~/py/requirements.txt")
+        mac.file("~/py/env/production.txt")
+        mac.file("~/cpp/CMakeLists.txt")
+        mac.file("~/cpp/build/release-notes.txt")
+        mac.file("~/unity/ProjectSettings/a")
+        mac.file("~/unity/Library/books.txt")
+        check("folders with a common name", mac.builds().isEmpty, "\(mac.builds())")
+
+        for folder in ["Library/app", ".config/app", "Downloads/app", "Applications/App.app/Contents/Resources", "miniconda3/share/app"] {
+            mac.file("~/\(folder)/package.json")
+            mac.file("~/\(folder)/node_modules/a/index.js")
+        }
+        mac.file("~/miniconda3/conda-meta/history")
+        check("programs are not projects", mac.builds().isEmpty, "\(mac.builds())")
+    }
+
+    private static func project(_ mac: FixtureMac, _ path: String = "~/code/app", daysAgo: Double = 60) {
+        mac.file("\(path)/package.json", daysAgo: daysAgo)
+        mac.file("\(path)/src/index.js", daysAgo: daysAgo)
+        mac.file("\(path)/node_modules/a/index.js", daysAgo: daysAgo)
+    }
+
+    private static func activity() {
+        let old = FixtureMac()
+        project(old)
+        check("quiet for 60 days", old.builds() == ["code/app/node_modules"], "\(old.builds())")
+        check("the age setting counts", old.builds(staleDays: 90).isEmpty)
+
+        let edited = FixtureMac()
+        project(edited)
+        edited.file("~/code/app/src/deep/er/new.js", daysAgo: 2)
+        check("source changed", edited.builds().isEmpty)
+
+        let committed = FixtureMac()
+        project(committed)
+        committed.file("~/code/app/.git/logs/HEAD", daysAgo: 2)
+        check("new commit", committed.builds().isEmpty)
+
+        let fetched = FixtureMac()
+        project(fetched)
+        fetched.file("~/code/app/.git/HEAD")
+        fetched.file("~/code/app/.git/FETCH_HEAD", daysAgo: 1)
+        fetched.file("~/code/app/.git/index", gitIndex(version: 2, ["package.json"]), daysAgo: 1)
+        check("an editor refreshed git", fetched.builds() == ["code/app/node_modules"])
+
+        let installed = FixtureMac()
+        project(installed)
+        installed.file("~/code/app/node_modules/.package-lock.json", daysAgo: 2)
+        check("packages were just installed", installed.builds().isEmpty)
+    }
+
+    private static func usage() {
+        let mac = FixtureMac()
+        for name in ["job", "shell", "cron", "command", "terminal", "free", "free2"] { project(mac, "~/code/\(name)") }
+        mac.job("~/Library/LaunchAgents/bot.plist", ["ProgramArguments": ["/bin/sh", "-c", "cd ~/code/job && node src/index.js"]])
+        mac.file("~/.zprofile", text: "export PATH=\"$HOME/code/shell/node_modules/.bin:$PATH\"\n")
+        mac.schedule = "*/5 * * * * node \(mac.path("~/code/cron/src/index.js"))\n"
+        mac.link("/usr/local/bin/mytool", to: "~/code/command/src/index.js")
+        let found = mac.builds(inUse: ["~/code/terminal/src"])
+        check("used by a job, a shell, a schedule, a command or a terminal", found == ["code/free/node_modules", "code/free2/node_modules"], "\(found)")
+    }
+
+    /// A header, then entries with paths.
+    private static func gitIndex(version: UInt8, _ paths: [String]) -> Data {
+        paths.reduce(Data("DIRC".utf8) + Data([0, 0, 0, version, 0, 0, 0, 1])) { $0 + Data(count: 62) + Data($1.utf8) + Data([0]) }
+    }
+
+    private static func repositories() {
+        let mono = FixtureMac()
+        mono.file("~/code/mono/.git/HEAD")
+        project(mono, "~/code/mono/packages/old")
+        project(mono, "~/code/mono/packages/fresh", daysAgo: 2)
+        check("one busy package keeps the repository", mono.builds().isEmpty, "\(mono.builds())")
+
+        let tracked = FixtureMac()
+        for name in ["own", "nested", "new"] {
+            project(tracked, "~/code/\(name)")
+            tracked.file("~/code/\(name)/.git/HEAD")
+        }
+        tracked.file("~/code/own/.git/index", gitIndex(version: 2, ["node_modules/a/index.js"]))
+        tracked.file("~/code/nested/.git/index", gitIndex(version: 2, ["test/fixtures/node_modules/a/index.js"]))
+        tracked.file("~/code/new/.git/index", gitIndex(version: 4, ["package.json"]))
+        check("folders kept in git stay", tracked.builds() == ["code/nested/node_modules"], "\(tracked.builds())")
+
+        let submodule = FixtureMac()
+        submodule.file("~/code/app/.git/HEAD", daysAgo: 2)
+        project(submodule, "~/code/app/vendor-ui")
+        submodule.file("~/code/app/vendor-ui/.git", text: "gitdir: ../.git/modules/vendor-ui")
+        check("a submodule follows its repository", submodule.builds().isEmpty)
+    }
+}
