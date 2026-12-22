@@ -92,7 +92,7 @@ struct InstalledSoftwareIndex: Sendable {
             for entry in Self.entries(of: root) where entry.hasSuffix(".plist") {
                 let job = Self.plist("\(root)/\(entry)") ?? [:]
                 let command = job["ProgramArguments"] as? [String] ?? []
-                mentioned += ["Program", "WorkingDirectory"].compactMap { job[$0] as? String } + command
+                mentioned += Self.texts(in: job)
                 // Some services have no app. The job of a removed app stays behind too, but its program is gone.
                 if let program = job["Program"] as? String ?? command.first, Self.realPath(program) != nil {
                     record(identifier: job["Label"] as? String, loose: false)
@@ -111,7 +111,7 @@ struct InstalledSoftwareIndex: Sendable {
             }
         }
         systemNames.formUnion(Self.appleDataFolders.map(Self.key))
-        for set in [\InstalledSoftwareIndex.names, \.looseNames, \.systemNames] {
+        for set in [\InstalledSoftwareIndex.names, \.looseNames, \.appNames, \.systemNames] {
             self[keyPath: set].remove("")
         }
     }
@@ -263,7 +263,8 @@ struct InstalledSoftwareIndex: Sendable {
         record(names: appNames, loose: !isApple)
         record(identifier: id, loose: !isApple)
         guard !isApple else { return }
-        self.appNames.formUnion(appNames.map(Self.key))
+        // "Avogadro 2" knows the data of "Avogadro".
+        self.appNames.formUnion(appNames.flatMap { [Self.key($0), Self.unversioned($0)] })
         firstWords.formUnion(appNames.map(Self.firstWord))
 
         record(names: declaredDataNames(app: path, info: info), loose: true)
@@ -337,8 +338,8 @@ struct InstalledSoftwareIndex: Sendable {
         if let dir = info["CrProductDirName"] as? String {
             found += dir.split(separator: "/").map(String.init) + [dir]
         }
-        // Electron and Visual Studio Code family.
-        for file in ["\(resources)/app/package.json", "\(resources)/app/product.json"] {
+        // Electron, Visual Studio Code family and NW.js.
+        for file in ["app/package.json", "app/product.json", "app.nw/package.json"].map({ "\(resources)/\($0)" }) {
             if let json = Self.json(contents: Self.contents(file)) {
                 found += ["name", "productName", "nameShort", "nameLong", "applicationName", "dataFolderName"].compactMap { json[$0] as? String }
             }
@@ -406,7 +407,8 @@ struct InstalledSoftwareIndex: Sendable {
 
     private static func isFolder(_ path: String) -> Bool {
         var st = stat()
-        return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+        // Listing a folder that is only in the cloud downloads it.
+        return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR && st.st_flags & UInt32(SF_DATALESS) == 0
     }
 
     private static func isProgram(_ path: String) -> Bool {
@@ -444,6 +446,13 @@ struct InstalledSoftwareIndex: Sendable {
         return paths?.matches(in: script, range: NSRange(location: 0, length: text.length)).map { text.substring(with: $0.range) } ?? []
     }
 
+    /// Every text of a job. A folder can also be in its environment, among the paths it watches or in the path of its log.
+    private static func texts(in value: Any) -> [String] {
+        if let text = value as? String { return [text] }
+        if let list = value as? [Any] { return list.flatMap(texts) }
+        return (value as? [String: Any])?.values.flatMap(texts) ?? []
+    }
+
     private static func plist(_ path: String) -> [String: Any]? {
         contents(path).flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) } as? [String: Any]
     }
@@ -465,7 +474,11 @@ extension InstalledSoftwareIndex.Layout {
         let pluginFolders = [
             "Audio/Plug-Ins/Components", "Audio/Plug-Ins/VST", "Audio/Plug-Ins/VST3", "Audio/Plug-Ins/HAL", "Audio/Plug-Ins/CLAP",
             "Audio/MIDI Drivers", "CoreMediaIO/Plug-Ins/DAL", "Extensions", "Frameworks", "Image Capture/Devices", "Input Methods",
-            "Internet Plug-Ins", "PreferencePanes", "Printers", "QuickLook", "Screen Savers", "Services", "Spotlight"
+            "Internet Plug-Ins", "PreferencePanes", "Printers", "QuickLook", "Screen Savers", "Services", "Spotlight",
+            // Disk formats, video codecs, Java, Pro Tools, OpenFX hosts such as DaVinci Resolve, Final Cut Pro, Adobe apps.
+            "Filesystems", "Video/Plug-Ins", "Java/JavaVirtualMachines", "Application Support/Avid/Audio/Plug-Ins", "OFX/Plugins",
+            "Plug-Ins/FxPlug", "Application Support/Adobe/Common/Plug-ins/7.0/MediaCore", "Application Support/Adobe/Plug-Ins/CC",
+            "Application Support/Adobe/CEP/extensions"
         ]
         // Spotlight can skip a folder or be off, so apps in home folders are looked up directly.
         let homeFolders = (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []
@@ -513,7 +526,10 @@ extension InstalledSoftwareIndex.Layout {
             ".asdf/shims", ".pyenv/shims", ".rbenv/shims", ".local/share/mise/shims", ".dotnet/tools", ".nix-profile/bin",
             ".composer/vendor/bin"
         ].map { "\(home)/\($0)" }
-        roots += ["/usr/local/go/bin", "/nix/var/nix/profiles/default/bin", "/run/current-system/sw/bin"].map { root + $0 }
+        roots += [
+            "/usr/local/go/bin", "/nix/var/nix/profiles/default/bin", "/run/current-system/sw/bin",
+            "/etc/profiles/per-user/\((home as NSString).lastPathComponent)/bin"
+        ].map { root + $0 }
         for version in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/.nvm/versions/node")) ?? [] {
             roots.append("\(home)/.nvm/versions/node/\(version)/bin")
         }

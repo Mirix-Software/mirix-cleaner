@@ -29,6 +29,7 @@ enum LeftoverChecks {
         mac.bundle("/Applications/Яндекс Музыка.app", id: "ru.example.player", resources: [
             "app.asar": FixtureMac.asar(["main.js": "start()", "package.json": #"{"name": "YandexMusic"}"#])
         ])
+        mac.bundle("/Applications/Flight Setup.app", id: "org.example.flight", resources: ["app.nw/package.json": Data(#"{"name": "betacfg"}"#.utf8)])
         mac.bundle("/Applications/Google Chrome.app", id: "com.google.Chrome", info: ["CrProductDirName": "Google/Chrome"])
         mac.bundle("/Applications/Brave Browser.app", id: "com.brave.Browser", info: ["CrProductDirName": "BraveSoftware/Brave-Browser"])
         mac.bundle("/Applications/LibreWolf.app", id: "org.example.wolf", resources: ["application.ini": Data("[App]\nVendor=Mozilla\nName=Firefox\n".utf8)])
@@ -48,7 +49,7 @@ enum LeftoverChecks {
         mac.data("Godot/app_userdata/Snarkfield")
 
         let folders = [
-            "Slack", "Code", "YandexMusic", "Google", "BraveSoftware", "Wavebox Labs", "Mozilla", "Firefox", "Team Cherry",
+            "Slack", "Code", "YandexMusic", "betacfg", "Google", "BraveSoftware", "Wavebox Labs", "Mozilla", "Firefox", "Team Cherry",
             "Valve Corporation", "Epic", "obs-studio", "Anki2", "DxO Labs", "Blackmagic Design", "网易云音乐", "HP", "BetterDiscord",
             "Studio Of Nobody", "Godot"
         ]
@@ -150,6 +151,18 @@ enum LeftoverChecks {
         for id in ["com.vercel.cli", "org.example.atuin"] {
             check("identifier of a tool: \(id)", mac.index.owns(identifier: id))
         }
+
+        // Hosts of plug-ins with folders of their own, and tools of home-manager.
+        let hosts = FixtureMac()
+        for (folder, name) in [
+            ("Application Support/Avid/Audio/Plug-Ins", "Zorblax.aaxplugin"), ("OFX/Plugins", "Quibble.ofx.bundle"), ("Plug-Ins/FxPlug", "Wibbleton.fxplug"),
+            ("Application Support/Adobe/Common/Plug-ins/7.0/MediaCore", "Frobnicate.plugin"), ("Filesystems", "Glimmerdeep.fs")
+        ] {
+            hosts.bundle("/Library/\(folder)/\(name)", id: "com.plugins.\(name.split(separator: ".")[0].lowercased())")
+        }
+        hosts.program("/etc/profiles/per-user/anna/bin/numbat")
+        ["Zorblax", "Quibble", "Wibbleton", "Frobnicate", "Glimmerdeep", "numbat"].forEach { hosts.data($0) }
+        check("plug-ins of editors and Pro Tools, tools of home-manager", hosts.offered().isEmpty, "\(hosts.offered())")
 
         // A service can have no app at all.
         let service = FixtureMac()
@@ -297,7 +310,8 @@ enum LeftoverChecks {
         used.job("/Library/LaunchDaemons/b.plist", ["Program": "/bin/sh", "WorkingDirectory": used.path("~/Library/Application Support/Quibble")])
         used.file("~/.zshrc", text: "source ~/Library/Application\\ Support/Wibbleton/init.sh\n")
         used.schedule = "0 5 * * * \"$HOME/Library/Application Support/Frobnicate/sync\"\n"
-        ["Zorblax", "Quibble", "Wibbleton", "Frobnicate", "Glimmerdeep", "Marblewood"].forEach { used.data($0) }
+        used.job("~/Library/LaunchAgents/c.plist", ["Program": "/bin/sh", "EnvironmentVariables": ["DATA": used.path("~/Library/Application Support/Snarkfield")]])
+        ["Zorblax", "Quibble", "Wibbleton", "Frobnicate", "Glimmerdeep", "Marblewood", "Snarkfield"].forEach { used.data($0) }
         let offered = used.offered(inUse: ["~/Library/Application Support/Glimmerdeep/bin/server"])
         check("used by a job, a shell, a schedule or a program", offered == ["Marblewood": .unknownOwner], "\(offered)")
 
