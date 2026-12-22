@@ -226,13 +226,13 @@ struct LeftoverScanner: Sendable {
               lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, let file = FileHandle(forReadingAtPath: path) else { return false }
         defer { try? file.close() }
         let text = String(decoding: (try? file.read(upToCount: 16_384)) ?? Data(), as: UTF8.self)
-        let key = #"PRIVATE KEY( BLOCK)?-----(\\n|\s)+[A-Za-z0-9+/]{4}|(^|\n)PrivateKey *= *[A-Za-z0-9+/]{4}|AGE-SECRET-KEY-1"#
+        let key = #"PRIVATE KEY( BLOCK)?-----(\\n|\s)+[A-Za-z0-9+/]{4}|(^|\n)PrivateKey *= *[A-Za-z0-9+/]{4}|AGE-SECRET-KEY-(PQ-)?1"#
         return text.range(of: key, options: .regularExpression) != nil
     }
 
     private static func isIrreplaceable(file: String) -> Bool {
         let name = file.lowercased()
-        return name == ".git" || secretFiles.contains(name) || secretExtensions.contains((name as NSString).pathExtension)
+        return name.hasSuffix(".git") || secretFiles.contains(name) || secretExtensions.contains((name as NSString).pathExtension)
             || name.hasPrefix("utc--20") || name.contains("mnemonic") || name.contains("wallet") || walletExtensions.contains(name)
     }
 

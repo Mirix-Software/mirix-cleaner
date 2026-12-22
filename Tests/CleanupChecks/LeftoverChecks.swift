@@ -316,11 +316,12 @@ enum LeftoverChecks {
             ("Frobnicate", "projects/mine/.git/HEAD"), ("Marblewood", "android/release.keystore"), ("Electrum", "config"),
             ("Ledger Live", "app.json"), ("Some Coin", "peers.dat"), ("Glimmerdeep", "mbhd-1/mbhd.wallet.aes"),
             ("Snarkfield", "Default/Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn/000003.log"),
-            ("sops", "age/config"), ("Quill Password Manager", "store.db"), ("Dwarves", "main.psafe3"), ("Secrets", "store.db")
+            ("sops", "age/config"), ("Heather", "repos/novel.git/HEAD"), ("Quill Password Manager", "store.db"), ("Dwarves", "main.psafe3"), ("Secrets", "store.db")
         ] {
             mac.file("~/Library/Application Support/\(folder)/\(file)")
         }
         mac.file("~/Library/Application Support/Fernwood/keys.txt", text: "# created today\nAGE-SECRET-KEY-1QQ\n")
+        mac.file("~/Library/Application Support/Fernhill/keys.txt", text: "# created today\nAGE-SECRET-KEY-PQ-1QQ\n")
         mac.file("~/Library/Application Support/Marsh/office.ovpn", text: "client\n<key>\n-----BEGIN PRIVATE KEY-----\nTWFyc2g=\n")
         mac.file("~/Library/Application Support/Harbor/wg0.conf", text: "[Interface]\nPrivateKey = aGFyYm9y\n")
         mac.file("~/Library/Application Support/Tidal/account-key.json", text: #"{"private_key": "-----BEGIN PRIVATE KEY-----\nVGlkYWw=\n"}"#)
