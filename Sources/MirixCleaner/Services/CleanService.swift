@@ -3212,22 +3212,29 @@ final class CleanService: @unchecked Sendable {
         func addLeftover(_ name: String, _ path: String, reason: LeftoverScanner.Reason = .notInstalled, note: String = "", lastChange: Date) {
             guard guardEngine.allowsPath(path, snapshot: snapshot, allowUnusedData: true) else { return }
             let days = DataAge.days(since: lastChange, now: now)
+            let passwords = LeftoverScanner.mayHoldPasswords(path) ? ", may hold passwords" : ""
             leftoverPending.append((
-                name, path, "\(reason.rawValue)\(note), untouched \(days) days · \(ShellRunner.displayPath(path))", lastChange
+                name, path, "\(reason.rawValue)\(note)\(passwords), untouched \(days) days · \(ShellRunner.displayPath(path))", lastChange
             ))
+        }
+
+        /// A quiet folder of a removed app in `Caches` or `Logs` is a leftover, everything else there is an ordinary cache.
+        /// A folder that has to stay is neither.
+        func addCache(_ name: String, _ path: String, identifier: String) {
+            guard !isClaimed(path) else { return }
+            if isOrphanIdentifier(identifier), isDirectoryNoFollow(path) {
+                if let change = scanner.quietSince(path) { return addLeftover(name, path, lastChange: change) }
+                if scanner.isKept(path) { return }
+            }
+            guard guardEngine.allowsPath(path, snapshot: snapshot, checkRunningOwner: true) else { return }
+            userPending.append((name, path, ShellRunner.displayPath(path)))
         }
 
         // 1. ~/Library/Caches/*
         let userCaches = "\(home)/Library/Caches"
         if !isSymlink(userCaches), let entries = try? fm.contentsOfDirectory(atPath: userCaches) {
             for entry in entries where !entry.hasPrefix(".") {
-                let full = "\(userCaches)/\(entry)"
-                guard !isClaimed(full) else { continue }
-                if isOrphanIdentifier(entry), isDirectoryNoFollow(full), let change = scanner.quietSince(full) {
-                    addLeftover(entry, full, lastChange: change)
-                } else if guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) {
-                    userPending.append((entry, full, ShellRunner.displayPath(full)))
-                }
+                addCache(entry, "\(userCaches)/\(entry)", identifier: entry)
             }
         }
 
@@ -3235,13 +3242,7 @@ final class CleanService: @unchecked Sendable {
         let userLogs = "\(home)/Library/Logs"
         if !isSymlink(userLogs), let entries = try? fm.contentsOfDirectory(atPath: userLogs) {
             for entry in entries where !entry.hasPrefix(".") {
-                let full = "\(userLogs)/\(entry)"
-                guard !isClaimed(full) else { continue }
-                if isOrphanIdentifier(entry), isDirectoryNoFollow(full), let change = scanner.quietSince(full) {
-                    addLeftover("\(entry) Logs", full, lastChange: change)
-                } else if guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) {
-                    userPending.append(("\(entry) Logs", full, ShellRunner.displayPath(full)))
-                }
+                addCache("\(entry) Logs", "\(userLogs)/\(entry)", identifier: entry)
             }
         }
 

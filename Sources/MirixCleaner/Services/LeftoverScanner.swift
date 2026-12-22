@@ -151,14 +151,28 @@ struct LeftoverScanner: Sendable {
 
     // MARK: - Age and content
 
-    /// The newest change inside, or nil when the data must not be offered: something uses it, it changed within `days`
-    /// (`staleDays` by default) or it cannot be restored.
+    /// The newest change inside, or nil when the data must not be offered: something uses it, it changed or an app in it was
+    /// launched within `days` (`staleDays` by default), or it cannot be restored.
     func quietSince(_ path: String, days: Int? = nil) -> Date? {
         let limit = now.addingTimeInterval(-TimeInterval(days ?? staleDays) * 86_400)
         guard !index.isReferenced(path), !foldersInUse.contains(path),
               let change = DataAge.newestChange(atPath: path, stopAfter: limit), change <= limit,
-              !Self.isIrreplaceable(path) else { return nil }
+              index.lastLaunch(in: path) ?? change <= limit, !Self.isIrreplaceable(path) else { return nil }
         return change
+    }
+
+    /// Something uses this data or it cannot be restored, so it stays at any age.
+    func isKept(_ path: String) -> Bool {
+        index.isReferenced(path) || foldersInUse.contains(path) || Self.isIrreplaceable(path)
+    }
+
+    /// Profiles of browsers. They are offered, but the person has to know what is inside.
+    static func mayHoldPasswords(_ path: String) -> Bool {
+        guard let files = FileManager.default.enumerator(atPath: path) else { return false }
+        while let file = files.nextObject() as? String {
+            if passwordFiles.contains((file as NSString).lastPathComponent.lowercased()) { return true }
+        }
+        return false
     }
 
     /// Wallets, key stores, password databases and source code outlive their app and cannot be restored, so they are never
@@ -177,7 +191,7 @@ struct LeftoverScanner: Sendable {
     private static func isIrreplaceable(file: String) -> Bool {
         let name = file.lowercased()
         return name == ".git" || secretFiles.contains(name) || secretExtensions.contains((name as NSString).pathExtension)
-            || name.hasPrefix("utc--20") || name.contains("mnemonic")
+            || name.hasPrefix("utc--20") || name.contains("mnemonic") || name.contains("wallet") || walletExtensions.contains(name)
     }
 
     private static let secretFolders = [
@@ -186,10 +200,21 @@ struct LeftoverScanner: Sendable {
         "lastpass", "dashlane", "enpass", "nordpass", "keepass", "keeper", "roboform", "strongbox", "protonpass", "1password",
         "bitwarden", "authy", "authenticator", "2fas", "raivo"
     ]
-    private static let secretFiles: Set<String> = ["wallet.dat", "seed.seco", "keystore", "id_rsa", "id_ed25519", "id_ecdsa", "secring.gpg"]
+    private static let secretFiles: Set<String> = ["seed.seco", "keystore", "id_rsa", "id_ed25519", "id_ecdsa", "secring.gpg"]
     private static let secretExtensions: Set<String> = [
-        "wallet", "kdbx", "kdb", "keychain", "keychain-db", "keystore", "jks", "p8", "p12", "pfx", "ppk", "agekey"
+        "kdbx", "kdb", "keychain", "keychain-db", "keystore", "jks", "p8", "p12", "pfx", "ppk", "agekey"
     ]
+    /// Chromium keeps the data of an extension in a folder named after its identifier. MetaMask in two stores, Phantom,
+    /// Coinbase, Trust, Ronin, OKX, Rabby, Keplr, Solflare, TronLink, Yoroi, Tonkeeper.
+    private static let walletExtensions: Set<String> = [
+        "nkbihfbeogaeaoehlefnkodbefgpgknn", "ejbalbakoplchlghecdalmeeeajnimhm", "bfnaelmomeimhlpmgjnjophhpkkoljpa",
+        "hnfanknocfeofbddgcijnmhnfnkdnaad", "egjidjbpglichdcondbcbdnbeeppgdph", "fnjhmkhhmkbjkkabndcnnogagogbneec",
+        "mcohilncbfahbmgdjkbpemcciiolgcge", "acmacodkjbdgmoleebolmdjonilkdbch", "dmkamcknogkgcdfhhbddcghachkejeap",
+        "bhhhlbepdkbapadjdnnojkbgioiodbic", "ibnejdfjmmkpcnlpebklmnkoeoihofec", "ffnbelfdoeiohenkjibnmadjiehjhajb",
+        "omaabbefbmiijedngplfjmnooppbclkk"
+    ]
+    /// Saved logins of Chromium and Firefox.
+    private static let passwordFiles: Set<String> = ["login data", "login data for account", "logins.json", "key3.db", "key4.db"]
 
     private static func folders(in root: String) -> [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).filter { name in
