@@ -12,7 +12,8 @@ enum CleanupChecks {
         await leftoverWithCaches()
         await changedAfterTheScan()
         await personalDataAndTrash()
-        await documentsOfRemovedApp()
+        await protectedCaches()
+        await notesAboutContent()
         await projects()
         await projectIsUsedAgain()
         await downloadsAreLeftAlone()
@@ -68,17 +69,35 @@ enum CleanupChecks {
         }
     }
 
-    private static func documentsOfRemovedApp() async {
+    /// Caches are checked by default, so a folder that has to stay must not become one of them.
+    private static func protectedCaches() async {
+        let mac = FixtureMac(home: home)
+        for root in ["Caches", "Logs"] {
+            for name in ["plain", "wallet", "agent", "server"] { mac.file("~/Library/\(root)/com.zorblax.\(name)/data", Data(count: 200_000)) }
+            mac.file("~/Library/\(root)/com.zorblax.wallet/main.wallet")
+            mac.job("~/Library/LaunchAgents/\(root).plist", ["ProgramArguments": ["\(home)/Library/\(root)/com.zorblax.agent/data"]])
+        }
+        let opened = ["Caches", "Logs"].map { FileHandle(forReadingAtPath: "\(home)/Library/\($0)/com.zorblax.server/data") }
+        let found = await scan(mac)
+        opened.forEach { try? $0?.close() }
+        let rows = found.flatMap { row in row.items.filter { $0.path.contains("com.zorblax") }.map { "\(row.id) \($0.name) \($0.isSelected)" } }.sorted()
+        check("cleanup: caches that have to stay", rows == ["app_leftovers com.zorblax.plain Logs false", "app_leftovers com.zorblax.plain false"], "\(rows)")
+    }
+
+    private static func notesAboutContent() async {
         let mac = FixtureMac(home: home)
         mac.file("~/Library/Containers/com.zorblax.notes/Data/Documents/Diary.note")
         mac.file("~/Library/Containers/com.zorblax.timer/Data/Library/state")
+        mac.file("~/Library/Application Support/Zorbrowser/Default/Login Data")
+        mac.file("~/Library/Application Support/Snarkfox/Profiles/a.default/key4.db")
         let rows = await scan(mac).first { $0.id == "app_leftovers" }?.items ?? []
-        let marked = rows.filter { $0.detail.contains("has documents") }.map(\.name)
-        check("cleanup: documents in a container are mentioned", rows.count == 2 && marked == ["Container · com.zorblax.notes"], "\(rows.map(\.detail))")
+        func marked(_ note: String) -> Set<String> { Set(rows.filter { $0.detail.contains(note) }.map(\.name)) }
+        check("cleanup: documents in a container are mentioned", marked("has documents") == ["Container · com.zorblax.notes"], "\(rows.map(\.detail))")
+        check("cleanup: passwords are mentioned", rows.count == 4 && marked("may hold passwords") == ["Zorbrowser", "Snarkfox"], "\(rows.map(\.detail))")
     }
 
     private static func projectIsUsedAgain() async {
-        for change in ["edited", "opened", "nothing"] {
+        for change in ["edited", "opened", "refreshed", "nothing"] {
             let mac = FixtureMac(home: home)
             mac.file("~/code/shop/package.json")
             mac.file("~/code/shop/src/index.js")
@@ -86,10 +105,12 @@ enum CleanupChecks {
             var found = await scan(mac)
             select(&found) { $0.path.contains("/code/") }
             if change == "edited" { mac.file("~/code/shop/src/index.js", daysAgo: -1) }
+            // An open editor asks git for changes every few minutes.
+            if change == "refreshed" { mac.file("~/code/shop/.git/FETCH_HEAD", daysAgo: -1) }
             let editor = change == "opened" ? FileHandle(forReadingAtPath: "\(home)/code/shop/src/index.js") : nil
             _ = await clean(found)
             try? editor?.close()
-            check("cleanup: project after the scan: \(change)", exists("\(home)/code/shop/node_modules") == (change != "nothing"))
+            check("cleanup: project after the scan: \(change)", exists("\(home)/code/shop/node_modules") == ["edited", "opened"].contains(change))
         }
     }
 

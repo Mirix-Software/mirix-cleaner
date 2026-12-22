@@ -99,15 +99,29 @@ enum ProjectChecks {
         project(installed)
         installed.file("~/code/app/node_modules/.package-lock.json", daysAgo: 2)
         check("packages were just installed", installed.builds().isEmpty)
+
+        let closed = FixtureMac()
+        project(closed)
+        closed.file("~/code/app/database/base/1")
+        chmod(closed.path("~/code/app/database"), 0)
+        check("a project with a folder that cannot be read", closed.builds().isEmpty)
+        chmod(closed.path("~/code/app/database"), 0o700)
     }
 
     private static func usage() {
         let mac = FixtureMac()
-        for name in ["job", "shell", "cron", "command", "terminal", "free", "free2"] { project(mac, "~/code/\(name)") }
+        let names = ["job", "shell", "quoted", "loaded", "fish", "cron", "command", "own", "terminal", "free", "free2"]
+        names.forEach { project(mac, "~/code/\($0)") }
         mac.job("~/Library/LaunchAgents/bot.plist", ["ProgramArguments": ["/bin/sh", "-c", "cd ~/code/job && node src/index.js"]])
-        mac.file("~/.zprofile", text: "export PATH=\"$HOME/code/shell/node_modules/.bin:$PATH\"\n")
+        mac.file("~/.zprofile", text: "export PATH=\"$HOME/code/shell/node_modules/.bin:$PATH\"\n. ~/.config/aliases\n")
+        mac.file("~/.config/zsh/.zshrc", text: "PATH=\"$HOME\"/code/quoted/node_modules/.bin:$PATH\n")
+        mac.file("~/.config/aliases", text: "alias run='node ~/code/loaded/src/index.js'\n")
+        mac.file("~/.config/fish/conf.d/paths.fish", text: "fish_add_path ~/code/fish/node_modules/.bin\n")
         mac.schedule = "*/5 * * * * node \(mac.path("~/code/cron/src/index.js"))\n"
         mac.link("/usr/local/bin/mytool", to: "~/code/command/src/index.js")
+        mac.file("~/.bashrc", text: "PATH=$PATH:~/tools\n")
+        mac.link("~/tools/mytool", to: "~/code/own/src/index.js")
+        mac.program("~/code/own/src/index.js")
         let found = mac.builds(inUse: ["~/code/terminal/src"])
         check("used by a job, a shell, a schedule, a command or a terminal", found == ["code/free/node_modules", "code/free2/node_modules"], "\(found)")
     }
@@ -125,13 +139,15 @@ enum ProjectChecks {
         check("one busy package keeps the repository", mono.builds().isEmpty, "\(mono.builds())")
 
         let tracked = FixtureMac()
-        for name in ["own", "nested", "new"] {
+        for name in ["own", "nested", "new", "split"] {
             project(tracked, "~/code/\(name)")
             tracked.file("~/code/\(name)/.git/HEAD")
         }
         tracked.file("~/code/own/.git/index", gitIndex(version: 2, ["node_modules/a/index.js"]))
         tracked.file("~/code/nested/.git/index", gitIndex(version: 2, ["test/fixtures/node_modules/a/index.js"]))
         tracked.file("~/code/new/.git/index", gitIndex(version: 4, ["package.json"]))
+        tracked.file("~/code/split/.git/index", gitIndex(version: 2, ["package.json"]))
+        tracked.file("~/code/split/.git/sharedindex.1", gitIndex(version: 2, ["node_modules/a/index.js"]))
         check("folders kept in git stay", tracked.builds() == ["code/nested/node_modules"], "\(tracked.builds())")
 
         let submodule = FixtureMac()
@@ -139,6 +155,27 @@ enum ProjectChecks {
         project(submodule, "~/code/app/vendor-ui")
         submodule.file("~/code/app/vendor-ui/.git", text: "gitdir: ../.git/modules/vendor-ui")
         check("a submodule follows its repository", submodule.builds().isEmpty)
+
+        // People change the code of a dependency right where the package manager cloned it.
+        let clones = FixtureMac()
+        for (file, build, clone) in [
+            ("requirements.txt", ".venv", "src/mylib"), ("composer.lock", "vendor", "acme/billing"), ("mix.exs", "deps", "mylib"),
+            ("package.json", "node_modules", "@acme/ui")
+        ] {
+            clones.file("~/code/\(build)/\(file)")
+            clones.file("~/code/\(build)/\(build)/\(build == "vendor" ? "autoload.php" : "pyvenv.cfg")")
+            clones.file("~/code/\(build)/\(build)/\(clone)/.git/HEAD")
+        }
+        check("builds with a repository inside", clones.builds().isEmpty, "\(clones.builds())")
+        clones.file("~/code/swift/Package.swift")
+        clones.file("~/code/swift/.build/checkouts/Yams/.git/HEAD")
+        check("SwiftPM keeps clones for itself", clones.builds() == ["code/swift/.build"], "\(clones.builds())")
+
+        // Finder writes "ü" as two characters, git as one.
+        let finder = FixtureMac()
+        finder.file("~/code/site/.git/index", gitIndex(version: 2, ["M\u{fc}ller/node_modules/a/index.js"]))
+        project(finder, "~/code/site/Mu\u{308}ller")
+        check("folders kept in git under a name with an accent", finder.builds().isEmpty)
 
         // A worktree and a submodule keep their index in another folder.
         let linked = FixtureMac()
@@ -150,6 +187,9 @@ enum ProjectChecks {
         project(linked, "~/code/app/ui")
         linked.file("~/code/app/ui/.git", text: "gitdir: ../.git/modules/ui\n")
         check("folders kept in a worktree or a submodule stay", linked.builds().isEmpty, "\(linked.builds())")
+        linked.file("~/code/main/.git/worktrees/branch/index", gitIndex(version: 2, ["package.json"]))
+        check("a quiet worktree", linked.builds() == ["code/branch/node_modules"], "\(linked.builds())")
         linked.file("~/code/main/.git/worktrees/branch/logs/HEAD", daysAgo: 1)
+        check("new commit in a worktree", linked.builds().isEmpty)
     }
 }

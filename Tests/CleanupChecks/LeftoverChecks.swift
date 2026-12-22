@@ -65,7 +65,7 @@ enum LeftoverChecks {
         mac.bundle("/Volumes/Work/Tools/Zorblax.app", id: nil)
         mac.bundle("/Applications/Setapp/Quibble.app", id: nil)
         mac.bundle("~/Applications/Studio/2024/Frobnicate.app", id: nil)
-        mac.bundle("~/Games/Dwarves/Glimmerdeep.app", id: nil)
+        mac.bundle("~/Games/Old/Dwarves/Glimmerdeep.app", id: nil)
         mac.bundle("/nix/store/abc-wibble/Applications/Wibbleton.app", id: nil)
         mac.link("~/Applications/Home Manager Apps", to: "/nix/store/abc-wibble/Applications")
         mac.bundle("~/Library/Application Support/Steam/steamapps/common/Snarkfield/Snarkfield.app", id: nil)
@@ -79,8 +79,26 @@ enum LeftoverChecks {
 
         let other = FixtureMac()
         other.bundle("/opt/vendor/deep/inside/Marblewood.app", id: nil)
+        other.bundle("~/Developer/Zorblax.app", id: nil)
+        other.hiddenFromSpotlight = "~/Developer"
         other.data("Marblewood")
         check("found by Spotlight only", other.offered().isEmpty)
+        other.data("Zorblax")
+        check("in a folder that Spotlight skips", other.offered().isEmpty)
+
+        // Saves are in a folder of the publisher, and the app inside has another name.
+        let game = FixtureMac()
+        game.bundle("/Applications/Steam.app", id: "com.valvesoftware.steam")
+        game.bundle("~/Library/Application Support/Steam/steamapps/common/Manager 2024/mgr.app", id: "com.zorblax.mgr")
+        game.data("Interactive Sports/Manager 2024")
+        check("saves of a Steam game", game.offered().isEmpty, "\(game.offered())")
+
+        // The launcher is gone, its games are still played.
+        let launcher = FixtureMac()
+        launcher.bundle("~/Library/Application Support/Zorblax Games/library/quest/mac/Tiny Quest.app", id: "com.quibble.quest")
+        check("a removed launcher with a forgotten game", launcher.offered()["Zorblax Games"] == .unknownOwner)
+        launcher.file("~/Library/Preferences/com.quibble.quest.plist", daysAgo: 1)
+        check("a removed launcher with a game in use", launcher.offered().isEmpty, "\(launcher.offered())")
 
         // iPhone and iPad apps have no Contents folder.
         let phone = FixtureMac()
@@ -113,12 +131,41 @@ enum LeftoverChecks {
         mac.bundle("/Library/Audio/Plug-Ins/Components/Kontakt.component", id: "com.native-instruments.Kontakt.component")
         mac.bundle("/Library/PreferencePanes/TabletPane.prefPane", id: "com.wacom.wacomtablet")
         mac.file("/Library/Printers/EPSON/Fax/readme")
-        let folders = ["pypoetry", "python", "com.vercel.cli", "vercel", "ffmpeg", "atuin", "wrangler", "rocketskates", "Native Instruments", "Wacom", "EPSON"]
+        // A package manager that nobody here has heard of.
+        mac.file("~/.zshrc", text: "export PATH=\"$HOME/tools/bin:$PATH\"\nsource ~/.config/more.zsh\n")
+        mac.file("~/.config/more.zsh", text: "path+=(~/more/bin)\n")
+        mac.program("~/tools/bin/quokka")
+        mac.program("~/more/bin/numbat")
+        let folders = [
+            "pypoetry", "python", "vercel", "ffmpeg", "atuin", "wrangler", "rocketskates", "Native Instruments", "Wacom", "EPSON", "quokka", "numbat"
+        ]
         folders.forEach { mac.data($0) }
+        mac.file("~/tools/bin/notes.txt")
+        mac.data("notes.txt")
         let offered = mac.offered()
         for folder in folders {
             check("package or plug-in: \(folder)", offered[folder] == nil)
         }
+        check("a document next to tools", offered["notes.txt"] == .unknownOwner)
+        for id in ["com.vercel.cli", "org.example.atuin"] {
+            check("identifier of a tool: \(id)", mac.index.owns(identifier: id))
+        }
+
+        // A service can have no app at all.
+        let service = FixtureMac()
+        service.program("/opt/acme/syncd")
+        for (name, program) in [("syncd", "/opt/acme/syncd"), ("gone", "/Applications/Gone.app/Contents/MacOS/gone")] {
+            service.job("/Library/LaunchDaemons/\(name).plist", ["Label": "com.\(name).agent", "ProgramArguments": [service.path(program)]])
+        }
+        service.data("syncd")
+        check("identifier of a service", service.index.owns(identifier: "com.syncd.agent"))
+        check("data of a service", service.offered().isEmpty)
+        check("job of a removed app", !service.index.owns(identifier: "com.gone.agent"))
+
+        let java = FixtureMac()
+        java.bundle("/Applications/DataGrip.app", id: "com.jetbrains.datagrip")
+        check("settings of a Java app", java.index.owns(identifier: "jetbrains.db.253"))
+        check("settings of a removed Java app", !java.index.owns(identifier: "acme.db.253"))
     }
 
     private static func macOSFolders() {
@@ -173,12 +220,20 @@ enum LeftoverChecks {
         notes.bundle("/Applications/Timer.app", id: "com.newvendor.timer")
         check("removed app named like an Apple app", !notes.index.owns(identifier: "com.zorblax.notes"))
         check("installed app with a new identifier", notes.index.owns(identifier: "com.oldvendor.timer"))
+        notes.file("/etc/paths", text: "/usr/local/bin\n/usr/bin\n")
+        notes.file("~/.zshrc", text: "export PATH=/usr/bin:$PATH\n")
+        notes.program("/usr/bin/open")
+        check("removed app named like a tool of macOS", !notes.index.owns(identifier: "com.zorblax.open"))
+        check("folder of a tool of macOS", notes.index.isSystem(folder: "open"))
 
         let similar = FixtureMac()
         similar.bundle("/Applications/Postico.app", id: "com.eggerapps.postico")
         similar.bundle("/Applications/Mirix Cleaner.app", id: "com.mirix.cleaner")
         similar.webData("Postman")
         similar.webData("MacCleaner PRO")
+        similar.bundle("/Applications/Fern.app", id: "com.fernlabs.browser")
+        similar.webData("Quillbrowser")
+        check("a removed browser next to another one", similar.offered()["Quillbrowser"] == .notInstalled)
         check("an app with a similar name", similar.offered()["Postman"] == .notInstalled)
         check("another cleaner", similar.offered()["MacCleaner PRO"] == .notInstalled)
 
@@ -191,6 +246,12 @@ enum LeftoverChecks {
         let offered = installed.offered(traces: ["com.blizzard.battlenet", "org.other.acme"])
         check("old identifier of an installed app", offered["Battle.net"] == nil)
         check("a removed app named like an installed vendor", offered["Acme"] == nil)
+
+        // The app got another identifier with an update, profiles of its printers are where they were.
+        let updated = FixtureMac()
+        updated.bundle("/Applications/UltiMaker Cura.app", id: "nl.ultimaker.cura_UltiMaker_Cura", info: ["CFBundleName": "UltiMaker Cura"])
+        updated.data("cura")
+        check("an installed app left its old identifier", updated.offered(traces: ["nl.ultimaker.cura"]).isEmpty)
     }
 
     private static func age() {
@@ -224,11 +285,11 @@ enum LeftoverChecks {
         for (folder, file) in [
             ("Zorblax", "wallets/default_wallet"), ("Quibble", "keys/id_ed25519"), ("Wibbleton", "vault.kdbx"),
             ("Frobnicate", "projects/mine/.git/HEAD"), ("Marblewood", "android/release.keystore"), ("Electrum", "config"),
-            ("Ledger Live", "app.json"), ("Some Coin", "peers.dat")
+            ("Ledger Live", "app.json"), ("Some Coin", "peers.dat"), ("Glimmerdeep", "mbhd-1/mbhd.wallet.aes"),
+            ("Snarkfield", "Default/Local Extension Settings/nkbihfbeogaeaoehlefnkodbefgpgknn/000003.log")
         ] {
             mac.file("~/Library/Application Support/\(folder)/\(file)")
         }
-        mac.file("~/Library/Application Support/Zorblax/wallets/backup.wallet")
         check("wallets, keys and source code", mac.offered().isEmpty, "\(mac.offered())")
 
         let used = FixtureMac()
@@ -261,10 +322,31 @@ enum LeftoverChecks {
         let found = mac.leftovers(traces: ["com.vendor.zorblax", "com.vendor.quibble"])
             .supportFolders(in: mac.path("/Library/Application Support"), isShared: true)
         check("shared folder needs a trace and no programs", found.map(\.name) == ["Zorblax"], "\(found.map(\.name))")
+        mac.file("/Library/Application Support/Zorblax/Codec.plugin/Contents/MacOS/codec")
+        let withPlugin = mac.leftovers(traces: ["com.vendor.zorblax"]).supportFolders(in: mac.path("/Library/Application Support"), isShared: true)
+        check("shared folder with a plug-in", withPlugin.isEmpty)
+
+        // Named after an identifier.
+        mac.bundle("/Applications/Suite.app", id: "com.present.suite")
+        for id in ["com.vendor.zorblax", "com.vendor.driver", "com.other.zorblax", "com.present.zorblax"] { mac.file("/Library/Application Support/\(id)/data") }
+        mac.file("/Library/Application Support/com.vendor.driver/Driver.kext/Contents/MacOS/driver")
+        let scanner = mac.leftovers(traces: ["com.vendor.app", "com.present.gone"])
+        func isLeft(_ id: String) -> Bool { scanner.isLeftForAllUsers(identifier: id, at: mac.path("/Library/Application Support/\(id)")) }
+        check("shared identifier of a removed app", isLeft("com.vendor.zorblax"))
+        check("shared identifier with a driver", !isLeft("com.vendor.driver"))
+        check("shared identifier without a trace", !isLeft("com.other.zorblax"))
+        check("shared identifier of a present vendor", !isLeft("com.present.zorblax"))
 
         mac.job("/Library/LaunchDaemons/helper.plist", ["Program": "/Library/PrivilegedHelperTools/com.vendor.helper"])
         check("helper started by a job", mac.index.isReferenced("/Library/PrivilegedHelperTools/com.vendor.helper"))
         check("helper with a similar name", !mac.index.isReferenced("/Library/PrivilegedHelperTools/com.vendor.help"))
+
+        // A package without an app: a plain program and a command that leads to it.
+        let command = FixtureMac()
+        command.program("/Library/Application Support/Acme Tools/bin/acmectl")
+        command.link("/usr/local/bin/acmectl", to: "/Library/Application Support/Acme Tools/bin/acmectl")
+        let tools = command.leftovers(traces: ["com.acme.acmetools"]).supportFolders(in: command.path("/Library/Application Support"), isShared: true)
+        check("shared folder behind a command", tools.isEmpty)
     }
 
     /// What a running program works with is found by the program itself, not only by files that change.
@@ -281,13 +363,12 @@ enum LeftoverChecks {
             return process
         }
         let wait = ["-c", "read line", "sh"]
-        let spotlight = mac.path("/Metadata.framework/Support/mdworker")
-        mac.file("/Metadata.framework/Support/mdworker", try! Data(contentsOf: URL(fileURLWithPath: "/bin/sleep")))
-        try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: spotlight)
+        let spotlight = "/Metadata.framework/Support/mdworker"
+        mac.program(spotlight, try! Data(contentsOf: URL(fileURLWithPath: "/bin/sleep")))
         let indexed = FileHandle(forReadingAtPath: mac.path("~/indexed/data"))!
         let programs = [
             start(wait, in: mac.path("~/folder")), start(wait + [mac.path("~/argument/run.js"), "--data=\(mac.path("~/option/db"))"]),
-            start(["30"], program: spotlight, input: indexed)
+            start(["30"], program: mac.path(spotlight), input: indexed)
         ]
         try! indexed.close()
         let opened = FileHandle(forReadingAtPath: mac.path("~/opened/data"))
@@ -325,6 +406,14 @@ enum LeftoverChecks {
         let offered = found(mac, "JetBrains")
         // PyCharm and PyCharm CE are too similar to be sure, the version of Rider is unknown.
         check("old versions of IDEs", offered == ["WebStorm2024.3": .oldVersion, "DataGrip2024.3": .notInstalled], "\(offered)")
+
+        // Toolbox has updated the IDE, but nobody opened the new version yet.
+        let updated = FixtureMac()
+        ide(updated, "PyCharm", "PyCharm2026.3")
+        updated.data("JetBrains/PyCharm2026.2")
+        check("the only copy of IDE settings", found(updated, "JetBrains").isEmpty)
+        updated.data("JetBrains/PyCharm2026.3", daysAgo: 1)
+        check("a new version took the settings over", found(updated, "JetBrains") == ["PyCharm2026.2": .oldVersion])
 
         // Chrome keeps the vendor folder in use, Android Studio in it is gone.
         let google = FixtureMac()

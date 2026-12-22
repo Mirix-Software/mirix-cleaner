@@ -10,6 +10,8 @@ final class FixtureMac {
     let now = Date().addingTimeInterval(400 * 86_400)
     var schedule = ""
     var spotlight = true
+    /// A folder that is excluded in the settings of Spotlight.
+    var hiddenFromSpotlight = "none"
     private let files = FileManager.default
 
     init() {
@@ -48,6 +50,11 @@ final class FixtureMac {
 
     func file(_ path: String, text: String, daysAgo: Double = 400) {
         file(path, Data(text.utf8), daysAgo: daysAgo)
+    }
+
+    func program(_ path: String, _ content: Data = Data("x".utf8)) {
+        file(path, content)
+        chmod(self.path(path), 0o755)
     }
 
     func link(_ path: String, to target: String) {
@@ -102,7 +109,8 @@ final class FixtureMac {
         var known: [String] = []
         let all = files.enumerator(atPath: root)
         while let path = all?.nextObject() as? String {
-            guard path.hasSuffix(".app"), all?.fileAttributes?[.type] as? FileAttributeType == .typeDirectory else { continue }
+            guard path.hasSuffix(".app"), all?.fileAttributes?[.type] as? FileAttributeType == .typeDirectory,
+                  !"\(root)/\(path)".hasPrefix(self.path(hiddenFromSpotlight)) else { continue }
             known.append("\(root)/\(path)")
             all?.skipDescendants()
         }
