@@ -171,7 +171,8 @@ struct InstalledSoftwareIndex: Sendable {
         guard let files = FileManager.default.enumerator(atPath: folder) else { return nil }
         var found = Set<String>()
         while let file = files.nextObject() as? String {
-            guard file.lowercased().hasSuffix(".app") else { continue }
+            // After a file or a link `skipDescendants` leaves out the rest of the folder around it.
+            guard file.lowercased().hasSuffix(".app"), files.fileAttributes?[.type] as? FileAttributeType == .typeDirectory else { continue }
             found.insert("\(folder)/\(file)")
             files.skipDescendants()
         }

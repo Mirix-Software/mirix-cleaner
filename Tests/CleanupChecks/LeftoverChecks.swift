@@ -106,6 +106,8 @@ enum LeftoverChecks {
         launcher.bundle("~/Library/Application Support/Zorblax Games/library/quest/mac/Tiny Quest.app", id: "com.quibble.quest")
         check("a removed launcher with a forgotten game", launcher.offered()["Zorblax Games"] == .unknownOwner)
         launcher.file("~/Library/Preferences/com.quibble.quest.plist", daysAgo: 1)
+        // A file or a link with such a name must not hide the app next to it.
+        for number in 0..<20 { launcher.file("~/Library/Application Support/Zorblax Games/library/quest/mac/\(number).app") }
         check("a removed launcher with a game in use", launcher.offered().isEmpty, "\(launcher.offered())")
 
         // iPhone and iPad apps have no Contents folder.
