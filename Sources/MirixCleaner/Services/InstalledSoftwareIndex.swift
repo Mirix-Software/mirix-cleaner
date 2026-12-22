@@ -34,7 +34,7 @@ struct InstalledSoftwareIndex: Sendable {
     }
 
     private var apps = Set<String>()
-    private let home: String
+    let home: String
     private(set) var bundleIDs = Set<String>()
     /// `jetbrains` from `com.jetbrains.WebStorm`.
     private var vendorNames = Set<String>()
@@ -150,16 +150,32 @@ struct InstalledSoftwareIndex: Sendable {
         return references.range(of: pattern, options: .regularExpression) != nil
     }
 
-    /// When an app inside this folder was last launched. A launch does not change the app itself, so the date comes from
-    /// Spotlight and from what the app keeps at home.
+    /// When an app inside this folder was last launched. Builds have too many files to look at each of them, so only known apps
+    /// and those near the top count.
     func lastLaunch(in folder: String) -> Date? {
-        guard Self.isFolder(folder) else { return nil }
         let inside = folder + "/"
         var found = apps.filter { $0.hasPrefix(inside) }
         Self.collectApps(in: folder, depth: 1, into: &found)
-        return found.flatMap { app -> [Date] in
+        return Self.lastLaunch(of: found, home: home)
+    }
+
+    /// The same for an app at any depth.
+    static func lastLaunch(anywhereIn folder: String, home: String) -> Date? {
+        guard let files = FileManager.default.enumerator(atPath: folder) else { return nil }
+        var found = Set<String>()
+        while let file = files.nextObject() as? String {
+            guard file.lowercased().hasSuffix(".app") else { continue }
+            found.insert("\(folder)/\(file)")
+            files.skipDescendants()
+        }
+        return lastLaunch(of: found, home: home)
+    }
+
+    /// A launch does not change the app itself, so the date comes from Spotlight and from what the app keeps at home.
+    private static func lastLaunch(of apps: Set<String>, home: String) -> Date? {
+        apps.flatMap { app -> [Date] in
             let opened = MDItemCreate(kCFAllocatorDefault, app as CFString).flatMap { MDItemCopyAttribute($0, kMDItemLastUsedDate) as? Date }
-            let id = Self.plist("\(app)/Contents/Info.plist")?["CFBundleIdentifier"] as? String ?? ""
+            let id = plist("\(app)/Contents/Info.plist")?["CFBundleIdentifier"] as? String ?? ""
             let traces = ["Preferences/\(id).plist", "Caches/\(id)", "HTTPStorages/\(id)", "Saved Application State/\(id).savedState"]
             return [opened].compactMap { $0 } + (id.isEmpty ? [] : traces).compactMap { trace in
                 var info = stat()

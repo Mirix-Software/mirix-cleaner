@@ -11,6 +11,7 @@ enum CleanupChecks {
         replaceTrash()
         await leftoverWithCaches()
         await changedAfterTheScan()
+        await launchedAfterTheScan()
         await personalDataAndTrash()
         await keptDataSurvivesTheNextCleanup()
         await protectedCaches()
@@ -53,6 +54,28 @@ enum CleanupChecks {
         mac.file("~/Library/Application Support/Zorblax Studio/Cookies", daysAgo: 0)
         _ = await clean(found)
         check("cleanup: data used after the scan stays", exists("\(home)/Library/Application Support/Zorblax Studio/Cookies"))
+    }
+
+    /// The launcher is gone, but somebody plays its game between the scan and the cleanup. Nothing changes in the folder.
+    private static func launchedAfterTheScan() async {
+        for isPlayed in [true, false] {
+            let mac = FixtureMac(home: home)
+            mac.bundle("~/Library/Application Support/Zorblax Games/library/quest/mac/Tiny Quest.app", id: "com.quibble.quest")
+            mac.file("~/Library/Preferences/com.quibble.quest.plist", daysAgo: 200)
+            mac.file("~/code/tool/Cargo.toml")
+            mac.bundle("~/code/tool/target/release/bundle/macos/Tool.app", id: "com.quibble.tool")
+            mac.file("~/code/tool/target/release/tool", Data(count: 12_000_000))
+            var found = await scan(mac)
+            select(&found) { $0.path.hasSuffix("/Zorblax Games") || $0.path.hasSuffix("/target") }
+            let days = found.flatMap(\.items).first { $0.path.hasSuffix("/Zorblax Games") }?.detail ?? ""
+            check("cleanup: a launch counts as activity", days.contains("untouched 200 days"), days)
+            if isPlayed {
+                for id in ["quest", "tool"] { mac.file("~/Library/Preferences/com.quibble.\(id).plist", daysAgo: -1) }
+            }
+            _ = await clean(found)
+            let left = ["\(home)/Library/Application Support/Zorblax Games", "\(home)/code/tool/target"].filter(exists)
+            check("cleanup: apps launched after the scan: \(isPlayed)", left.count == (isPlayed ? 2 : 0), "\(left)")
+        }
     }
 
     private static func personalDataAndTrash() async {

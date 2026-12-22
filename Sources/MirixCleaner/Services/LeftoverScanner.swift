@@ -160,13 +160,21 @@ struct LeftoverScanner: Sendable {
 
     // MARK: - Age and content
 
-    /// The newest change inside, or nil when the data must not be offered: something uses it, it changed or an app in it was
-    /// launched within `days` (`staleDays` by default), or it cannot be restored.
+    /// The date of the last activity inside, or nil when the data must not be offered: something uses it, the activity was
+    /// within `days` (`staleDays` by default), or it cannot be restored.
     func quietSince(_ path: String, days: Int? = nil) -> Date? {
         let limit = now.addingTimeInterval(-TimeInterval(days ?? staleDays) * 86_400)
-        guard !isUsed(path), let change = DataAge.newestChange(atPath: path, stopAfter: limit), change <= limit,
-              index.lastLaunch(in: path).map({ $0 <= limit }) ?? true, !Self.isIrreplaceable(path) else { return nil }
-        return change
+        guard !isUsed(path), let last = Self.lastActivity(in: path, home: index.home, stopAfter: limit), last <= limit,
+              !Self.isIrreplaceable(path) else { return nil }
+        return last
+    }
+
+    /// The newest change or the last launch of an app inside. The search and the check right before the cleanup ask the same
+    /// question. Returns nil when the folder cannot be read completely.
+    static func lastActivity(in path: String, home: String, stopAfter limit: Date, maxEntries: Int = 300_000) -> Date? {
+        guard let change = DataAge.newestChange(atPath: path, stopAfter: limit, maxEntries: maxEntries) else { return nil }
+        guard change <= limit, let launch = InstalledSoftwareIndex.lastLaunch(anywhereIn: path, home: home) else { return change }
+        return max(change, launch)
     }
 
     /// A job, a shell, a command or a running program needs this data, whatever its age.

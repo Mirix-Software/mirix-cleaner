@@ -333,7 +333,7 @@ final class CleanService: @unchecked Sendable {
                     let isICloudInstaller = isInstallerCategory && Self.isICloudDownloadsPath(norm, home: homePath)
                     guard Self.lstatExists(norm) else { continue }
                     // Checked before anything is removed: clearing caches inside such a folder changes its date too.
-                    guard Self.isStillUnused(item, foldersInUse: foldersInUse) else { continue }
+                    guard Self.isStillUnused(item, foldersInUse: foldersInUse, home: homePath) else { continue }
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,
@@ -519,15 +519,15 @@ final class CleanService: @unchecked Sendable {
 
     /// Hours can pass between the scan and the cleanup. An item offered because nobody uses it is skipped when that is no
     /// longer true, for a build when somebody is back at the project.
-    private static func isStillUnused(_ item: CleanItem, foldersInUse: FoldersInUse) -> Bool {
+    private static func isStillUnused(_ item: CleanItem, foldersInUse: FoldersInUse, home: String) -> Bool {
         guard let seen = item.unchangedSince else { return true }
         let path = normalizePath(item.path)
         if let project = item.project {
             return !foldersInUse.contains(project) && StaleProjectScanner.isQuiet(project, build: path, since: seen)
+                && InstalledSoftwareIndex.lastLaunch(anywhereIn: path, home: home).map { $0 <= seen } ?? true
         }
-        guard !foldersInUse.contains(path),
-              let latest = DataAge.newestChange(atPath: path, stopAfter: seen, maxEntries: .max) else { return false }
-        return latest <= seen
+        return !foldersInUse.contains(path)
+            && LeftoverScanner.lastActivity(in: path, home: home, stopAfter: seen, maxEntries: .max).map { $0 <= seen } ?? false
     }
 
     func itemsInTrash() async -> [CleanItem] {
