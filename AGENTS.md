@@ -9,7 +9,7 @@ Mirix Cleaner is a 100% pure native macOS 14+ (Apple Silicon) SwiftUI desktop ap
 ## Project Structure
 
 - `Sources/MirixCleaner/App/` - App entry + `AppDelegate` (`MirixCleanerApp.swift`), central observable state (`AppState.swift`), root window + Quick Tools emblem menu (`MainWindowView.swift`).
-- `Sources/MirixCleaner/Models/` - Codable/Sendable models for navigation tabs, clean categories, apps/leftovers, optimize tasks, disk analyze treemap, status telemetry, and shared popover row builders (`StatusMetricRows.swift`).
+- `Sources/MirixCleaner/Models/` - Codable/Sendable models for navigation tabs, clean categories, apps/leftovers, optimize tasks, disk analyze treemap, status telemetry, release notes, and shared popover row builders (`StatusMetricRows.swift`).
 - `Sources/MirixCleaner/Services/`
   - `ShellRunner.swift` - Subprocess runner for system utilities (`brew`, `launchctl`, `defaults`, `killall`), standardized UTF-8 environment builder, safe path removal/Trash helpers (`isSafeRemovalPath`, `removeItem`), and fast Darwin `getattrlistbulk(2)` sizing helpers (`itemSize`, `deepSize`).
   - `FastDiskScanner.swift` - Native Darwin `getattrlistbulk(2)` parallel APFS filesystem scanner with in-memory hierarchical `DiskTreeIndex`, hardlink deduplication, `SF_DATALESS` iCloud protection, same-volume guards, cooperative `DiskScanCancellation`, and 150 ms live progress streaming.
@@ -23,7 +23,7 @@ Mirix Cleaner is a 100% pure native macOS 14+ (Apple Silicon) SwiftUI desktop ap
 - `Sources/MirixCleaner/Components/` - 3D SceneKit rotating planets with ProMotion VSync `SCNSceneRendererDelegate` (`PlanetSceneView.swift`), animated monochrome menu bar icon frames (`MenuBarIconAnimator.swift`), fullscreen wipe overlay (`CleanScreenOverlay.swift`).
 - `Sources/MirixCleaner/Theme/` - Planetary palettes, `ByteFormatter` (decimal for disk/files vs binary 1024-base `formatMemory` for RAM/processes), reusable cards, badges, bottom-anchored popovers (`ClickableBadgePill`), sparklines, `ScreenWiperIcon`, and `handCursor()`.
 - `Sources/SMCHelper/mirix-smc.c` - Native C helper compiled into `Contents/MacOS/mirix-smc` for admin-authorized SMC fan preset writes (`Auto`, `Cool`, `Max`).
-- `Tests/CleanupChecks/` - Cleanup rules checked on made-up Macs in temporary folders.
+- `Tests/CleanupChecks/` - Cleanup rules checked on made-up Macs in temporary folders, and the release notes of the update window.
 - `Scripts/` - `build_app.sh` (compiles Swift + `mirix-smc` + builds `.app`), `run_checks.sh` (runs `Tests/CleanupChecks`), `compile_swift.sh` (compiler flags and the parallel compile step shared by both), `package_release.sh` (builds `.dmg`, `.zip`, and `SHA256SUMS.txt`), `check-git-conventions.sh` (enforces Conventional Commits and branch naming locally via `.githooks/` and in CI).
 
 ## Building & Packaging

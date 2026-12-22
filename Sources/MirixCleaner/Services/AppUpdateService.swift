@@ -619,11 +619,7 @@ final class AppUpdateService: @unchecked Sendable {
     }
 
     private static func cleanReleaseNotes(_ body: String) -> String {
-        let lines = body
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: "\n")
-            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
-        let cleaned = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = body.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? "Bug fixes and performance improvements." : cleaned
     }
 }
