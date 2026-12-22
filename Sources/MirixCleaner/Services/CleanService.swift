@@ -44,7 +44,7 @@ final class CleanService: @unchecked Sendable {
                 home: homePath, knownApps: InstalledSoftwareIndex.Layout.spotlightApps(), schedule: schedule
             ))
         }
-        let foldersInUse = FoldersInUse.current()
+        let foldersInUse = await Self.foldersInUse(home: homePath)
 
         // Phase 1: Scan specialized categories in parallel so ownership claims prevent double-counting.
         enum Phase1Result: Sendable {
@@ -297,7 +297,7 @@ final class CleanService: @unchecked Sendable {
 
         let homePath = self.home
         let snapshot = await RunningAppSnapshot.capture()
-        let foldersInUse = FoldersInUse.current()
+        let foldersInUse = await Self.foldersInUse(home: homePath)
         let guardEngine = SafeDeleteGuard(home: homePath)
         let emptiesTrash = categories.first(where: { $0.id == "trash" })?.allSelected == true
         let keepsInTrash = moveToTrash && !emptiesTrash
@@ -515,6 +515,21 @@ final class CleanService: @unchecked Sendable {
 
         onProgress("Cleanup complete", 1.0)
         return (totalFreed, totalRemoved)
+    }
+
+    /// Containers work with folders of this Mac too, and Docker tells about them at its socket. `curl` of macOS asks, because
+    /// the tool of Docker can be in the home folder, and a program from there must not get the rights of this app.
+    private static func foldersInUse(home: String) async -> FoldersInUse {
+        let sockets = [".docker/run/docker.sock", ".orbstack/run/docker.sock", ".colima/default/docker.sock", ".rd/docker.sock"]
+        var containers: [String] = []
+        for socket in ["/var/run/docker.sock"] + sockets.map({ "\(home)/\($0)" }) where FileManager.default.fileExists(atPath: socket) {
+            containers.append(await ShellRunner.run(
+                executable: "/usr/bin/curl",
+                arguments: ["-q", "--silent", "--noproxy", "*", "--unix-socket", socket, "http://localhost/containers/json"],
+                timeoutSeconds: 1
+            ).stdout)
+        }
+        return .current(containers: containers)
     }
 
     /// Hours can pass between the scan and the cleanup. An item offered because nobody uses it is skipped when that is no

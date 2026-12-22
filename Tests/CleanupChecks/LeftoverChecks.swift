@@ -407,8 +407,9 @@ enum LeftoverChecks {
         try! indexed.close()
         let opened = FileHandle(forReadingAtPath: mac.path("~/opened/data"))
         usleep(300_000)
-        let used = FoldersInUse.current()
-        for name in ["folder", "argument", "option", "opened"] { check("running program: \(name)", used.contains(mac.path("~/\(name)"))) }
+        let containers = ["", #"[{"Mounts": [{"Source": "/host_mnt\#(mac.path("~/desktop"))"}, {"Name": "db"}]}, {"Mounts": [{"Source": "\#(mac.path("~/mounted/app"))"}]}]"#]
+        let used = FoldersInUse.current(containers: containers)
+        for name in ["folder", "argument", "option", "opened", "desktop", "mounted"] { check("running program: \(name)", used.contains(mac.path("~/\(name)"))) }
         check("running program: nothing else", !used.contains(mac.path("~/free")))
         check("running program: not Spotlight", !used.contains(mac.path("~/indexed")))
         check("running program: of another user", used.contains("/sbin/launchd"))

@@ -286,10 +286,15 @@ struct FoldersInUse: Sendable {
         folders.contains(folder.lowercased())
     }
 
-    static func current() -> FoldersInUse {
+    /// `containers` are answers of Docker to `GET /containers/json`. A container opens files inside its virtual machine, so
+    /// they are not among the open files of programs.
+    static func current(containers: [String] = []) -> FoldersInUse {
+        let mounts = containers.flatMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [[String: Any]] ?? [] }
+            .flatMap { $0["Mounts"] as? [[String: Any]] ?? [] }.compactMap { $0["Source"] as? String }
+            .map { $0.hasPrefix("/host_mnt/") ? String($0.dropFirst("/host_mnt".count)) : $0 }
         var pids = [pid_t](repeating: 0, count: 8192)
         let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        return FoldersInUse(paths: pids.prefix(Int(max(0, count))).filter { $0 > 0 }.flatMap { pid -> [String] in
+        return FoldersInUse(paths: mounts + pids.prefix(Int(max(0, count))).filter { $0 > 0 }.flatMap { pid -> [String] in
             var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
             let program = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
             // Spotlight opens files only to index them.

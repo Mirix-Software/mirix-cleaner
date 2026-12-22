@@ -153,7 +153,8 @@ enum CleanupChecks {
     }
 
     private static func projectIsUsedAgain() async {
-        for change in ["edited", "opened", "refreshed", "nothing"] {
+        // The path of a socket is limited to 103 characters, so in a very deep folder nobody can play Docker.
+        for change in ["edited", "opened", "mounted", "refreshed", "nothing"] where change != "mounted" || home.utf8.count < 80 {
             let mac = FixtureMac(home: home)
             mac.file("~/code/shop/package.json")
             mac.file("~/code/shop/src/index.js")
@@ -164,9 +165,11 @@ enum CleanupChecks {
             // An open editor asks git for changes every few minutes.
             if change == "refreshed" { mac.file("~/code/shop/.git/FETCH_HEAD", daysAgo: -1) }
             let editor = change == "opened" ? FileHandle(forReadingAtPath: "\(home)/code/shop/src/index.js") : nil
+            let docker = change == "mounted" ? startDocker(withContainerIn: "\(home)/code/shop") : nil
             _ = await clean(found)
             try? editor?.close()
-            check("cleanup: project after the scan: \(change)", exists("\(home)/code/shop/node_modules") == ["edited", "opened"].contains(change))
+            docker?.terminate()
+            check("cleanup: project after the scan: \(change)", exists("\(home)/code/shop/node_modules") == ["edited", "opened", "mounted"].contains(change))
         }
     }
 
@@ -247,6 +250,18 @@ enum CleanupChecks {
     private static func exists(_ path: String) -> Bool {
         var info = stat()
         return lstat(path, &info) == 0
+    }
+
+    /// Answers one question like Docker does.
+    private static func startDocker(withContainerIn folder: String) -> Process {
+        let answer = #"HTTP/1.0 200 OK\r\n\r\n[{"Mounts": [{"Source": "/host_mnt%s"}]}]"#
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "mkdir -p ~/.docker/run && cd ~/.docker/run && printf '\(answer)' \"$0\" | nc -lU docker.sock", folder]
+        process.standardOutput = FileHandle.nullDevice
+        try! process.run()
+        repeat { usleep(100_000) } while process.isRunning && !exists("\(home)/.docker/run/docker.sock")
+        return process
     }
 
     /// macOS moves files to the real Trash even when the home folder is replaced.
