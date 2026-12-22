@@ -334,6 +334,8 @@ final class CleanService: @unchecked Sendable {
                     guard Self.lstatExists(norm) else { continue }
                     // Checked before anything is removed: clearing caches inside such a folder changes its date too.
                     guard Self.isStillUnused(item, foldersInUse: foldersInUse, home: homePath) else { continue }
+                    // The scan leaves out caches and temporary folders that a program works with, so they are asked about again.
+                    if ["user_essentials", "temp_files"].contains(category.id), foldersInUse.contains(norm) { continue }
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,

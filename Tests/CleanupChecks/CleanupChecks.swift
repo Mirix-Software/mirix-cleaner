@@ -15,6 +15,7 @@ enum CleanupChecks {
         await personalDataAndTrash()
         await keptDataSurvivesTheNextCleanup()
         await protectedCaches()
+        await cacheUsedAfterTheScan()
         await notesAboutContent()
         await projects()
         await projectIsUsedAgain()
@@ -137,6 +138,17 @@ enum CleanupChecks {
         mac.file("~/Library/Caches/com.quibble.old/data", Data(count: 200_000), daysAgo: 45)
         let old = await scan(mac).flatMap { row in row.items.filter { $0.path.hasSuffix("/com.quibble.old") }.map { "\(row.id) \($0.isSelected) \($0.detail)" } }
         check("cleanup: quiet cache of a present vendor", old.count == 1 && old[0].hasPrefix("app_leftovers false owner unknown, untouched 45 days"), "\(old)")
+    }
+
+    private static func cacheUsedAfterTheScan() async {
+        let mac = FixtureMac(home: home)
+        for name in ["Zorblax Sync", "com.zorblax.free"] { mac.file("~/Library/Caches/\(name)/data", Data(count: 200_000), daysAgo: 1) }
+        let found = await scan(mac)
+        let opened = FileHandle(forReadingAtPath: "\(home)/Library/Caches/Zorblax Sync/data")
+        _ = await clean(found)
+        try? opened?.close()
+        let left = ["Zorblax Sync", "com.zorblax.free"].filter { exists("\(home)/Library/Caches/\($0)") }
+        check("cleanup: a cache that a program opened after the scan", left == ["Zorblax Sync"], "\(left)")
     }
 
     private static func notesAboutContent() async {
