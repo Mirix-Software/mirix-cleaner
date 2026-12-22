@@ -113,6 +113,7 @@ struct StaleProjectScanner: Sendable {
             return folders.filter { build in
                 // The developer may use the app right from its build folder.
                 !Self.isCommitted(build.path, in: build.checkout) && !Self.holdsRepository(build.path)
+                    && !Self.holdsSecrets(build.path) && !Self.holdsProject(build.path)
                     && index.lastLaunch(in: build.path) ?? last <= limit
             }.map {
                 BuildFolder(path: $0.path, repository: repository, lastActivity: last)
@@ -171,6 +172,25 @@ struct StaleProjectScanner: Sendable {
         return list(build).folders.map { "\(build)/\($0)" }.contains { folder in
             isRepository(folder) || list(folder).folders.contains { isRepository("\(folder)/\($0)") }
         }
+    }
+
+    /// No build creates these again. Godot keeps passwords of key stores next to its cache. A Solana program has its key pair
+    /// next to the binary, `anchor clean` leaves it there too. People add variables with tokens to `activate` of a Python
+    /// environment, which is written once together with `pyvenv.cfg`.
+    private static func holdsSecrets(_ build: String) -> Bool {
+        access("\(build)/export_credentials.cfg", F_OK) == 0
+            || list("\(build)/deploy").files.contains { $0.hasSuffix("-keypair.json") }
+            || ["activate", "activate.fish", "activate.csh"].contains { modified("\(build)/bin/\($0)") > modified("\(build)/pyvenv.cfg") + 3_600 }
+    }
+
+    /// Some people keep a project inside its Python environment.
+    private static func holdsProject(_ build: String) -> Bool {
+        let own: Set<String> = [
+            "bin", "sbin", "include", "lib", "lib64", "libexec", "share", "etc", "var", "man", "doc",
+            "pyvenv.cfg", "pip-selfcheck.json", "CACHEDIR.TAG"
+        ]
+        let content = list(build)
+        return content.files.contains("pyvenv.cfg") && (content.folders + content.files).contains { !$0.hasPrefix(".") && !own.contains($0) }
     }
 
     /// Some teams commit such folders, `Pods` for example. Removing one would show up in git as a change.

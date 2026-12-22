@@ -171,6 +171,21 @@ enum ProjectChecks {
         clones.file("~/code/swift/.build/checkouts/Yams/.git/HEAD")
         check("SwiftPM keeps clones for itself", clones.builds() == ["code/swift/.build"], "\(clones.builds())")
 
+        // Tools and people keep these in the build folder, and no build creates them again.
+        let secrets = FixtureMac()
+        secrets.file("~/code/game/project.godot")
+        secrets.file("~/code/game/.godot/export_credentials.cfg")
+        secrets.file("~/code/program/Cargo.toml")
+        secrets.file("~/code/program/target/deploy/program-keypair.json")
+        for (name, script, daysAgo) in [("own", "activate", 200.0), ("fish", "activate.fish", 200), ("plain", "activate", 400)] {
+            secrets.file("~/code/\(name)/requirements.txt")
+            secrets.file("~/code/\(name)/.venv/pyvenv.cfg")
+            secrets.file("~/code/\(name)/.venv/bin/\(script)", daysAgo: daysAgo)
+        }
+        check("passwords, keys and tokens inside a build", secrets.builds() == ["code/plain/.venv"], "\(secrets.builds())")
+        secrets.file("~/code/plain/.venv/shop/manage.py")
+        check("a project kept inside its environment", secrets.builds().isEmpty)
+
         // Finder writes "ü" as two characters, git as one.
         let finder = FixtureMac()
         finder.file("~/code/site/.git/index", gitIndex(version: 2, ["M\u{fc}ller/node_modules/a/index.js"]))
