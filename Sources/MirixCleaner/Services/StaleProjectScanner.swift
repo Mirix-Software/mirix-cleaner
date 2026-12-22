@@ -186,7 +186,7 @@ struct StaleProjectScanner: Sendable {
     private static func lastActivity(in repository: String, builds: [String], stopAfter limit: Date) -> Date? {
         let stopAt = limit.timeIntervalSince1970
         let git = gitFolder(of: repository)
-        var newest = (["HEAD", "logs/HEAD"].map { modified("\(git)/\($0)") } + builds.map(lastBuild)).max() ?? 0
+        var newest = ["HEAD", "logs/HEAD"].map { modified("\(git)/\($0)") }.max() ?? 0
 
         guard let root = strdup(repository) else { return nil }
         defer { free(root) }
@@ -211,6 +211,8 @@ struct StaleProjectScanner: Sendable {
                 continue
             }
         }
+        // Builds hold most of the files, so they are looked into only when the sources are old.
+        for build in builds where newest <= stopAt { newest = max(newest, lastBuild(in: build)) }
         return newest > 0 ? Date(timeIntervalSince1970: newest) : nil
     }
 
