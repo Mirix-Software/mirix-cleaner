@@ -331,7 +331,8 @@ enum LeftoverChecks {
         used.file("~/.zshrc", text: "source ~/Library/Application\\ Support/Wibbleton/init.sh\n")
         used.schedule = "0 5 * * * \"$HOME/Library/Application Support/Frobnicate/sync\"\n"
         used.job("~/Library/LaunchAgents/c.plist", ["Program": "/bin/sh", "EnvironmentVariables": ["DATA": used.path("~/Library/Application Support/Snarkfield")]])
-        ["Zorblax", "Quibble", "Wibbleton", "Frobnicate", "Glimmerdeep", "Marblewood", "Snarkfield"].forEach { used.data($0) }
+        used.job("~/Library/LaunchAgents/d.plist", ["Program": "/bin/sh", "KeepAlive": ["PathState": [used.path("~/Library/Application Support/Dwarves/run"): true]]])
+        ["Zorblax", "Quibble", "Wibbleton", "Frobnicate", "Glimmerdeep", "Marblewood", "Snarkfield", "Dwarves"].forEach { used.data($0) }
         let offered = used.offered(inUse: ["~/Library/Application Support/Glimmerdeep/bin/server"])
         check("used by a job, a shell, a schedule or a program", offered == ["Marblewood": .unknownOwner], "\(offered)")
 

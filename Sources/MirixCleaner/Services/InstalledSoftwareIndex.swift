@@ -75,8 +75,10 @@ struct InstalledSoftwareIndex: Sendable {
             appNames.formUnion(games)
         }
         var profiles = layout.shellProfiles.compactMap { Self.script($0, home: home) }
-        profiles += Set(profiles.flatMap(Self.paths)).compactMap { Self.script($0, home: home) }
+        profiles += Set(profiles.flatMap(Self.paths).flatMap(Self.loadedFiles)).compactMap { Self.script($0, home: home) }
         var mentioned = profiles + [layout.schedule]
+        // A job or a command is often a small script, and only the script names the folder it works with.
+        var scripts = Set(Self.paths(in: Self.expandingHome(layout.schedule, home: home)))
         // Whatever the package manager is called, its tools are in a folder that a profile adds to PATH.
         let ownRoots = Set(profiles.flatMap(Self.paths)).filter { !Self.isPartOfSystem($0) }
         for (root, isOwn) in (layout.packageRoots + layout.toolRoots).map({ ($0, false) }) + ownRoots.map({ ($0, true) }) {
@@ -86,13 +88,16 @@ struct InstalledSoftwareIndex: Sendable {
                 guard let target = Self.realPath(path), !Self.isRemovedCask(target), !isOwn || Self.isProgram(target) else { continue }
                 toolNames.formUnion([Self.key(entry), Self.unversioned(entry)])
                 if target != path, target.hasPrefix(home + "/") || target.contains("/Library/Application Support/") { mentioned.append(target) }
+                if Self.isScript(target) { scripts.insert(target) }
             }
         }
         for root in layout.jobRoots {
             for entry in Self.entries(of: root) where entry.hasSuffix(".plist") {
                 let job = Self.plist("\(root)/\(entry)") ?? [:]
                 let command = job["ProgramArguments"] as? [String] ?? []
-                mentioned += Self.texts(in: job)
+                let texts = Self.texts(in: job)
+                mentioned += texts
+                scripts.formUnion(texts.filter { !$0.hasPrefix("/Volumes/") } + texts.flatMap { Self.paths(in: Self.expandingHome($0, home: home)) })
                 // Some services have no app. The job of a removed app stays behind too, but its program is gone.
                 if let program = job["Program"] as? String ?? command.first, Self.realPath(program) != nil {
                     record(identifier: job["Label"] as? String, loose: false)
@@ -101,6 +106,8 @@ struct InstalledSoftwareIndex: Sendable {
                 }
             }
         }
+        // Larger ones are whole programs in one file, npm has hundreds of them.
+        mentioned += scripts.compactMap { Self.script($0, home: home, limit: 65_536) }
         names.formUnion(toolNames)
         references = Self.expandingHome(mentioned.joined(separator: "\n").replacingOccurrences(of: "\\ ", with: " "), home: home)
             .lowercased().split(separator: "\n").filter { $0.contains("\(home.lowercased())/") || $0.contains("/library/") }.joined(separator: "\n")
@@ -444,6 +451,13 @@ struct InstalledSoftwareIndex: Sendable {
         return stat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && access(path, X_OK) == 0
     }
 
+    /// Starts with `#!`. Most tools are large binaries, so only two bytes are read.
+    private static func isScript(_ path: String) -> Bool {
+        guard isProgram(path), let file = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? file.close() }
+        return (try? file.read(upToCount: 2)) == Data("#!".utf8)
+    }
+
     private static func realPath(_ path: String) -> String? {
         guard let resolved = realpath(path, nil) else { return nil }
         defer { free(resolved) }
@@ -456,8 +470,8 @@ struct InstalledSoftwareIndex: Sendable {
     }
 
     /// Text of a shell script with the home folder written in full, nil for anything that is not text.
-    private static func script(_ path: String, home: String) -> String? {
-        guard let data = contents(path, limit: 1_000_000), !data.contains(0) else { return nil }
+    private static func script(_ path: String, home: String, limit: Int = 1_000_000) -> String? {
+        guard let data = contents(path, limit: limit), !data.contains(0) else { return nil }
         return expandingHome(String(decoding: data, as: UTF8.self), home: home)
     }
 
@@ -474,11 +488,21 @@ struct InstalledSoftwareIndex: Sendable {
         return paths?.matches(in: script, range: NSRange(location: 0, length: text.length)).map { text.substring(with: $0.range) } ?? []
     }
 
+    /// The file itself, the files behind `~/.zsh/*.zsh`, and those that a shell or Oh My Zsh loads from a folder named in a profile.
+    private static func loadedFiles(_ path: String) -> [String] {
+        var found = glob_t()
+        defer { globfree(&found) }
+        glob(path, 0, nil, &found)
+        glob("\(path)/{.zshrc,.zprofile,.zshenv,*.zsh,custom/*.zsh}", GLOB_BRACE | GLOB_APPEND, nil, &found)
+        return (0..<Int(found.gl_pathc)).compactMap { found.gl_pathv[$0].map { String(cString: $0) } }
+    }
+
     /// Every text of a job. A folder can also be in its environment, among the paths it watches or in the path of its log.
     private static func texts(in value: Any) -> [String] {
         if let text = value as? String { return [text] }
         if let list = value as? [Any] { return list.flatMap(texts) }
-        return (value as? [String: Any])?.values.flatMap(texts) ?? []
+        // `KeepAlive` has paths among its keys.
+        return (value as? [String: Any])?.flatMap { [$0.key] + texts(in: $0.value) } ?? []
     }
 
     private static func plist(_ path: String) -> [String: Any]? {

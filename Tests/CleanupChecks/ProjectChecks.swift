@@ -110,14 +110,28 @@ enum ProjectChecks {
 
     private static func usage() {
         let mac = FixtureMac()
-        let names = ["job", "shell", "quoted", "loaded", "fish", "cron", "command", "own", "terminal", "free", "free2"]
+        let names = [
+            "job", "shell", "quoted", "loaded", "fish", "cron", "command", "own", "terminal", "free", "free2", "nightly", "weekly", "wrapper",
+            "loop", "framework", "moved"
+        ]
         names.forEach { project(mac, "~/code/\($0)") }
         mac.job("~/Library/LaunchAgents/bot.plist", ["ProgramArguments": ["/bin/sh", "-c", "cd ~/code/job && node src/index.js"]])
         mac.file("~/.zprofile", text: "export PATH=\"$HOME/code/shell/node_modules/.bin:$PATH\"\n. ~/.config/aliases\n")
         mac.file("~/.config/zsh/.zshrc", text: "PATH=\"$HOME\"/code/quoted/node_modules/.bin:$PATH\n")
         mac.file("~/.config/aliases", text: "alias run='node ~/code/loaded/src/index.js'\n")
         mac.file("~/.config/fish/conf.d/paths.fish", text: "fish_add_path ~/code/fish/node_modules/.bin\n")
-        mac.schedule = "*/5 * * * * node \(mac.path("~/code/cron/src/index.js"))\n"
+        mac.schedule = "*/5 * * * * node \(mac.path("~/code/cron/src/index.js"))\n0 3 * * * $HOME/scripts/nightly.sh\n"
+        // Only the script between a job or a command and the project names the project.
+        mac.file("~/scripts/nightly.sh", text: "cd ~/code/nightly && node src/index.js\n")
+        mac.file("~/scripts/weekly.sh", text: "cd \"$HOME/code/weekly\" && node src/index.js\n")
+        mac.job("~/Library/LaunchAgents/weekly.plist", ["ProgramArguments": [mac.path("~/scripts/weekly.sh")]])
+        mac.program("~/.local/bin/wrapper", Data("#!/bin/sh\nexec node ~/code/wrapper/src/index.js\n".utf8))
+        // Files that a profile loads in a loop, that Oh My Zsh loads, and a profile in another folder.
+        mac.file("~/.zshrc", text: "for file in ~/.zsh/*.zsh; do source $file; done\nexport ZSH=\"$HOME/.oh-my-zsh\"\nsource $ZSH/oh-my-zsh.sh\n")
+        mac.file("~/.zsh/path.zsh", text: "path+=~/code/loop/node_modules/.bin\n")
+        mac.file("~/.oh-my-zsh/custom/path.zsh", text: "path+=~/code/framework/node_modules/.bin\n")
+        mac.file("~/.zshenv", text: "export ZDOTDIR=\"$HOME/.config/z\"\n")
+        mac.file("~/.config/z/.zshrc", text: "path+=~/code/moved/node_modules/.bin\n")
         mac.link("/usr/local/bin/mytool", to: "~/code/command/src/index.js")
         mac.file("~/.bashrc", text: "PATH=$PATH:~/tools\n")
         mac.link("~/tools/mytool", to: "~/code/own/src/index.js")
