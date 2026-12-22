@@ -1,0 +1,291 @@
+import Darwin
+import Foundation
+
+/// Finds data that apps left behind after they were removed, whatever the folder is called.
+struct LeftoverScanner: Sendable {
+    struct Leftover: Sendable {
+        let name: String
+        let path: String
+        let reason: Reason
+        let lastChange: Date
+    }
+
+    enum Reason: String, Sendable {
+        case notInstalled = "app not installed"
+        case oldVersion = "older version"
+        case unknownOwner = "owner unknown"
+    }
+
+    let index: InstalledSoftwareIndex
+    let foldersInUse: FoldersInUse
+    let staleDays: Int
+    let now: Date
+    /// Vendors of removed apps, `com.example`.
+    private let removedVendors: Set<String>
+    /// Meaningful parts of their identifiers, the product is last.
+    private let removedNames: [[String]]
+
+    /// `removedIdentifiers` are those that apps left in preferences, caches and install receipts and that nothing installed
+    /// uses anymore.
+    init(index: InstalledSoftwareIndex, foldersInUse: FoldersInUse, removedIdentifiers: Set<String>, staleDays: Int, now: Date) {
+        self.index = index
+        self.foldersInUse = foldersInUse
+        self.staleDays = staleDays
+        self.now = now
+        removedVendors = Set(removedIdentifiers.compactMap(InstalledSoftwareIndex.vendor))
+        removedNames = removedIdentifiers.map(InstalledSoftwareIndex.identifierParts).filter { !$0.isEmpty }
+    }
+
+    /// Without any trace of the app the folder has to be quiet for much longer.
+    private var unknownOwnerDays: Int { max(staleDays, 90) }
+
+    // MARK: - Folders named after an app
+
+    /// Plain-named folders such as `~/Library/Application Support/Postman`. Folders named after a bundle identifier are
+    /// checked by that identifier elsewhere.
+    ///
+    /// A folder shared by all users may belong to an app of another user or to a driver, so `isShared` asks for a trace of
+    /// the removed app and for no programs inside.
+    func supportFolders(in root: String, isShared: Bool = false) -> [Leftover] {
+        Self.folders(in: root).concurrentMap { name -> Leftover? in
+            let path = "\(root)/\(name)"
+            guard !Self.isIdentifier(name), !index.isSystem(folder: name), !index.owns(identifier: name) else { return nil }
+            let isRemovedApp = hasTraceOfRemovedApp(folder: name)
+            guard isRemovedApp || !(isShared || index.owns(folder: name)), !isShared || !holdsPrograms(path),
+                  // A vendor or a game engine with a folder per app: `Epic/Fortnite`.
+                  !Self.folders(in: path).contains(where: index.isApp) else { return nil }
+
+            let isApp = isRemovedApp || looksLikeWebAppProfile(path)
+            guard let change = quietSince(path, days: isApp ? staleDays : unknownOwnerDays) else { return nil }
+            return Leftover(name: name, path: path, reason: isApp ? .notInstalled : .unknownOwner, lastChange: change)
+        }.compactMap { $0 }
+    }
+
+    /// `com.example.App`, but not `Example 1.2.3`.
+    private static func isIdentifier(_ name: String) -> Bool {
+        name.range(of: #"^[A-Za-z]{2,}(\.[0-9A-Za-z_-]+){2,}$"#, options: .regularExpression) != nil
+    }
+
+    /// An app that is gone often leaves its identifier in preferences: `company.thebrowser.dia` explains the folder `Dia`.
+    /// A product name proves the owner even when the vendor still has other apps here, the name of the vendor does not.
+    private func hasTraceOfRemovedApp(folder: String) -> Bool {
+        let key = InstalledSoftwareIndex.key(folder)
+        guard key.count >= 3, !index.hasName(folder) else { return false }
+        let mayBeVendor = key.count >= 5 && !index.owns(folder: folder)
+        return removedNames.contains { parts in
+            key == parts.last || key == parts.suffix(2).joined() || (mayBeVendor && parts.contains { $0.hasPrefix(key) })
+        }
+    }
+
+    /// Every app built on Chromium or Electron creates the same folders in its profile.
+    private func looksLikeWebAppProfile(_ path: String) -> Bool {
+        let marks: Set<String> = [
+            "Local Storage", "Session Storage", "IndexedDB", "GPUCache", "Code Cache", "Cookies", "Local State", "blob_storage",
+            "Crashpad", "Network", "Partitions", "Service Worker", "WebStorage", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache"
+        ]
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+        return entries.filter(marks.contains).count >= 3
+    }
+
+    private func holdsPrograms(_ path: String) -> Bool {
+        let kinds: Set<String> = ["app", "prefpane", "bundle", "plugin", "component", "kext", "framework", "systemextension", "driver", "dext"]
+        var level = [path]
+        for _ in 0..<3 {
+            var next: [String] = []
+            for folder in level {
+                for entry in Self.folders(in: folder) {
+                    if kinds.contains((entry as NSString).pathExtension.lowercased()) { return true }
+                    next.append("\(folder)/\(entry)")
+                }
+            }
+            level = next
+        }
+        return false
+    }
+
+    // MARK: - Versions of IDEs
+
+    /// JetBrains IDEs and Android Studio keep a folder per version, such as `WebStorm2024.3`, and leave the old ones behind.
+    func oldIDEFolders(in root: String) -> [Leftover] {
+        Self.folders(in: root).compactMap { name in
+            guard Self.isVersionedIDEFolder(name) else { return nil }
+            let product = String(name.prefix(while: \.isLetter))
+            let versions = index.ideDataFolders.filter { $0.prefix(while: \.isLetter) == product.lowercased() }
+            // The IDE is here but its version could not be read, so any of the folders may be the current one.
+            guard !versions.contains(name.lowercased()), !versions.isEmpty || !index.owns(folder: product),
+                  let change = quietSince("\(root)/\(name)", days: staleDays) else { return nil }
+            return Leftover(name: name, path: "\(root)/\(name)", reason: versions.isEmpty ? .notInstalled : .oldVersion, lastChange: change)
+        }
+    }
+
+    static func isVersionedIDEFolder(_ name: String) -> Bool {
+        name.range(of: #"^[A-Za-z]+20\d\d\.\d{1,2}$"#, options: .regularExpression) != nil
+    }
+
+    // MARK: - Shared containers
+
+    /// `~/Library/Group Containers` holds data shared by several apps of a vendor. Its name alone proves little, so a
+    /// trace of a removed app of the same vendor is required.
+    func groupContainers(in root: String) -> [Leftover] {
+        Self.folders(in: root).compactMap { name in
+            let id = Self.groupBase(name)
+            guard !name.lowercased().contains("com.apple."), let vendor = InstalledSoftwareIndex.vendor(of: id),
+                  !index.owns(identifier: id),
+                  !index.bundleIDs.contains(where: { InstalledSoftwareIndex.vendor(of: $0) == vendor }),
+                  removedVendors.contains(vendor),
+                  let change = quietSince("\(root)/\(name)", days: staleDays) else { return nil }
+            return Leftover(name: id, path: "\(root)/\(name)", reason: .notInstalled, lastChange: change)
+        }
+    }
+
+    /// `8DKG4XB37M.group.com.example.App` and `group.com.example.App` give `com.example.App`.
+    private static func groupBase(_ name: String) -> String {
+        name.replacingOccurrences(of: #"^[A-Z0-9]{10}\."#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"^groups?\."#, with: "", options: [.regularExpression, .caseInsensitive])
+    }
+
+    // MARK: - Age and content
+
+    /// The newest change inside, or nil when the data must not be offered: something uses it, it changed within `days`
+    /// (`staleDays` by default) or it cannot be restored.
+    func quietSince(_ path: String, days: Int? = nil) -> Date? {
+        let limit = now.addingTimeInterval(-TimeInterval(days ?? staleDays) * 86_400)
+        guard !index.isReferenced(path), !foldersInUse.contains(path),
+              let change = DataAge.newestChange(atPath: path, stopAfter: limit), change <= limit,
+              !Self.isIrreplaceable(path) else { return nil }
+        return change
+    }
+
+    /// Wallets, key stores, password databases and source code outlive their app and cannot be restored, so they are never
+    /// offered, even when the app is gone for years.
+    static func isIrreplaceable(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent
+        let folder = InstalledSoftwareIndex.key(name)
+        if isIrreplaceable(file: name) || secretFolders.contains(where: folder.contains) { return true }
+        guard let files = FileManager.default.enumerator(atPath: path) else { return true }
+        while let file = files.nextObject() as? String {
+            if isIrreplaceable(file: (file as NSString).lastPathComponent) { return true }
+        }
+        return false
+    }
+
+    private static func isIrreplaceable(file: String) -> Bool {
+        let name = file.lowercased()
+        return name == ".git" || secretFiles.contains(name) || secretExtensions.contains((name as NSString).pathExtension)
+            || name.hasPrefix("utc--20") || name.contains("mnemonic")
+    }
+
+    private static let secretFolders = [
+        "wallet", "coin", "ethereum", "monero", "zcash", "electrum", "exodus", "ledger", "trezor", "daedalus", "wasabi", "sparrow",
+        "specter", "atomic", "jaxx", "guarda", "mycrypto", "rabby", "onekey", "metamask", "tonkeeper",
+        "lastpass", "dashlane", "enpass", "nordpass", "keepass", "keeper", "roboform", "strongbox", "protonpass", "1password",
+        "bitwarden", "authy", "authenticator", "2fas", "raivo"
+    ]
+    private static let secretFiles: Set<String> = ["wallet.dat", "seed.seco", "keystore", "id_rsa", "id_ed25519", "id_ecdsa", "secring.gpg"]
+    private static let secretExtensions: Set<String> = [
+        "wallet", "kdbx", "kdb", "keychain", "keychain-db", "keystore", "jks", "p8", "p12", "pfx", "ppk", "agekey"
+    ]
+
+    private static func folders(in root: String) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).filter { name in
+            var st = stat()
+            return !name.hasPrefix(".") && lstat("\(root)/\(name)", &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+        }
+    }
+}
+
+/// Folders that running programs were started from or work in.
+struct FoldersInUse: Sendable {
+    private let paths: Set<String>
+
+    init(paths: Set<String>) {
+        self.paths = Set(paths.map { $0.lowercased() })
+    }
+
+    static func current() -> FoldersInUse {
+        var pids = [pid_t](repeating: 0, count: 8192)
+        let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        var found = Set<String>()
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        for pid in pids.prefix(Int(max(0, count))) where pid > 0 {
+            if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 { found.insert(String(cString: buffer)) }
+            var info = proc_vnodepathinfo()
+            let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+            if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size {
+                found.insert(withUnsafeBytes(of: &info.pvi_cdir.vip_path) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) })
+            }
+        }
+        return FoldersInUse(paths: found)
+    }
+
+    func contains(_ folder: String) -> Bool {
+        let folder = folder.lowercased()
+        return paths.contains { $0 == folder || $0.hasPrefix(folder + "/") }
+    }
+}
+
+/// The newest change inside a folder. One fresh file is enough to call the folder used, so every file counts.
+enum DataAge {
+    /// Dates of folders are ignored: clearing a cache inside updates them, although nobody used the app. For files both
+    /// the content and the inode count, so data copied here yesterday with its old dates is not old.
+    ///
+    /// Returns nil when the folder cannot be read completely or a part of it is only in the cloud, callers must treat it as
+    /// being in use. With `stopAfter` the walk ends at the first change newer than that date.
+    static func newestChange(
+        atPath path: String, stopAfter limit: Date = .distantFuture, countsFolders: Bool = false, maxEntries: Int = 300_000
+    ) -> Date? {
+        guard let root = strdup(path) else { return nil }
+        defer { free(root) }
+        var arguments: [UnsafeMutablePointer<CChar>?] = [root, nil]
+        guard let tree = fts_open(&arguments, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return nil }
+        defer { fts_close(tree) }
+
+        let stopAt = limit.timeIntervalSince1970
+        var newest: TimeInterval = 0
+        var emptyFolderDate: TimeInterval = 0
+        var seen = 0
+        while let entry = fts_read(tree) {
+            seen += 1
+            guard seen <= maxEntries, let info = entry.pointee.fts_statp?.pointee,
+                  info.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
+            let modified = TimeInterval(info.st_mtimespec.tv_sec)
+            let kind = Int32(entry.pointee.fts_info)
+            switch kind {
+            case FTS_DNR, FTS_ERR, FTS_NS:
+                return nil
+            case FTS_D where !countsFolders:
+                emptyFolderDate = max(emptyFolderDate, modified)
+            case FTS_D, FTS_F, FTS_DEFAULT:
+                if kind != FTS_D, entry.name == ".DS_Store" { continue }
+                newest = max(newest, modified, TimeInterval(info.st_ctimespec.tv_sec))
+                if newest > stopAt { return Date(timeIntervalSince1970: newest) }
+            default:
+                continue
+            }
+        }
+        let result = newest > 0 ? newest : emptyFolderDate
+        return result > 0 ? Date(timeIntervalSince1970: result) : nil
+    }
+
+    static func days(since date: Date, now: Date) -> Int {
+        max(0, Int(now.timeIntervalSince(date) / 86_400))
+    }
+}
+
+extension Array {
+    /// Works on several elements at once and keeps their order.
+    func concurrentMap<Result>(_ transform: (Element) -> Result) -> [Result] {
+        [Result](unsafeUninitializedCapacity: count) { buffer, initialized in
+            DispatchQueue.concurrentPerform(iterations: count) { index in
+                (buffer.baseAddress! + index).initialize(to: transform(self[index]))
+            }
+            initialized = count
+        }
+    }
+}
+
+extension UnsafeMutablePointer where Pointee == FTSENT {
+    var name: String {
+        withUnsafePointer(to: &pointee.fts_name) { String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self)) }
+    }
+}

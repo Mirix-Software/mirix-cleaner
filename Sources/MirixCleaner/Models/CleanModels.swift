@@ -41,6 +41,8 @@ struct CleanItem: Identifiable, Hashable, Sendable {
     let detail: String
     let requiresAdmin: Bool
     let action: CleanItemAction
+    /// Set for items offered because nobody uses them. The cleanup skips the item when anything inside is newer.
+    let unchangedSince: Date?
     var isSelected: Bool
 
     init(
@@ -51,6 +53,7 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         detail: String = "",
         requiresAdmin: Bool = false,
         action: CleanItemAction = .removePath,
+        unchangedSince: Date? = nil,
         isSelected: Bool = true
     ) {
         self.id = id
@@ -60,7 +63,15 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         self.detail = detail
         self.requiresAdmin = requiresAdmin
         self.action = action
+        self.unchangedSince = unchangedSince
         self.isSelected = isSelected
+    }
+
+    func with(sizeBytes: Int64) -> CleanItem {
+        CleanItem(
+            id: id, name: name, path: path, sizeBytes: sizeBytes, detail: detail,
+            requiresAdmin: requiresAdmin, action: action, unchangedSince: unchangedSince, isSelected: isSelected
+        )
     }
 }
 

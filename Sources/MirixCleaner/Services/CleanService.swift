@@ -19,6 +19,7 @@ final class CleanService: @unchecked Sendable {
     /// Pure native parallel scanner covering all macOS cleanup categories using `FastDiskScanner`.
     func scanAllCategories(
         staleDays: Int = 30,
+        now: Date = Date(),
         onProgress: @escaping @Sendable (String, Int64, Int) -> Void
     ) async -> [CleanCategory] {
         let effectiveStaleDays = max(1, staleDays)
@@ -36,6 +37,14 @@ final class CleanService: @unchecked Sendable {
             }
             onProgress(title, totals.0, totals.1)
         }
+
+        let installedIndex = Task.detached(priority: .userInitiated) {
+            let schedule = await ShellRunner.run(executable: "/usr/bin/crontab", arguments: ["-l"], timeoutSeconds: 3).stdout
+            return InstalledSoftwareIndex(layout: .mac(
+                home: homePath, knownApps: InstalledSoftwareIndex.Layout.spotlightApps(), schedule: schedule
+            ))
+        }
+        let foldersInUse = FoldersInUse.current()
 
         // Phase 1: Scan specialized categories in parallel so ownership claims prevent double-counting.
         enum Phase1Result: Sendable {
@@ -196,14 +205,17 @@ final class CleanService: @unchecked Sendable {
             guardEngine: guardEngine,
             snapshot: snapshot,
             claimedPrefixes: claimedPrefixes,
-            claimedExactPaths: claimedExactPaths
+            claimedExactPaths: claimedExactPaths,
+            installed: await installedIndex.value,
+            foldersInUse: foldersInUse,
+            now: now
         )
 
         if !phase2.leftovers.isEmpty {
             let cat = CleanCategory(
                 id: "app_leftovers",
-                title: "App Leftovers & Orphaned Caches",
-                subtitle: "Inactive reverse-DNS folders, containers, saved states and broken agents from uninstalled apps (\(effectiveStaleDays)+ days)",
+                title: "Leftovers of Removed Apps",
+                subtitle: "Data of apps not found on this Mac or its connected disks, untouched for \(effectiveStaleDays)+ days",
                 safetyNote: "Unchecked by default, review before removing",
                 iconName: "tray.2",
                 items: phase2.leftovers
@@ -296,11 +308,16 @@ final class CleanService: @unchecked Sendable {
 
                     let isICloudInstaller = isInstallerCategory && Self.isICloudDownloadsPath(norm, home: homePath)
                     guard Self.lstatExists(norm) else { continue }
+                    // Checked before anything is removed: clearing caches inside such a folder changes its date too.
+                    if let seen = item.unchangedSince {
+                        guard let latest = DataAge.newestChange(atPath: norm, stopAfter: seen, maxEntries: .max), latest <= seen else { continue }
+                    }
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,
                         allowExplicitAICleanupSubpaths: false,
                         allowLocalICloudInstaller: isICloudInstaller,
+                        allowUnusedData: item.unchangedSince != nil,
                         checkRunningOwner: !isInstallerCategory,
                         checkLiveFiles: !isInstallerCategory
                     ) else {
@@ -318,6 +335,9 @@ final class CleanService: @unchecked Sendable {
                 }
             }
         }
+
+        // Folders of removed apps go after the caches inside them, so every item is counted once.
+        nonTrashUserItems = nonTrashUserItems.filter { $0.item.unchangedSince == nil } + nonTrashUserItems.filter { $0.item.unchangedSince != nil }
 
         let totalWork = max(
             nonTrashUserItems.count
@@ -350,6 +370,7 @@ final class CleanService: @unchecked Sendable {
                         snapshot: snapshot,
                         allowExplicitAICleanupSubpaths: false,
                         allowLocalICloudInstaller: entry.isICloudInstaller,
+                        allowUnusedData: item.unchangedSince != nil,
                         checkRunningOwner: !entry.isInstaller,
                         checkLiveFiles: !entry.isInstaller
                     ) else {
@@ -386,6 +407,7 @@ final class CleanService: @unchecked Sendable {
                     snapshot: snapshot,
                     allowExplicitAICleanupSubpaths: false,
                     allowLocalICloudInstaller: entry.isICloudInstaller,
+                    allowUnusedData: entry.item.unchangedSince != nil,
                     checkRunningOwner: !entry.isInstaller,
                     checkLiveFiles: !entry.isInstaller
                 ) && Self.isSafeAdminPath(norm, home: homePath)
@@ -1566,6 +1588,7 @@ final class CleanService: @unchecked Sendable {
             snapshot: RunningAppSnapshot,
             allowExplicitAICleanupSubpaths: Bool = false,
             allowLocalICloudInstaller: Bool = false,
+            allowUnusedData: Bool = false,
             checkRunningOwner: Bool = true,
             checkLiveFiles: Bool = true
         ) -> Bool {
@@ -1621,8 +1644,13 @@ final class CleanService: @unchecked Sendable {
                 lowerPath == comfyUICacheRoot || lowerPath.hasPrefix(comfyUICacheRoot + "/")
             )
 
+            // Settings of an IDE version that is not installed. The rest of the JetBrains folder stays protected.
+            let isUnusedIDEFolder = allowUnusedData
+                && LeftoverScanner.isVersionedIDEFolder((path as NSString).lastPathComponent)
+                && lowerComponents.dropLast().last == "jetbrains"
+
             // Layer 2: default whitelist patterns + optional user patterns (case-folded).
-            if !isPermittedICloudInstaller && !isAllowedPlaywrightCache && !isAllowedComfyUICache {
+            if !isPermittedICloudInstaller && !isAllowedPlaywrightCache && !isAllowedComfyUICache && !isUnusedIDEFolder {
                 if Self.matchesAnyPattern(lowerPath: lowerPath, lowerPatterns: defaultWhitelistPatterns) {
                     return false
                 }
@@ -1801,7 +1829,8 @@ final class CleanService: @unchecked Sendable {
             }
 
             // Layer 4/5 filesystem checks: live UNIX sockets, active SQLite sidecars, compiled model caches.
-            if checkLiveFiles {
+            // Unused data is proven idle by its age instead: a removed app leaves its database journals behind forever.
+            if checkLiveFiles && !allowUnusedData {
                 if mode == S_IFDIR {
                     if CleanService.containsLiveSocketOrActiveSQLite(atPath: path, maxDepth: 2) {
                         return false
@@ -3058,14 +3087,14 @@ final class CleanService: @unchecked Sendable {
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot,
         claimedPrefixes: Set<String>,
-        claimedExactPaths: Set<String>
+        claimedExactPaths: Set<String>,
+        installed: InstalledSoftwareIndex,
+        foldersInUse: FoldersInUse,
+        now: Date
     ) async -> (userEssentials: [CleanItem], leftovers: [CleanItem]) {
         let fm = FileManager.default
-        let now = Date()
-        let staleSeconds = TimeInterval(staleDays) * daySeconds
         let safetyFloorDays = max(staleDays, 30)
         let safetyFloorSeconds = TimeInterval(safetyFloorDays) * daySeconds
-        let installed = collectInstalledIdentifiers(home: home, snapshot: snapshot)
 
         // Build case-folded exact + ancestor sets so ancestor/descendant claims resolve in O(depth).
         var claimedLowerExact = Set<String>()
@@ -3123,8 +3152,8 @@ final class CleanService: @unchecked Sendable {
                 && !lower.hasPrefix("group.")
                 && !lowerStripped.hasPrefix("com.apple.")
                 && !lowerStripped.hasPrefix("group.")
-                && !installed.matches(identifier: rawID)
-                && !installed.matches(identifier: stripped)
+                && !installed.owns(identifier: rawID)
+                && !installed.owns(identifier: stripped)
                 && !snapshot.isOwnerLikelyRunning(forIdentifier: rawID)
                 && !snapshot.isOwnerLikelyRunning(forIdentifier: stripped)
                 && !isRegisteredInstalledApp(rawID)
@@ -3132,22 +3161,33 @@ final class CleanService: @unchecked Sendable {
         }
 
         var userPending: [(name: String, path: String, detail: String)] = []
-        var leftoverPending: [(name: String, path: String, detail: String)] = []
+        var leftoverPending: [(name: String, path: String, detail: String, lastChange: Date?)] = []
+
+        let scanner = LeftoverScanner(
+            index: installed,
+            foldersInUse: foldersInUse,
+            removedIdentifiers: Set(leftIdentifiers(home: home).filter(isOrphanIdentifier)),
+            staleDays: staleDays,
+            now: now
+        )
+
+        /// Adds data of a removed app. Caches inside may already be listed in other categories, `deduplicateCategories`
+        /// takes their size off.
+        func addLeftover(_ name: String, _ path: String, reason: LeftoverScanner.Reason = .notInstalled, lastChange: Date) {
+            guard guardEngine.allowsPath(path, snapshot: snapshot, allowUnusedData: true) else { return }
+            let days = DataAge.days(since: lastChange, now: now)
+            leftoverPending.append((name, path, "\(reason.rawValue), untouched \(days) days · \(ShellRunner.displayPath(path))", lastChange))
+        }
 
         // 1. ~/Library/Caches/*
         let userCaches = "\(home)/Library/Caches"
         if !isSymlink(userCaches), let entries = try? fm.contentsOfDirectory(atPath: userCaches) {
             for entry in entries where !entry.hasPrefix(".") {
                 let full = "\(userCaches)/\(entry)"
-                guard !isClaimed(full),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) else {
-                    continue
-                }
-                if isOrphanIdentifier(entry),
-                   isDirectoryNoFollow(full),
-                   isDirectoryStale(atPath: full, olderThanSeconds: staleSeconds, now: now) {
-                    leftoverPending.append((entry, full, ShellRunner.displayPath(full)))
-                } else {
+                guard !isClaimed(full) else { continue }
+                if isOrphanIdentifier(entry), isDirectoryNoFollow(full), let change = scanner.quietSince(full) {
+                    addLeftover(entry, full, lastChange: change)
+                } else if guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) {
                     userPending.append((entry, full, ShellRunner.displayPath(full)))
                 }
             }
@@ -3158,15 +3198,10 @@ final class CleanService: @unchecked Sendable {
         if !isSymlink(userLogs), let entries = try? fm.contentsOfDirectory(atPath: userLogs) {
             for entry in entries where !entry.hasPrefix(".") {
                 let full = "\(userLogs)/\(entry)"
-                guard !isClaimed(full),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) else {
-                    continue
-                }
-                if isOrphanIdentifier(entry),
-                   isDirectoryNoFollow(full),
-                   isDirectoryStale(atPath: full, olderThanSeconds: staleSeconds, now: now) {
-                    leftoverPending.append(("\(entry) Logs", full, ShellRunner.displayPath(full)))
-                } else {
+                guard !isClaimed(full) else { continue }
+                if isOrphanIdentifier(entry), isDirectoryNoFollow(full), let change = scanner.quietSince(full) {
+                    addLeftover("\(entry) Logs", full, lastChange: change)
+                } else if guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) {
                     userPending.append(("\(entry) Logs", full, ShellRunner.displayPath(full)))
                 }
             }
@@ -3192,15 +3227,11 @@ final class CleanService: @unchecked Sendable {
             for entry in entries where !entry.hasPrefix(".") {
                 let full = "\(savedState)/\(entry)"
                 let rawID = entry.hasSuffix(".savedState") ? String(entry.dropLast(".savedState".count)) : entry
-                guard !isClaimed(full),
-                      ageSeconds(of: full, now: now) >= staleSeconds,
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false),
-                      !snapshot.isOwnerLikelyRunning(forIdentifier: rawID) else {
-                    continue
-                }
+                guard !isClaimed(full), !snapshot.isOwnerLikelyRunning(forIdentifier: rawID),
+                      let change = scanner.quietSince(full) else { continue }
                 if isOrphanIdentifier(rawID) {
-                    leftoverPending.append(("Saved State · \(rawID)", full, ShellRunner.displayPath(full)))
-                } else {
+                    addLeftover("Saved State · \(rawID)", full, lastChange: change)
+                } else if guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) {
                     userPending.append(("Saved State · \(rawID)", full, ShellRunner.displayPath(full)))
                 }
             }
@@ -3232,7 +3263,7 @@ final class CleanService: @unchecked Sendable {
                     continue
                 }
                 let missingName = (missingApp as NSString).lastPathComponent
-                leftoverPending.append(("Broken Launch Agent · \(entry)", full, "\(ShellRunner.displayPath(full)) · Missing \(missingName)"))
+                leftoverPending.append(("Broken Launch Agent · \(entry)", full, "missing \(missingName) · \(ShellRunner.displayPath(full))", nil))
             }
         }
 
@@ -3269,7 +3300,7 @@ final class CleanService: @unchecked Sendable {
                         continue
                     }
                     let missingName = (missingApp as NSString).lastPathComponent
-                    leftoverPending.append(("Broken Native Host · \(entry)", full, "\(ShellRunner.displayPath(full)) · Missing \(missingName)"))
+                    leftoverPending.append(("Broken Native Host · \(entry)", full, "missing \(missingName) · \(ShellRunner.displayPath(full))", nil))
                 }
             }
         }
@@ -3279,7 +3310,7 @@ final class CleanService: @unchecked Sendable {
         if isDirectoryNoFollow(containersDir), let entries = try? fm.contentsOfDirectory(atPath: containersDir) {
             for entry in entries where !entry.hasPrefix(".") {
                 let full = "\(containersDir)/\(entry)"
-                guard !isClaimed(full), isDirectoryNoFollow(full) else { continue }
+                guard isDirectoryNoFollow(full) else { continue }
                 let resolvedID: String?
                 if isReverseDNSIdentifier(entry) {
                     resolvedID = entry
@@ -3290,13 +3321,8 @@ final class CleanService: @unchecked Sendable {
                 } else {
                     resolvedID = nil
                 }
-                guard let bundleID = resolvedID,
-                      isOrphanIdentifier(bundleID),
-                      isDirectoryStale(atPath: full, olderThanSeconds: staleSeconds, now: now),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true, checkLiveFiles: true) else {
-                    continue
-                }
-                leftoverPending.append(("Container · \(bundleID)", full, ShellRunner.displayPath(full)))
+                guard let bundleID = resolvedID, isOrphanIdentifier(bundleID), let change = scanner.quietSince(full) else { continue }
+                addLeftover("Container · \(bundleID)", full, lastChange: change)
             }
         }
 
@@ -3305,7 +3331,9 @@ final class CleanService: @unchecked Sendable {
             ("Support", "\(home)/Library/Application Support", nil),
             ("HTTP Storage", "\(home)/Library/HTTPStorages", ".binarycookies"),
             ("WebKit", "\(home)/Library/WebKit", nil),
-            ("App Scripts", "\(home)/Library/Application Scripts", nil)
+            ("App Scripts", "\(home)/Library/Application Scripts", nil),
+            ("Support", "/Library/Application Support", nil),
+            ("Helper Tool", "/Library/PrivilegedHelperTools", nil)
         ]
         for root in orphanFolderRoots where isDirectoryNoFollow(root.path) {
             guard let entries = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
@@ -3317,24 +3345,25 @@ final class CleanService: @unchecked Sendable {
                     rawID = entry
                 }
                 let full = "\(root.path)/\(entry)"
-                guard !isClaimed(full),
-                      isOrphanIdentifier(rawID) else {
-                    continue
-                }
-                var st = stat()
-                guard lstat(full, &st) == 0 else { continue }
-                let mode = st.st_mode & S_IFMT
-                guard mode == S_IFDIR || mode == S_IFREG,
-                      (st.st_flags & sfDataless) == 0 else { continue }
-                let stale = mode == S_IFDIR
-                    ? isDirectoryStale(atPath: full, olderThanSeconds: staleSeconds, now: now)
-                    : ageSeconds(of: full, now: now) >= staleSeconds
-                guard stale,
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: true) else {
-                    continue
-                }
-                leftoverPending.append(("\(root.label) · \(rawID)", full, ShellRunner.displayPath(full)))
+                guard isOrphanIdentifier(rawID), let change = scanner.quietSince(full) else { continue }
+                addLeftover("\(root.label) · \(rawID)", full, lastChange: change)
             }
+        }
+
+        // 8b. Folders with any other name: matched against everything installed on this Mac.
+        var found = scanner.supportFolders(in: "\(home)/Library/Application Support")
+        found += scanner.supportFolders(in: "/Library/Application Support", isShared: true)
+        for vendor in ["JetBrains", "Google"] {
+            for root in ["Application Support", "Caches", "Logs"] {
+                found += scanner.oldIDEFolders(in: "\(home)/Library/\(root)/\(vendor)")
+            }
+        }
+        // Reading other apps' shared containers without Full Disk Access makes macOS ask about every one of them.
+        if ShellRunner.hasFullDiskAccess() {
+            found += scanner.groupContainers(in: "\(home)/Library/Group Containers")
+        }
+        for item in found {
+            addLeftover(item.name, item.path, reason: item.reason, lastChange: item.lastChange)
         }
 
         // 9. Orphaned reverse-DNS preference plists (Preferences and Preferences/ByHost).
@@ -3343,17 +3372,8 @@ final class CleanService: @unchecked Sendable {
             for entry in entries where !entry.hasPrefix(".") && entry.lowercased().hasSuffix(".plist") {
                 let rawID = (entry as NSString).deletingPathExtension
                 let full = "\(prefsDir)/\(entry)"
-                var st = stat()
-                guard !isClaimed(full),
-                      lstat(full, &st) == 0,
-                      (st.st_mode & S_IFMT) == S_IFREG,
-                      (st.st_flags & sfDataless) == 0,
-                      ageSeconds(of: full, now: now) >= staleSeconds,
-                      isOrphanIdentifier(rawID),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else {
-                    continue
-                }
-                leftoverPending.append(("Prefs · \(rawID)", full, ShellRunner.displayPath(full)))
+                guard isOrphanIdentifier(rawID), let change = scanner.quietSince(full) else { continue }
+                addLeftover("Prefs · \(rawID)", full, lastChange: change)
             }
         }
 
@@ -3368,17 +3388,8 @@ final class CleanService: @unchecked Sendable {
                 }
                 let rawID = String(stem[..<dot])
                 let full = "\(byHostDir)/\(entry)"
-                var st = stat()
-                guard !isClaimed(full),
-                      lstat(full, &st) == 0,
-                      (st.st_mode & S_IFMT) == S_IFREG,
-                      (st.st_flags & sfDataless) == 0,
-                      ageSeconds(of: full, now: now) >= staleSeconds,
-                      isOrphanIdentifier(rawID),
-                      guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else {
-                    continue
-                }
-                leftoverPending.append(("ByHost Prefs · \(rawID)", full, ShellRunner.displayPath(full)))
+                guard isOrphanIdentifier(rawID), let change = scanner.quietSince(full) else { continue }
+                addLeftover("ByHost Prefs · \(rawID)", full, lastChange: change)
             }
         }
 
@@ -3429,7 +3440,8 @@ final class CleanService: @unchecked Sendable {
         }
 
         let uniqueUser = deduplicatePending(userPending)
-        let uniqueLeftovers = deduplicatePending(leftoverPending)
+        var seenLeftovers = Set<String>()
+        let uniqueLeftovers = leftoverPending.filter { seenLeftovers.insert(normalizePath($0.path).lowercased()).inserted }
         let userSizes = await parallelSizes(paths: uniqueUser.map(\.path))
         let leftoverSizes = await parallelSizes(paths: uniqueLeftovers.map(\.path))
 
@@ -3455,6 +3467,7 @@ final class CleanService: @unchecked Sendable {
                 detail: entry.detail,
                 requiresAdmin: needsAdminPrivilege(path: entry.path),
                 action: .removePath,
+                unchangedSince: entry.lastChange,
                 isSelected: false
             ))
         }
@@ -3465,6 +3478,29 @@ final class CleanService: @unchecked Sendable {
         }
 
         return (userItems.sorted { $0.sizeBytes > $1.sizeBytes }, leftoverItems)
+    }
+
+    /// Identifiers that apps leave in preferences, caches, containers and install receipts.
+    private static func leftIdentifiers(home: String) -> Set<String> {
+        var found = Set<String>()
+        let folders = [
+            "Preferences", "Preferences/ByHost", "Caches", "HTTPStorages", "WebKit", "Saved Application State",
+            "Application Scripts", "Containers"
+        ].map { "\(home)/Library/\($0)" } + ["/private/var/db/receipts"]
+        for folder in folders {
+            for entry in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] where !entry.hasPrefix(".") {
+                var id = entry
+                for suffix in [".plist", ".bom", ".binarycookies", ".savedState"] where id.hasSuffix(suffix) {
+                    id.removeLast(suffix.count)
+                }
+                // Per-machine preferences end with the hardware UUID.
+                if let dot = id.lastIndex(of: "."), UUID(uuidString: String(id[id.index(after: dot)...])) != nil {
+                    id = String(id[..<dot])
+                }
+                found.insert(id)
+            }
+        }
+        return found
     }
 
     // MARK: - Category 7: Device Firmware (*.ipsw)
@@ -3785,123 +3821,6 @@ final class CleanService: @unchecked Sendable {
             | (UInt64(readUInt32LE(bytes, at: offset + 4)) << 32)
     }
 
-    // MARK: - Installed App & Caskroom Index (for App Leftovers)
-
-    private struct InstalledIndex: Sendable {
-        let bundleIDs: Set<String>
-        let caskTokens: Set<String>
-
-        func matches(identifier: String) -> Bool {
-            let lower = identifier.lowercased()
-            if bundleIDs.contains(lower) { return true }
-            if bundleIDs.contains(where: { lower.hasPrefix($0 + ".") || $0.hasPrefix(lower + ".") }) {
-                return true
-            }
-            let parts = lower.split(separator: ".")
-            if let last = parts.last, last.count >= 3, caskTokens.contains(String(last)) {
-                return true
-            }
-            return false
-        }
-    }
-
-    private static func collectInstalledIdentifiers(home: String, snapshot: RunningAppSnapshot) -> InstalledIndex {
-        let fm = FileManager.default
-        var bundleIDs = snapshot.bundleIDs
-
-        func recordBundleID(fromBundle bundlePath: String) {
-            let resolvedBundle = isSymlink(bundlePath) ? canonicalizePath(bundlePath) : bundlePath
-            guard let resolvedBundle, !isInsideTrash(resolvedBundle, home: home) else { return }
-            let plistPath = "\(resolvedBundle)/Contents/Info.plist"
-            guard let dict = readSmallPlist(atPath: plistPath),
-                  let bid = dict["CFBundleIdentifier"] as? String,
-                  !bid.isEmpty else {
-                return
-            }
-            bundleIDs.insert(bid.lowercased())
-        }
-
-        func recordEmbeddedBundles(inApp appPath: String) {
-            let embeddedDirs: [(path: String, suffixes: [String])] = [
-                ("\(appPath)/Contents/PlugIns", [".appex", ".app"]),
-                ("\(appPath)/Contents/Library/LoginItems", [".app"]),
-                ("\(appPath)/Contents/XPCServices", [".xpc"]),
-                ("\(appPath)/Contents/Frameworks", [".app"])
-            ]
-            for target in embeddedDirs where isDirectoryNoFollow(target.path) {
-                guard let children = try? fm.contentsOfDirectory(atPath: target.path) else { continue }
-                for child in children where !child.hasPrefix(".") {
-                    let lower = child.lowercased()
-                    if target.suffixes.contains(where: { lower.hasSuffix($0) }) {
-                        let full = "\(target.path)/\(child)"
-                        recordBundleID(fromBundle: full)
-                        if lower.hasSuffix(".app") {
-                            let nestedPlugins = "\(full)/Contents/PlugIns"
-                            if isDirectoryNoFollow(nestedPlugins),
-                               let pChildren = try? fm.contentsOfDirectory(atPath: nestedPlugins) {
-                                for pChild in pChildren where pChild.lowercased().hasSuffix(".appex") {
-                                    recordBundleID(fromBundle: "\(nestedPlugins)/\(pChild)")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let appRoots: [(path: String, maxDepth: Int)] = [
-            ("/Applications", 2),
-            ("/System/Applications", 2),
-            ("/System/Applications/Utilities", 2),
-            ("/System/Library/CoreServices", 2),
-            ("\(home)/Applications", 3),
-            ("/Library/PreferencePanes", 1),
-            ("\(home)/Library/PreferencePanes", 1)
-        ]
-
-        func scanAppDir(_ dir: String, depth: Int, maxDepth: Int) {
-            guard isDirectoryNoFollow(dir),
-                  let entries = try? fm.contentsOfDirectory(atPath: dir) else { return }
-            for entry in entries where !entry.hasPrefix(".") {
-                let full = "\(dir)/\(entry)"
-                let lower = entry.lowercased()
-                if lower.hasSuffix(".app") {
-                    let resolved = isSymlink(full) ? canonicalizePath(full) : full
-                    if let resolved, !isInsideTrash(resolved, home: home) {
-                        recordBundleID(fromBundle: resolved)
-                        recordEmbeddedBundles(inApp: resolved)
-                    }
-                } else if lower.hasSuffix(".appex") || lower.hasSuffix(".xpc") || lower.hasSuffix(".prefpane") {
-                    recordBundleID(fromBundle: full)
-                } else if depth < maxDepth && isDirectoryNoFollow(full) {
-                    let ext = (lower as NSString).pathExtension
-                    if ext == "framework" || ext == "bundle" || ext == "plugin" || ext == "prefpane" {
-                        continue
-                    }
-                    scanAppDir(full, depth: depth + 1, maxDepth: maxDepth)
-                }
-            }
-        }
-        for root in appRoots {
-            scanAppDir(root.path, depth: 0, maxDepth: root.maxDepth)
-        }
-
-        var packageTokens = Set<String>()
-        for root in [
-            "/opt/homebrew/Caskroom",
-            "/usr/local/Caskroom",
-            "/opt/homebrew/Cellar",
-            "/usr/local/Cellar"
-        ] {
-            if isDirectoryNoFollow(root), let entries = try? fm.contentsOfDirectory(atPath: root) {
-                for entry in entries where !entry.hasPrefix(".") {
-                    packageTokens.insert(entry.lowercased())
-                }
-            }
-        }
-        return InstalledIndex(bundleIDs: bundleIDs, caskTokens: packageTokens)
-    }
-
     // MARK: - Admin Batch Elevation & Tool Actions
 
     private static func isSafeAdminPath(_ path: String, home: String) -> Bool {
@@ -4215,8 +4134,14 @@ final class CleanService: @unchecked Sendable {
             uniqueItems.reserveCapacity(cat.items.count)
             for item in cat.items {
                 let lower = normalizePath(item.path).lowercased()
-                if claimedExactLower.contains(lower) || claimedAncestorsLower.contains(lower) {
-                    continue
+                if claimedExactLower.contains(lower) { continue }
+                var item = item
+                if claimedAncestorsLower.contains(lower) {
+                    // Part of this folder is already listed. A folder nobody uses is still offered as a whole, without
+                    // the size of that part.
+                    guard item.unchangedSince != nil else { continue }
+                    let listed = out.flatMap(\.items).filter { normalizePath($0.path).lowercased().hasPrefix(lower + "/") }
+                    item = item.with(sizeBytes: max(0, item.sizeBytes - listed.reduce(0) { $0 + $1.sizeBytes }))
                 }
                 var hasClaimedAncestor = false
                 var cursor = (lower as NSString).deletingLastPathComponent
@@ -4775,58 +4700,9 @@ final class CleanService: @unchecked Sendable {
     }
 
     private static func isDirectoryStale(atPath path: String, olderThanSeconds: TimeInterval, now: Date) -> Bool {
-        var rootSt = stat()
-        guard lstat(path, &rootSt) == 0 else { return false }
-        let threshold = now.timeIntervalSince1970 - olderThanSeconds
-        if TimeInterval(rootSt.st_mtimespec.tv_sec) > threshold {
-            return false
-        }
-        guard (rootSt.st_mode & S_IFMT) == S_IFDIR else {
-            return true
-        }
-
-        let maxDepth = 4
-        let maxChecked = 1024
-        var checked = 0
-        var stack: [(path: String, depth: Int)] = [(path, 0)]
-
-        while let current = stack.popLast() {
-            guard let dir = opendir(current.path) else {
-                // Fail safe: unreadable subdirectory counts as not stale.
-                return false
-            }
-            defer { closedir(dir) }
-
-            while let entryPtr = readdir(dir) {
-                let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr -> String in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
-                        String(cString: $0)
-                    }
-                }
-                if name == "." || name == ".." { continue }
-                checked += 1
-                if checked > maxChecked {
-                    // Fail safe: entry cap hit -> treat as not stale.
-                    return false
-                }
-                let child = "\(current.path)/\(name)"
-                var cst = stat()
-                guard lstat(child, &cst) == 0 else { return false }
-                let mode = cst.st_mode & S_IFMT
-                if mode == S_IFLNK { continue }
-                if TimeInterval(cst.st_mtimespec.tv_sec) > threshold {
-                    return false
-                }
-                if mode == S_IFDIR {
-                    if current.depth >= maxDepth {
-                        // Fail safe: deeper tree not inspected -> treat as not stale.
-                        return false
-                    }
-                    stack.append((child, current.depth + 1))
-                }
-            }
-        }
-        return true
+        let limit = now.addingTimeInterval(-olderThanSeconds)
+        guard let newest = DataAge.newestChange(atPath: path, stopAfter: limit, countsFolders: true) else { return false }
+        return newest <= limit
     }
 
     private static func readableSubdirs(of dirPath: String) -> [String]? {
