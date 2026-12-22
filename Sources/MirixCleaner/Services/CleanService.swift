@@ -521,9 +521,12 @@ final class CleanService: @unchecked Sendable {
     /// longer true, for a build when somebody is back at the project.
     private static func isStillUnused(_ item: CleanItem, foldersInUse: FoldersInUse) -> Bool {
         guard let seen = item.unchangedSince else { return true }
-        let folder = item.project ?? normalizePath(item.path)
-        guard !foldersInUse.contains(folder),
-              let latest = DataAge.newestChange(atPath: folder, stopAfter: seen, maxEntries: .max) else { return false }
+        let path = normalizePath(item.path)
+        if let project = item.project {
+            return !foldersInUse.contains(project) && StaleProjectScanner.isQuiet(project, build: path, since: seen)
+        }
+        guard !foldersInUse.contains(path),
+              let latest = DataAge.newestChange(atPath: path, stopAfter: seen, maxEntries: .max) else { return false }
         return latest <= seen
     }
 

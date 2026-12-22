@@ -110,8 +110,11 @@ struct StaleProjectScanner: Sendable {
         return Array(Dictionary(grouping: builds, by: \.repository)).concurrentMap { repository, folders -> [BuildFolder] in
             guard let repository, !foldersInUse.contains(repository), !index.isReferenced(repository),
                   let last = Self.lastActivity(in: repository, builds: folders.map(\.path), stopAfter: limit), last <= limit else { return [] }
-            // The developer may use the app right from its build folder.
-            return folders.filter { !Self.isCommitted($0.path, in: $0.checkout) && index.lastLaunch(in: $0.path) ?? last <= limit }.map {
+            return folders.filter { build in
+                // The developer may use the app right from its build folder.
+                !Self.isCommitted(build.path, in: build.checkout) && !Self.holdsRepository(build.path)
+                    && index.lastLaunch(in: build.path) ?? last <= limit
+            }.map {
                 BuildFolder(path: $0.path, repository: repository, lastActivity: last)
             }
         }.flatMap { $0 }
@@ -160,16 +163,27 @@ struct StaleProjectScanner: Sendable {
         return target.hasPrefix("/") ? target : "\(checkout)/\(target)"
     }
 
+    /// `pip install -e git+...`, `composer install --prefer-source` and mix clone a dependency right here, and people change
+    /// its code in place. SwiftPM and CMake keep clones only for themselves, nobody works in those.
+    private static func holdsRepository(_ build: String) -> Bool {
+        guard ["node_modules", ".venv", "venv", "env", "vendor", "deps"].contains((build as NSString).lastPathComponent) else { return false }
+        let isRepository = { (folder: String) in access("\(folder)/.git", F_OK) == 0 }
+        return list(build).folders.map { "\(build)/\($0)" }.contains { folder in
+            isRepository(folder) || list(folder).folders.contains { isRepository("\(folder)/\($0)") }
+        }
+    }
+
     /// Some teams commit such folders, `Pods` for example. Removing one would show up in git as a change.
     private static func isCommitted(_ path: String, in checkout: String?) -> Bool {
         guard let checkout else { return false }
-        let file = "\(gitFolder(of: checkout))/index"
+        let git = gitFolder(of: checkout), file = "\(git)/index"
         guard access(file, F_OK) == 0 else { return false }
-        // Up to version 3 the index holds full paths, newer ones are shortened and cannot be searched.
-        guard let index = try? Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe), index.count > 12, index[7] < 4 else {
+        // Up to version 3 the index holds full paths, newer ones are shortened and cannot be searched. A split one is in two files.
+        guard !list(git).files.contains(where: { $0.hasPrefix("sharedindex.") }), let index = try? Data(contentsOf: URL(fileURLWithPath: file), options: .mappedIfSafe), index.count > 12, index[7] < 4 else {
             return true
         }
-        let folder = Data("\(path.dropFirst(checkout.count + 1))/".utf8)
+        // The disk may keep "ü" as two characters, git always writes one.
+        let folder = Data("\(path.dropFirst(checkout.count + 1))/".precomposedStringWithCanonicalMapping.utf8)
         var rest = index.startIndex..<index.endIndex
         while let match = index.range(of: folder, in: rest) {
             // After a slash it is a folder with the same name somewhere deeper.
@@ -181,9 +195,14 @@ struct StaleProjectScanner: Sendable {
 
     // MARK: - Activity
 
+    /// The same question again right before the cleanup. Without a limit, because other builds of the project are walked too.
+    static func isQuiet(_ repository: String, build: String, since date: Date) -> Bool {
+        lastActivity(in: repository, builds: [build], stopAfter: date, maxEntries: .max).map { $0 <= date } ?? false
+    }
+
     /// The newest change of the sources or the newest build. From `.git` only commits and checkouts count: editors refresh
-    /// the rest of it all the time.
-    private static func lastActivity(in repository: String, builds: [String], stopAfter limit: Date) -> Date? {
+    /// the rest of it all the time. Returns nil when a part of the project cannot be read.
+    private static func lastActivity(in repository: String, builds: [String], stopAfter limit: Date, maxEntries: Int = 300_000) -> Date? {
         let stopAt = limit.timeIntervalSince1970
         let git = gitFolder(of: repository)
         var newest = ["HEAD", "logs/HEAD"].map { modified("\(git)/\($0)") }.max() ?? 0
@@ -199,7 +218,7 @@ struct StaleProjectScanner: Sendable {
         while newest <= stopAt, let entry = fts_read(tree) {
             seen += 1
             // Too large to check to the end, so it is not offered.
-            guard seen <= 300_000, let info = entry.pointee.fts_statp?.pointee, info.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
+            guard seen <= maxEntries, let info = entry.pointee.fts_statp?.pointee, info.st_flags & UInt32(SF_DATALESS) == 0 else { return nil }
             switch Int32(entry.pointee.fts_info) {
             case FTS_D:
                 let path = String(cString: entry.pointee.fts_path)
@@ -207,6 +226,8 @@ struct StaleProjectScanner: Sendable {
             case FTS_F:
                 // The inode tells about a project that was copied here with its old dates.
                 if entry.name != ".DS_Store" { newest = max(newest, TimeInterval(max(info.st_mtimespec.tv_sec, info.st_ctimespec.tv_sec))) }
+            case FTS_DNR, FTS_ERR, FTS_NS:
+                return nil
             default:
                 continue
             }
