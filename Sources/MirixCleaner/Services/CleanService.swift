@@ -3226,12 +3226,12 @@ final class CleanService: @unchecked Sendable {
         }
 
         /// A quiet folder of a removed app in `Caches` or `Logs` is a leftover, everything else there is an ordinary cache.
-        /// A folder that has to stay is neither.
+        /// A folder that has to stay is neither: a job or a running program can live right in its cache.
         func addCache(_ name: String, _ path: String, identifier: String) {
-            guard !isClaimed(path) else { return }
-            if isOrphanIdentifier(identifier), isDirectoryNoFollow(path) {
-                if let change = scanner.quietSince(path) { return addLeftover(name, path, lastChange: change) }
-                if scanner.isKept(path) { return }
+            guard !isClaimed(path), !scanner.isUsed(path) else { return }
+            if isReverseDNSIdentifier(identifier), isDirectoryNoFollow(path) {
+                if isOrphanIdentifier(identifier), let change = scanner.quietSince(path) { return addLeftover(name, path, lastChange: change) }
+                if LeftoverScanner.isIrreplaceable(path) { return }
             }
             guard guardEngine.allowsPath(path, snapshot: snapshot, checkRunningOwner: true) else { return }
             userPending.append((name, path, ShellRunner.displayPath(path)))

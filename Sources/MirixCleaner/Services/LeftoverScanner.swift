@@ -164,15 +164,14 @@ struct LeftoverScanner: Sendable {
     /// launched within `days` (`staleDays` by default), or it cannot be restored.
     func quietSince(_ path: String, days: Int? = nil) -> Date? {
         let limit = now.addingTimeInterval(-TimeInterval(days ?? staleDays) * 86_400)
-        guard !index.isReferenced(path), !foldersInUse.contains(path),
-              let change = DataAge.newestChange(atPath: path, stopAfter: limit), change <= limit,
+        guard !isUsed(path), let change = DataAge.newestChange(atPath: path, stopAfter: limit), change <= limit,
               index.lastLaunch(in: path).map({ $0 <= limit }) ?? true, !Self.isIrreplaceable(path) else { return nil }
         return change
     }
 
-    /// Something uses this data or it cannot be restored, so it stays at any age.
-    func isKept(_ path: String) -> Bool {
-        index.isReferenced(path) || foldersInUse.contains(path) || Self.isIrreplaceable(path)
+    /// A job, a shell, a command or a running program needs this data, whatever its age.
+    func isUsed(_ path: String) -> Bool {
+        index.isReferenced(path) || foldersInUse.contains(path)
     }
 
     /// Profiles of browsers. They are offered, but the person has to know what is inside.

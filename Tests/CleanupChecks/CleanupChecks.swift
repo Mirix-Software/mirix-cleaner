@@ -92,14 +92,21 @@ enum CleanupChecks {
     private static func protectedCaches() async {
         let mac = FixtureMac(home: home)
         for root in ["Caches", "Logs"] {
-            for name in ["plain", "wallet", "agent", "server"] { mac.file("~/Library/\(root)/com.zorblax.\(name)/data", Data(count: 200_000)) }
+            for name in ["com.zorblax.plain", "com.zorblax.wallet", "com.zorblax.agent", "com.zorblax.server", "Zorblax Sync"] {
+                mac.file("~/Library/\(root)/\(name)/data", Data(count: 200_000))
+            }
             mac.file("~/Library/\(root)/com.zorblax.wallet/main.wallet")
-            mac.job("~/Library/LaunchAgents/\(root).plist", ["ProgramArguments": ["\(home)/Library/\(root)/com.zorblax.agent/data"]])
+            // A job is often named like its folder, and then the folder belongs to installed software.
+            for name in ["com.zorblax.agent", "Zorblax Sync"] {
+                mac.job("~/Library/LaunchAgents/\(root) \(name).plist", ["Label": name, "ProgramArguments": ["\(home)/Library/\(root)/\(name)/data"]])
+            }
         }
         let opened = ["Caches", "Logs"].map { FileHandle(forReadingAtPath: "\(home)/Library/\($0)/com.zorblax.server/data") }
         let found = await scan(mac)
         opened.forEach { try? $0?.close() }
-        let rows = found.flatMap { row in row.items.filter { $0.path.contains("com.zorblax") }.map { "\(row.id) \($0.name) \($0.isSelected)" } }.sorted()
+        let rows = found.flatMap { row in
+            row.items.filter { $0.path.lowercased().contains("zorblax") }.map { "\(row.id) \($0.name) \($0.isSelected)" }
+        }.sorted()
         check("cleanup: caches that have to stay", rows == ["app_leftovers com.zorblax.plain Logs false", "app_leftovers com.zorblax.plain false"], "\(rows)")
     }
 
