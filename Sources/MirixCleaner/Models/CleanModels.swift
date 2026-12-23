@@ -79,6 +79,12 @@ struct CleanItem: Identifiable, Hashable, Sendable {
     }
 }
 
+/// A browser that works with its cache now, so it has to be quit before the cleanup.
+struct OpenBrowser: Hashable, Sendable {
+    let name: String
+    let sizeBytes: Int64
+}
+
 struct CleanCategory: Identifiable, Sendable {
     let id: String
     let title: String

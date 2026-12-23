@@ -10,8 +10,13 @@ final class CleanService: @unchecked Sendable {
     private static let maxSizingConcurrency = max(4, min(8, ProcessInfo.processInfo.activeProcessorCount))
 
     private let fm = FileManager.default
+    private let browserRestarter: BrowserRestarter
     private var home: String {
         Self.normalizePath(fm.homeDirectoryForCurrentUser.path)
+    }
+
+    init(browserRestarter: BrowserRestarter = .system) {
+        self.browserRestarter = browserRestarter
     }
 
     // MARK: - Public API
@@ -286,19 +291,28 @@ final class CleanService: @unchecked Sendable {
     /// Trash first would leave them there on Macs where the app cannot read `~/.Trash`.
     ///
     /// With `keepsUserData` data of removed apps goes to Trash in any case and stays there, like installers do.
+    ///
+    /// Browsers named in `quitting` are quit first and opened again as soon as their caches are gone. The caches of a browser
+    /// that is still open stay, and its name is returned.
     func executeClean(
         categories: [CleanCategory],
         moveToTrash: Bool,
         keepsUserData: Bool = false,
+        quitting browsersToQuit: Set<String> = [],
         onProgress: @escaping @Sendable (String, Double) -> Void,
         passwordProvider: (@Sendable (Int) async -> String?)? = nil
-    ) async -> (freedBytes: Int64, removedCount: Int) {
+    ) async -> (freedBytes: Int64, removedCount: Int, removedPaths: Set<String>, openBrowsers: [String]) {
         _ = passwordProvider
 
         let homePath = self.home
+        let guardEngine = SafeDeleteGuard(home: homePath)
+        if !browsersToQuit.isEmpty {
+            onProgress("Quitting \(browsersToQuit.sorted().joined(separator: ", "))...", 0)
+        }
+        let closedBrowsers = await quitBrowsers(browsersToQuit, among: guardEngine.browsers)
         let snapshot = await RunningAppSnapshot.capture()
         let foldersInUse = await Self.foldersInUse(home: homePath)
-        let guardEngine = SafeDeleteGuard(home: homePath)
+        let openBrowsers = Self.openBrowsers(in: categories, among: guardEngine.browsers, snapshot: snapshot)
         let emptiesTrash = categories.first(where: { $0.id == "trash" })?.allSelected == true
         let keepsInTrash = moveToTrash && !emptiesTrash
 
@@ -375,17 +389,21 @@ final class CleanService: @unchecked Sendable {
         var totalFreed: Int64 = 0
         var totalRemoved = 0
         var keptTrashPaths = Set<String>()
+        var removedPaths = Set<String>()
 
-        // 1. Non-Trash user-writable path removals run first.
-        if !nonTrashUserItems.isEmpty {
+        // 1. Non-Trash user-writable path removals run first, starting with the browsers that wait to be opened again.
+        let browserItems = nonTrashUserItems.filter { entry in closedBrowsers.contains { $0.spec.owns(entry.item.path) } }
+        let otherItems = nonTrashUserItems.filter { entry in !closedBrowsers.contains { $0.spec.owns(entry.item.path) } }
+        for (batch, isLast) in [(browserItems, false), (otherItems, true)] {
+            let workDone = completedWork
             let userResult = await Task.detached(priority: .userInitiated) {
                 var freed: Int64 = 0
-                var removed = 0
+                var removed: [String] = []
                 var trashed: [String] = []
-                for (index, entry) in nonTrashUserItems.enumerated() {
+                for (index, entry) in batch.enumerated() {
                     let item = entry.item
                     let norm = Self.normalizePath(item.path)
-                    let progress = Double(index) / Double(totalWork)
+                    let progress = Double(workDone + index) / Double(totalWork)
                     onProgress(item.name, progress)
 
                     guard Self.lstatExists(norm) else { continue }
@@ -405,7 +423,7 @@ final class CleanService: @unchecked Sendable {
                     let outcome = ShellRunner.removeItemReturningTrashedPath(atPath: norm, moveToTrash: shouldTrash)
                     if !Self.lstatExists(norm) {
                         freed += item.sizeBytes
-                        removed += 1
+                        removed.append(item.path)
                         if entry.staysInTrash, let trashedPath = outcome.trashedPath {
                             trashed.append(trashedPath)
                         }
@@ -415,9 +433,11 @@ final class CleanService: @unchecked Sendable {
             }.value
 
             totalFreed += userResult.0
-            totalRemoved += userResult.1
+            totalRemoved += userResult.1.count
+            removedPaths.formUnion(userResult.1)
             keptTrashPaths.formUnion(userResult.2.map { Self.normalizePath($0).lowercased() })
-            completedWork += nonTrashUserItems.count
+            completedWork += batch.count
+            if !isLast { closedBrowsers.forEach(reopen) }
         }
 
         // 2. Single batched administrator elevation prompt for all selected non-Trash system paths.
@@ -516,7 +536,69 @@ final class CleanService: @unchecked Sendable {
         }
 
         onProgress("Cleanup complete", 1.0)
-        return (totalFreed, totalRemoved)
+        return (totalFreed, totalRemoved, removedPaths, openBrowsers.map(\.name))
+    }
+
+    // MARK: - Open Browsers
+
+    /// Browsers that work with the checked caches now.
+    func openBrowsers(in categories: [CleanCategory]) async -> [OpenBrowser] {
+        let snapshot = await RunningAppSnapshot.capture()
+        return Self.openBrowsers(in: categories, among: SafeDeleteGuard(home: home).browsers, snapshot: snapshot)
+    }
+
+    private static func openBrowsers(in categories: [CleanCategory], among browsers: [BrowserSpec], snapshot: RunningAppSnapshot) -> [OpenBrowser] {
+        let items = categories.flatMap(\.items).filter(\.isSelected)
+        return browsers.compactMap { browser in
+            let caches = items.filter { browser.owns($0.path) }
+            guard !caches.isEmpty, isOpen(browser, snapshot: snapshot) else { return nil }
+            return OpenBrowser(name: browser.name, sizeBytes: caches.reduce(0) { $0 + $1.sizeBytes })
+        }
+    }
+
+    private struct ClosedBrowser: Sendable {
+        let spec: BrowserSpec
+        let apps: Set<URL>
+        /// Firefox profiles that were open.
+        let profiles: [String]
+    }
+
+    private func quitBrowsers(_ names: Set<String>, among browsers: [BrowserSpec]) async -> [ClosedBrowser] {
+        let restarter = browserRestarter
+        return await withTaskGroup(of: ClosedBrowser.self) { group in
+            for browser in browsers where names.contains(browser.name) {
+                let locks = browser.supportRoots.flatMap { browser.isFirefoxFamily ? Self.firefoxLocks(in: $0) : Self.chromiumLocks(in: $0) }
+                group.addTask {
+                    let apps = await restarter.quit(Set(locks.map(\.process)), browser.bundleIDs)
+                    return ClosedBrowser(spec: browser, apps: apps, profiles: locks.map(\.folder))
+                }
+            }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+    }
+
+    /// Opens a browser with the tabs that it had. Each engine has its own way to ask for that once, whatever its settings say.
+    private func reopen(_ browser: ClosedBrowser) {
+        guard !browser.apps.isEmpty else { return }
+        let arguments: [String]
+        if browser.spec.isFirefoxFamily {
+            browser.profiles.forEach(Self.restoreFirefoxTabsOnce)
+            arguments = []
+        } else if browser.spec.supportRoots.isEmpty {
+            arguments = ["-AlwaysRestoreSessionAtLaunch", "YES"]
+        } else {
+            arguments = ["--restore-last-session"]
+        }
+        browser.apps.forEach { browserRestarter.open($0, arguments) }
+    }
+
+    /// Firefox sets the same preference before it restarts by itself, for example after an update, and clears it at the start.
+    private static func restoreFirefoxTabsOnce(profile: String) {
+        let fd = open("\(profile)/prefs.js", O_WRONLY | O_APPEND | O_NOFOLLOW)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let line = "\nuser_pref(\"browser.sessionstore.resume_session_once\", true);\n"
+        _ = write(fd, line, line.utf8.count)
     }
 
     /// Containers work with folders of this Mac too, and Docker tells about them at its socket. `curl` of macOS asks, because
@@ -1315,6 +1397,7 @@ final class CleanService: @unchecked Sendable {
         let userWhitelistPatterns: [String]
         let userWhitelistLoadFailed: Bool
         let nonOverridablePatterns: [String]
+        let browsers: [BrowserSpec]
 
         // Layer 4 exact roots (case-folded for APFS safety).
         private let credentialAndPIMRoots: [String]
@@ -1418,6 +1501,8 @@ final class CleanService: @unchecked Sendable {
 
         init(home: String) {
             self.home = home
+            let listed = CleanService.browserSpecs(home: home)
+            self.browsers = listed + CleanService.unlistedBrowserSpecs(home: home, listed: listed)
             let lowerHome = home.lowercased()
             self.lowerHome = lowerHome
             self.mobileDocumentsRoot = "\(home)/Library/Mobile Documents"
@@ -1898,7 +1983,7 @@ final class CleanService: @unchecked Sendable {
 
             // Layer 5: Running-app & lock guard (checks both path owner and leaf identifier).
             if checkRunningOwner {
-                if CleanService.isPathOwnerRunning(path: path, home: home, snapshot: snapshot) {
+                if CleanService.isPathOwnerRunning(path: path, home: home, browsers: browsers, snapshot: snapshot) {
                     return false
                 }
             }
@@ -2126,9 +2211,9 @@ final class CleanService: @unchecked Sendable {
         return items.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 
-    // MARK: - Category 2: Browser Caches (15 Browsers + Incomplete Downloads)
+    // MARK: - Category 2: Browser Caches (15 Browsers, Everything Built Like Chromium or Firefox + Incomplete Downloads)
 
-    private struct BrowserSpec {
+    private struct BrowserSpec: Sendable {
         let name: String
         let bundleIDs: [String]
         let processNames: [String]
@@ -2136,6 +2221,14 @@ final class CleanService: @unchecked Sendable {
         let supportRoots: [String]
         let isFirefoxFamily: Bool
         let claimCacheParents: [String]
+
+        func owns(_ path: String) -> Bool {
+            let lowerPath = path.lowercased()
+            return (cacheRoots + supportRoots).contains { root in
+                let lowerRoot = root.lowercased()
+                return lowerPath == lowerRoot || lowerPath.hasPrefix(lowerRoot + "/")
+            }
+        }
     }
 
     private struct NamedAppSpec {
@@ -2155,7 +2248,10 @@ final class CleanService: @unchecked Sendable {
                 name: "Safari",
                 bundleIDs: ["com.apple.Safari"],
                 processNames: ["Safari"],
-                cacheRoots: ["\(caches)/com.apple.Safari"],
+                cacheRoots: [
+                    "\(caches)/com.apple.Safari",
+                    "\(home)/Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari"
+                ],
                 supportRoots: [],
                 isFirefoxFamily: false,
                 claimCacheParents: ["\(caches)/com.apple.Safari"]
@@ -2236,10 +2332,10 @@ final class CleanService: @unchecked Sendable {
                 name: "Vivaldi",
                 bundleIDs: ["com.vivaldi.Vivaldi"],
                 processNames: ["Vivaldi"],
-                cacheRoots: ["\(caches)/com.vivaldi.Vivaldi"],
+                cacheRoots: ["\(caches)/com.vivaldi.Vivaldi", "\(caches)/Vivaldi"],
                 supportRoots: ["\(support)/Vivaldi"],
                 isFirefoxFamily: false,
-                claimCacheParents: ["\(caches)/com.vivaldi.Vivaldi"]
+                claimCacheParents: ["\(caches)/com.vivaldi.Vivaldi", "\(caches)/Vivaldi"]
             ),
             BrowserSpec(
                 name: "Opera",
@@ -2289,6 +2385,53 @@ final class CleanService: @unchecked Sendable {
         ]
     }
 
+    /// Betas, forks and new browsers. Their folders are laid out like those of Chromium or Firefox, and both engines keep the
+    /// cache of "Application Support/X" in "Caches/X".
+    private static func unlistedBrowserSpecs(home: String, listed: [BrowserSpec]) -> [BrowserSpec] {
+        let support = "\(home)/Library/Application Support"
+        let listedRoots = Set(listed.flatMap(\.supportRoots).map { $0.lowercased() })
+        var specs: [BrowserSpec] = []
+        var folders = [(path: support, depth: 1)]
+        while let folder = folders.popLast() {
+            for entry in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !entry.hasPrefix(".") {
+                let path = "\(folder.path)/\(entry)"
+                guard !listedRoots.contains(path.lowercased()), isDirectoryNoFollow(path) else { continue }
+                let isFirefox = lstatExists("\(path)/profiles.ini") && isDirectoryNoFollow("\(path)/Profiles")
+                let isChromium = lstatExists("\(path)/Local State")
+                    && ["Default", "Profile 1"].contains { lstatExists("\(path)/\($0)/Preferences") }
+                guard isFirefox || isChromium else {
+                    if folder.depth < 3 { folders.append((path, folder.depth + 1)) }
+                    continue
+                }
+                let cache = "\(home)/Library/Caches\(path.dropFirst(support.count))"
+                specs.append(BrowserSpec(
+                    name: browserName(folder: path.dropFirst(support.count)),
+                    bundleIDs: [],
+                    processNames: [],
+                    cacheRoots: [cache],
+                    supportRoots: [path],
+                    isFirefoxFamily: isFirefox,
+                    claimCacheParents: [cache]
+                ))
+            }
+        }
+        return specs
+    }
+
+    /// "Google/Chrome Beta" is Chrome Beta, "com.operasoftware.OperaGX" is OperaGX.
+    private static func browserName(folder: Substring) -> String {
+        let parts = folder.split(separator: "/").map(String.init)
+        let name = parts.last { !["User Data", "browser-data", "host"].contains($0) } ?? ""
+        let words = name.split(separator: ".")
+        return words.count > 2 ? String(words[words.count - 1]) : name
+    }
+
+    /// True while the browser works with its folders. A lock tells it for every browser, a name only for the listed ones.
+    private static func isOpen(_ spec: BrowserSpec, snapshot: RunningAppSnapshot) -> Bool {
+        snapshot.isAnyRunning(bundleIDs: spec.bundleIDs, names: spec.processNames)
+            || spec.supportRoots.contains { spec.isFirefoxFamily ? hasFirefoxParentLock(in: $0) : hasLiveChromiumSingletonLock(at: $0) }
+    }
+
     private static func namedAppSpecs(home: String) -> [NamedAppSpec] {
         let caches = "\(home)/Library/Caches"
         let support = "\(home)/Library/Application Support"
@@ -2310,25 +2453,13 @@ final class CleanService: @unchecked Sendable {
         ]
     }
 
-    private static func isPathOwnerRunning(path: String, home: String, snapshot: RunningAppSnapshot) -> Bool {
+    private static func isPathOwnerRunning(path: String, home: String, browsers: [BrowserSpec], snapshot: RunningAppSnapshot) -> Bool {
         let lowerPath = path.lowercased()
         let lowerHome = home.lowercased()
 
         // 1. Browser specs (bundleID, process name, Chromium SingletonLock / Firefox parentlock).
-        for spec in browserSpecs(home: home) {
-            let matchesBrowser = (spec.cacheRoots + spec.supportRoots).contains { root in
-                let lowerRoot = root.lowercased()
-                return lowerPath == lowerRoot || lowerPath.hasPrefix(lowerRoot + "/")
-            }
-            if matchesBrowser {
-                if snapshot.isAnyRunning(bundleIDs: spec.bundleIDs, names: spec.processNames) {
-                    return true
-                }
-                if spec.supportRoots.contains(where: { spec.isFirefoxFamily ? hasFirefoxParentLock(in: $0) : hasLiveChromiumSingletonLock(at: $0) }) {
-                    return true
-                }
-                return false
-            }
+        if let browser = browsers.first(where: { $0.owns(path) }) {
+            return isOpen(browser, snapshot: snapshot)
         }
 
         // 2. Named Electron/desktop app specs.
@@ -2465,7 +2596,6 @@ final class CleanService: @unchecked Sendable {
         snapshot: RunningAppSnapshot
     ) async -> (items: [CleanItem], claimedPrefixes: Set<String>) {
         let fm = FileManager.default
-        let specs = browserSpecs(home: home)
 
         let chromiumLeafNames = [
             "Code Cache",
@@ -2482,7 +2612,7 @@ final class CleanService: @unchecked Sendable {
         var claimed = Set<String>()
         var pending: [(name: String, path: String, detail: String)] = []
 
-        for spec in specs {
+        for spec in guardEngine.browsers {
             for p in spec.claimCacheParents {
                 claimed.insert(normalizePath(p))
             }
@@ -2490,13 +2620,8 @@ final class CleanService: @unchecked Sendable {
                 claimed.insert(normalizePath(sRoot))
             }
 
-            let isRunning = snapshot.isAnyRunning(bundleIDs: spec.bundleIDs, names: spec.processNames)
-            let hasLiveLock = spec.supportRoots.contains { root in
-                spec.isFirefoxFamily ? hasFirefoxParentLock(in: root) : hasLiveChromiumSingletonLock(at: root)
-            }
-            if isRunning || hasLiveLock {
-                continue
-            }
+            // An open browser is listed as well. The cleanup asks to quit it first and skips it while it is open.
+            let note = isOpen(spec, snapshot: snapshot) ? "open now · " : ""
 
             // 1. Direct browser cache roots in ~/Library/Caches/...
             for cRoot in spec.cacheRoots where lstatExists(cRoot) && !isSymlink(cRoot) {
@@ -2506,7 +2631,7 @@ final class CleanService: @unchecked Sendable {
                         guard guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else {
                             continue
                         }
-                        pending.append(("\(spec.name) · \(child)", full, ShellRunner.displayPath(full)))
+                        pending.append(("\(spec.name) · \(child)", full, note + ShellRunner.displayPath(full)))
                     }
                 }
             }
@@ -2523,7 +2648,7 @@ final class CleanService: @unchecked Sendable {
                               guardEngine.allowsPath(cache2, snapshot: snapshot, checkRunningOwner: false) else {
                             continue
                         }
-                        pending.append(("\(spec.name) Profile Cache", cache2, ShellRunner.displayPath(cache2)))
+                        pending.append(("\(spec.name) Profile Cache", cache2, note + ShellRunner.displayPath(cache2)))
                     }
                 } else {
                     // Top-level Chromium shader/crash leaves
@@ -2531,7 +2656,7 @@ final class CleanService: @unchecked Sendable {
                         let full = "\(sRoot)/\(leaf)"
                         if lstatExists(full),
                            guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) {
-                            pending.append(("\(spec.name) \(leaf)", full, ShellRunner.displayPath(full)))
+                            pending.append(("\(spec.name) \(leaf)", full, note + ShellRunner.displayPath(full)))
                         }
                     }
 
@@ -2545,7 +2670,7 @@ final class CleanService: @unchecked Sendable {
                             let full = "\(profileDir)/\(leaf)"
                             if lstatExists(full),
                                guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) {
-                                pending.append(("\(spec.name) (\(entry)) \(leaf)", full, ShellRunner.displayPath(full)))
+                                pending.append(("\(spec.name) (\(entry)) \(leaf)", full, note + ShellRunner.displayPath(full)))
                             }
                         }
 
@@ -2564,7 +2689,7 @@ final class CleanService: @unchecked Sendable {
                                       guardEngine.allowsPath(cachePath, snapshot: snapshot, checkRunningOwner: false) else {
                                     continue
                                 }
-                                pending.append(("\(spec.name) SW Cache", cachePath, ShellRunner.displayPath(cachePath)))
+                                pending.append(("\(spec.name) SW Cache", cachePath, note + ShellRunner.displayPath(cachePath)))
                             }
                         }
                     }
@@ -4571,51 +4696,44 @@ final class CleanService: @unchecked Sendable {
     }
 
     private static func hasLiveChromiumSingletonLock(at dir: String) -> Bool {
-        let lockPath = "\(dir)/SingletonLock"
-        var st = stat()
-        guard lstat(lockPath, &st) == 0 else { return false }
-        if (st.st_mode & S_IFMT) == S_IFLNK {
-            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-            let len = readlink(lockPath, &buf, buf.count - 1)
-            if len > 0 {
-                buf[len] = 0
-                let target = String(cString: buf)
-                if let dash = target.lastIndex(of: "-"),
-                   let pid = pid_t(target[target.index(after: dash)...]),
-                   pid > 0 {
-                    if kill(pid, 0) == 0 || errno == EPERM {
-                        return true
-                    }
-                    // Confirmed dead PID from a stale crash lock.
-                    return false
-                }
-            }
-        }
-        // Fail closed for unreadable or non-PID lock files.
-        return true
+        !chromiumLocks(in: dir).isEmpty
     }
 
     private static func hasFirefoxParentLock(in supportRoot: String) -> Bool {
+        !firefoxLocks(in: supportRoot).isEmpty
+    }
+
+    /// The process that holds a Chromium folder, 0 for a lock that cannot be read.
+    private static func chromiumLocks(in dir: String) -> [(folder: String, process: pid_t)] {
+        let lockPath = "\(dir)/SingletonLock"
+        guard lstatExists(lockPath) else { return [] }
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
+              let dash = target.lastIndex(of: "-"),
+              let pid = pid_t(target[target.index(after: dash)...]), pid > 0 else {
+            return [(dir, 0)]
+        }
+        // A dead process left the lock behind when it crashed.
+        return kill(pid, 0) == 0 || errno == EPERM ? [(dir, pid)] : []
+    }
+
+    /// Open Firefox profiles with the processes that hold them, 0 for a lock that cannot be read.
+    private static func firefoxLocks(in supportRoot: String) -> [(folder: String, process: pid_t)] {
         let profilesDir = "\(supportRoot)/Profiles"
         guard isDirectoryNoFollow(profilesDir),
               let profiles = try? FileManager.default.contentsOfDirectory(atPath: profilesDir) else {
-            return false
+            return []
         }
-        for profile in profiles {
-            for lockName in [".parentlock", "parent.lock"] {
-                let lockPath = "\(profilesDir)/\(profile)/\(lockName)"
-                if isAdvisoryFileLocked(atPath: lockPath) {
-                    return true
-                }
-            }
+        return profiles.compactMap { profile in
+            let folder = "\(profilesDir)/\(profile)"
+            return [".parentlock", "parent.lock"].lazy.compactMap { lockHolder(ofFile: "\(folder)/\($0)") }.first.map { (folder, $0) }
         }
-        return false
     }
 
-    private static func isAdvisoryFileLocked(atPath path: String) -> Bool {
+    /// The process that locked a file, 0 when that is not known, nil for a file without a lock.
+    private static func lockHolder(ofFile path: String) -> pid_t? {
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0 {
-            return errno != ENOENT
+            return errno == ENOENT ? nil : 0
         }
         defer { close(fd) }
         var fl = flock()
@@ -4624,9 +4742,9 @@ final class CleanService: @unchecked Sendable {
         fl.l_start = 0
         fl.l_len = 0
         if fcntl(fd, F_GETLK, &fl) != 0 {
-            return true
+            return 0
         }
-        return fl.l_type != Int16(F_UNLCK)
+        return fl.l_type == Int16(F_UNLCK) ? nil : max(fl.l_pid, 0)
     }
 
     private static func isChromiumProfileDirName(_ name: String) -> Bool {

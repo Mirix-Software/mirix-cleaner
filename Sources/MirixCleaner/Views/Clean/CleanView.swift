@@ -216,6 +216,13 @@ struct CleanView: View {
                     .handCursor()
                 }
 
+                if !state.browsersLeftOpen.isEmpty {
+                    let names = state.browsersLeftOpen.formatted(.list(type: .and))
+                    Text(state.browsersLeftOpen.count == 1 ? "\(names) is still open, its cache was left" : "\(names) are still open, their caches were left")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.58))
+                }
+
                 if !state.cleanCategories.isEmpty {
                     PrimaryPillButton(title: "Review remaining") {
                         state.cleanPhase = .reviewing
@@ -234,6 +241,9 @@ private struct CleanReviewView: View {
     @Bindable var state: AppState
     let needsFullDiskAccess: Bool
     @State private var confirmsUserData = false
+    @State private var openBrowsers: [OpenBrowser] = []
+    /// Browsers that the person agreed to quit.
+    @State private var quitting: Set<String> = []
     private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
 
     var body: some View {
@@ -313,28 +323,56 @@ private struct CleanReviewView: View {
                     height: 44,
                     isDisabled: state.selectedCleanItemsCount == 0
                 ) {
-                    if state.userDataDeletedForGood.isEmpty {
-                        Task { await state.runCleanSelected() }
-                    } else {
-                        confirmsUserData = true
+                    Task {
+                        openBrowsers = await state.openBrowsersToClean()
+                        if openBrowsers.isEmpty { cleanUp(quitting: []) }
                     }
                 }
             }
             .padding(.horizontal, 36)
             .padding(.vertical, 16)
             .background(Color.black.opacity(0.14))
+            .alert(browsersTitle, isPresented: Binding { !openBrowsers.isEmpty } set: { if !$0 { openBrowsers = [] } }, presenting: openBrowsers) { browsers in
+                Button("Cancel", role: .cancel) {}
+                Button("Quit and Clean") { cleanUp(quitting: Set(browsers.map(\.name))) }
+                Button("Skip") { cleanUp(quitting: []) }
+            } message: { browsers in
+                Text(browsersMessage(browsers))
+            }
         }
         .alert("Delete app data permanently?", isPresented: $confirmsUserData) {
             Button("Cancel", role: .cancel) {}
             Button("Keep in Trash") {
-                Task { await state.runCleanSelected(keepsUserData: true) }
+                Task { await state.runCleanSelected(keepsUserData: true, quitting: quitting) }
             }
             Button("Delete Permanently", role: .destructive) {
-                Task { await state.runCleanSelected() }
+                Task { await state.runCleanSelected(quitting: quitting) }
             }
         } message: {
             Text(userDataMessage)
         }
+    }
+
+    /// The next question opens after the previous one is gone.
+    private func cleanUp(quitting browsers: Set<String>) {
+        quitting = browsers
+        Task {
+            if state.userDataDeletedForGood.isEmpty {
+                await state.runCleanSelected(quitting: browsers)
+            } else {
+                confirmsUserData = true
+            }
+        }
+    }
+
+    private var browsersTitle: String {
+        "Quit \(openBrowsers.map(\.name).formatted(.list(type: .and))) to clean?"
+    }
+
+    private func browsersMessage(_ browsers: [OpenBrowser]) -> String {
+        let sizes = browsers.map { "\($0.name), about \(ByteFormatter.format($0.sizeBytes))" }.joined(separator: "\n")
+        let them = browsers.count == 1 ? "it" : "them"
+        return "\(sizes)\n\nMirix Cleaner quits \(them), cleans the cache and opens \(them) again. Private windows and unsent forms do not come back."
     }
 
     private var userDataMessage: String {

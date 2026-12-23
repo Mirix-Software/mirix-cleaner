@@ -130,6 +130,8 @@ final class AppState {
     // Clean module
     var cleanPhase: CleanPhase = .idle
     var cleanCategories: [CleanCategory] = []
+    /// Browsers whose caches the last cleanup left, because they were still open.
+    var browsersLeftOpen: [String] = []
     var isEmptyingTrash: Bool = false
     @ObservationIgnored private var trashEmptyOverride: (expiresAt: TimeInterval, previousSize: Int64?, size: Int64)? = nil
 
@@ -689,6 +691,11 @@ final class AppState {
         cleanCategories.userDataDeletedForGood(moveToTrash: moveCachesToTrash)
     }
 
+    /// Browsers that have to be quit before the checked caches can be cleaned.
+    func openBrowsersToClean() async -> [OpenBrowser] {
+        await cleanService.openBrowsers(in: cleanCategories)
+    }
+
     func startCleanScan() async {
         if case .scanning = cleanPhase { return }
         if case .cleaning = cleanPhase { return }
@@ -725,7 +732,7 @@ final class AppState {
         cleanCategories[idx].isExpanded.toggle()
     }
 
-    func runCleanSelected(keepsUserData: Bool = false) async {
+    func runCleanSelected(keepsUserData: Bool = false, quitting browsers: Set<String> = []) async {
         if case .cleaning = cleanPhase { return }
         if case .scanning = cleanPhase { return }
         guard !isEmptyingTrash else { return }
@@ -736,7 +743,8 @@ final class AppState {
         let result = await cleanService.executeClean(
             categories: cleanCategories,
             moveToTrash: moveCachesToTrash,
-            keepsUserData: keepsUserData
+            keepsUserData: keepsUserData,
+            quitting: browsers
         ) { [weak self] name, progress in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -746,11 +754,15 @@ final class AppState {
             }
         }
 
-        // Remove cleaned items from categories (lstat-based so symlinks are handled accurately)
-        let removedPaths = Set(selected.map(\.path))
+        // Remove cleaned items from categories (lstat-based so symlinks are handled accurately). A browser that is open again
+        // has a new cache at the same place.
+        let selectedPaths = Set(selected.map(\.path))
         for idx in cleanCategories.indices {
-            cleanCategories[idx].items.removeAll { removedPaths.contains($0.path) && !AppsService.pathExists($0.path) }
+            cleanCategories[idx].items.removeAll {
+                result.removedPaths.contains($0.path) || (selectedPaths.contains($0.path) && !AppsService.pathExists($0.path))
+            }
         }
+        browsersLeftOpen = result.openBrowsers
         cleanCategories.showInTrash(await cleanService.itemsInTrash())
         dropEmptyCleanCategories()
 

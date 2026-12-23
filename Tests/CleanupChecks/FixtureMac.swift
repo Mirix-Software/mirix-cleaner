@@ -75,6 +75,16 @@ final class FixtureMac {
         }
     }
 
+    /// A browser built on Chromium, `files` is the number of files in its cache.
+    func browser(_ folder: String, files: Int = 1) {
+        for name in ["Local State", "Default/Preferences", "Default/GPUCache/index"] {
+            file("~/Library/Application Support/\(folder)/\(name)", daysAgo: 0)
+        }
+        for number in 0..<files {
+            file("~/Library/Caches/\(folder)/Default/Cache/Cache_Data/f_\(number)", Data(count: 400_000 / files), daysAgo: 0)
+        }
+    }
+
     func bundle(_ path: String, id: String?, info: [String: Any] = [:], resources: [String: Data] = [:]) {
         var info = info
         info["CFBundleIdentifier"] = id

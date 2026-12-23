@@ -3,7 +3,7 @@ import ObjectiveC
 
 /// The whole way from a scan to removed files, in a home folder that exists only for the checks.
 enum CleanupChecks {
-    private static let home = FileManager.default.homeDirectoryForCurrentUser.path
+    static let home = FileManager.default.homeDirectoryForCurrentUser.path
 
     static func run() async {
         // Without this folder the service would clean the Mac that runs the checks.
@@ -22,6 +22,9 @@ enum CleanupChecks {
         await downloadsAreLeftAlone()
         await updatePackages()
         questionBeforeDeleting()
+        await browserCaches()
+        await openBrowsers()
+        await openFirefox()
     }
 
     // MARK: - Checks
@@ -239,7 +242,7 @@ enum CleanupChecks {
     // MARK: - Helpers
 
     /// Only rows from the temporary home, so nothing real can get into a cleanup.
-    private static func scan(_ mac: FixtureMac) async -> [CleanCategory] {
+    static func scan(_ mac: FixtureMac) async -> [CleanCategory] {
         await CleanService().scanAllCategories(staleDays: 30, now: mac.now) { _, _, _ in }.map { category in
             var category = category
             category.items.removeAll { $0.action != .removePath || !$0.path.hasPrefix(home + "/") }
@@ -256,10 +259,11 @@ enum CleanupChecks {
     }
 
     private static func clean(_ categories: [CleanCategory], keepsUserData: Bool = false) async -> (freedBytes: Int64, removedCount: Int) {
-        await CleanService().executeClean(categories: categories, moveToTrash: true, keepsUserData: keepsUserData) { _, _ in }
+        let result = await CleanService().executeClean(categories: categories, moveToTrash: true, keepsUserData: keepsUserData) { _, _ in }
+        return (result.freedBytes, result.removedCount)
     }
 
-    private static func exists(_ path: String) -> Bool {
+    static func exists(_ path: String) -> Bool {
         var info = stat()
         return lstat(path, &info) == 0
     }
