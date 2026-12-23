@@ -2556,6 +2556,9 @@ final class CleanService: @unchecked Sendable {
         if lowerPath.hasPrefix("\(lowerHome)/.cargo/registry/cache") || lowerPath.hasPrefix("\(lowerHome)/.rustup/downloads") {
             return snapshot.isAnyRunning(names: ["cargo", "rustup"])
         }
+        if lowerPath.hasPrefix("\(lowerHome)/.cargo/registry/src") || lowerPath.hasPrefix("\(lowerHome)/.cargo/git/") {
+            return snapshot.isAnyRunning(names: ["cargo", "rustup", "rustc", "rust-analyzer"])
+        }
         if lowerPath.hasPrefix("\(lowerHome)/library/developer/xcode/deriveddata")
             || lowerPath.hasPrefix("\(lowerHome)/library/caches/com.apple.dt.xcode")
             || lowerPath.hasPrefix("\(lowerHome)/library/developer/coresimulator/caches") {
@@ -2970,6 +2973,7 @@ final class CleanService: @unchecked Sendable {
         let xcodeBusy = snapshot.isAnyRunning(bundleIDs: ["com.apple.dt.Xcode"], names: ["Xcode", "xcodebuild", "Simulator"])
         let goBusy = snapshot.isAnyRunning(names: ["go", "gopls"])
         let cargoBusy = snapshot.isAnyRunning(names: ["cargo", "rustup"])
+        let rustSourcesBusy = snapshot.isAnyRunning(names: ["cargo", "rustup", "rustc", "rust-analyzer"])
         let dockerBusy = snapshot.isAnyRunning(bundleIDs: ["com.docker.docker"], names: ["docker", "com.docker.backend"])
         let nodeBusy = snapshot.isAnyRunning(names: ["npm", "pnpm", "yarn", "bun"])
 
@@ -3009,6 +3013,8 @@ final class CleanService: @unchecked Sendable {
         addTarget(name: "Go Build Cache", path: "\(caches)/go-build", guardBusy: goBusy)
         addTarget(name: "Go Module Cache", path: "\(home)/go/pkg/mod/cache", guardBusy: goBusy)
         addTarget(name: "Cargo Registry Cache", path: "\(home)/.cargo/registry/cache", guardBusy: cargoBusy)
+        addTarget(name: "Cargo Unpacked Sources", path: "\(home)/.cargo/registry/src", guardBusy: rustSourcesBusy)
+        addTarget(name: "Cargo Git Checkouts", path: "\(home)/.cargo/git/checkouts", guardBusy: rustSourcesBusy)
         addTarget(name: "Rustup Downloads", path: "\(home)/.rustup/downloads", guardBusy: cargoBusy)
 
         if !xcodeBusy, isDirectoryNoFollow("\(home)/Library/Developer/Xcode/DerivedData"),
@@ -3718,11 +3724,12 @@ final class CleanService: @unchecked Sendable {
         let sizes = await parallelSizes(paths: folders.map(\.path))
         return zip(folders, sizes).filter { $0.1 >= 10_000_000 }.map { folder, size in
             let days = DataAge.days(since: folder.lastActivity, now: scanner.now)
+            let isOnItsOwn = folder.repository == folder.path
             return CleanItem(
-                name: ((folder.path as NSString).deletingLastPathComponent as NSString).lastPathComponent,
+                name: ((isOnItsOwn ? folder.path : (folder.path as NSString).deletingLastPathComponent) as NSString).lastPathComponent,
                 path: folder.path,
                 sizeBytes: size,
-                detail: "project untouched \(days) days · \(ShellRunner.displayPath(folder.path))",
+                detail: "\(isOnItsOwn ? "build" : "project") untouched \(days) days · \(ShellRunner.displayPath(folder.path))",
                 requiresAdmin: needsAdminPrivilege(path: folder.path),
                 unchangedSince: scanner.now,
                 project: folder.repository,

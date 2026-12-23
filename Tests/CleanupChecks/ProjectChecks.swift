@@ -7,6 +7,37 @@ enum ProjectChecks {
         activity()
         usage()
         repositories()
+        cargo()
+    }
+
+    /// Cargo puts a tag into its build folder, so it is found under any name and away from the project.
+    private static func cargo() {
+        let mac = FixtureMac()
+        let signature = "Signature: 8a477f597d28d172789f06886806bc55\n"
+        func build(_ folder: String, tag: String = "# This file is a cache directory tag created by cargo.\n", daysAgo: Double = 60) {
+            mac.file("\(folder)/CACHEDIR.TAG", text: signature + tag, daysAgo: daysAgo)
+            mac.file("\(folder)/release/app", daysAgo: daysAgo)
+            for name in ["", "/release"] { mac.change(folder + name, daysAgo: daysAgo) }
+        }
+        build("~/builds/shared")
+        mac.file("~/builds/notes.txt", daysAgo: 1)
+        for folder in ["~/rust-builds", "~/.cargo-target", "~/.cache/target", "~/.cargo/build"] { build(folder) }
+        build("~/builds/fresh", daysAgo: 3)
+        // Next to its project it is as old as the project.
+        build("~/code/quiet/target-mac")
+        mac.file("~/code/quiet/Cargo.toml", daysAgo: 60)
+        build("~/code/busy/target-mac")
+        mac.file("~/code/busy/Cargo.toml", daysAgo: 1)
+        // People and other programs mark folders too.
+        build("~/disks", tag: "")
+        build("~/tests", tag: "# This file is a cache directory tag created by pytest.\n")
+        build("~/builds/vms", tag: "")
+        mac.file("~/fake/CACHEDIR.TAG", text: "created by cargo")
+        // Keys of a Solana program are next to the binary.
+        build("~/builds/solana")
+        mac.file("~/builds/solana/deploy/app-keypair.json", daysAgo: 60)
+        let found = mac.builds()
+        check("project: builds with the tag of Cargo", found == [".cache/target", ".cargo-target", ".cargo/build", "builds/shared", "code/quiet/target-mac", "rust-builds"], "\(found)")
     }
 
     private static func everyKindOfProject() {
