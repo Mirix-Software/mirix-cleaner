@@ -878,7 +878,6 @@ final class CleanService: @unchecked Sendable {
                 ("Codex", "Codex App Cache", "\(userCaches)/Codex", true),
                 ("Codex", "Codex App Logs", "\(userLogs)/com.openai.codex", true),
                 ("Codex", "Codex Runtimes Cache", "\(homePath)/.cache/codex-runtimes", false),
-                ("Gemini CLI", "Gemini CLI Temp", "\(homePath)/.gemini/tmp", true),
                 ("Gemini CLI", "Gemini CLI Logs", "\(homePath)/.gemini/logs", true),
                 ("OpenCode", "OpenCode Logs", "\(homePath)/.local/share/opencode/log", true),
                 ("OpenCode", "OpenCode Cache", "\(homePath)/.cache/opencode", true),
@@ -887,7 +886,6 @@ final class CleanService: @unchecked Sendable {
                 ("Continue", "Continue Index", "\(homePath)/.continue/index", false),
                 ("Goose", "Goose Logs", "\(homePath)/.local/share/goose/logs", true),
                 ("Amp", "Amp Cache", "\(homePath)/.cache/amp", true),
-                ("Qwen Code", "Qwen Temp", "\(homePath)/.qwen/tmp", true),
                 ("Kimi Code", "Kimi Temp", "\(homePath)/.kimi/tmp", true),
                 ("Factory Droid", "Factory Logs", "\(homePath)/.factory/logs", true),
                 ("GitHub Copilot CLI", "Copilot CLI Logs", "\(homePath)/.copilot/logs", true),
@@ -913,6 +911,10 @@ final class CleanService: @unchecked Sendable {
                 ("Xcode / Clang", "Clang Module Cache", "\(homePath)/Library/Developer/Xcode/DerivedData/ModuleCache.noindex", true)
             ]
             aiCacheTargets.append(contentsOf: cliAndHeavyTargets)
+            // Gemini CLI calls the folder of a project temporary, but its chats, memory, plans and checkpoints are there too.
+            for project in (try? fm.contentsOfDirectory(atPath: "\(homePath)/.gemini/tmp")) ?? [] where !project.hasPrefix(".") {
+                aiCacheTargets.append(("Gemini CLI", "Gemini CLI Logs · \(project)", "\(homePath)/.gemini/tmp/\(project)/logs", true))
+            }
 
             var seenCachePaths = Set<String>()
             for target in aiCacheTargets where Self.lstatExists(target.path) && !Self.isSymlink(target.path) {
@@ -1607,7 +1609,6 @@ final class CleanService: @unchecked Sendable {
             ]
 
             self.explicitAICacheSubpaths = [
-                "\(lowerHome)/.gemini/tmp",
                 "\(lowerHome)/.gemini/logs",
                 "\(lowerHome)/.gemini/antigravity/cache",
                 "\(lowerHome)/.gemini/antigravity/log",
@@ -1887,7 +1888,10 @@ final class CleanService: @unchecked Sendable {
                         let tailParts = tail.split(separator: "/")
                         return tailParts.count == 2 && tailParts[0] != "memory"
                     }()
-                    if !isAllowedCache && !isAllowedSessionOrWorktree && !isAllowedClaudeTranscript {
+                    let isAllowedGeminiPath = ["chats/session-*", "logs"].contains {
+                        fnmatch("\(lowerHome)/.gemini/tmp/*/\($0)", lowerPath, FNM_PATHNAME) == 0
+                    }
+                    if !isAllowedCache && !isAllowedSessionOrWorktree && !isAllowedClaudeTranscript && !isAllowedGeminiPath {
                         return false
                     }
                 }
