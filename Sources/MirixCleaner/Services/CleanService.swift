@@ -4650,24 +4650,15 @@ final class CleanService: @unchecked Sendable {
 
     private static func containsLiveSocketOrActiveSQLite(atPath root: String, maxDepth: Int) -> Bool {
         var stack: [(path: String, depth: Int)] = [(root, 0)]
-        let maxEntriesPerDir = 512
 
         while let current = stack.popLast() {
             guard let dir = opendir(current.path) else { continue }
             defer { closedir(dir) }
 
-            var seen = 0
-            var namesInDir = Set<String>()
             var sidecarBases: [String] = []
             var subdirs: [String] = []
 
             while let entryPtr = readdir(dir) {
-                seen += 1
-                if seen > maxEntriesPerDir {
-                    // Fail closed when a directory exceeds the entry cap.
-                    return true
-                }
-
                 let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr -> String in
                     ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
                         String(cString: $0)
@@ -4699,18 +4690,14 @@ final class CleanService: @unchecked Sendable {
                     subdirs.append(child)
                 }
 
-                if lowerName.hasSuffix("-wal") {
-                    sidecarBases.append(String(lowerName.dropLast(4)))
-                } else if lowerName.hasSuffix("-shm") {
-                    sidecarBases.append(String(lowerName.dropLast(4)))
+                if lowerName.hasSuffix("-wal") || lowerName.hasSuffix("-shm") {
+                    sidecarBases.append(String(name.dropLast(4)))
                 } else if lowerName.hasSuffix("-journal") {
-                    sidecarBases.append(String(lowerName.dropLast(8)))
-                } else {
-                    namesInDir.insert(lowerName)
+                    sidecarBases.append(String(name.dropLast(8)))
                 }
             }
 
-            for base in sidecarBases where namesInDir.contains(base) {
+            for base in sidecarBases where lstatExists("\(current.path)/\(base)") {
                 return true
             }
             for sub in subdirs {
