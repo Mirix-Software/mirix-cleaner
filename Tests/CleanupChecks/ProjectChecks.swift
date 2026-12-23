@@ -21,7 +21,23 @@ enum ProjectChecks {
         }
         build("~/builds/shared")
         mac.file("~/builds/notes.txt", daysAgo: 1)
-        for folder in ["~/rust-builds", "~/.cargo-target", "~/.cache/target", "~/.cargo/build"] { build(folder) }
+        for folder in ["~/rust-builds", "~/.cargo-target", "~/.cache/target", "~/.cargo/build", "~/.agent/tmp/501/task/scratch/target"] { build(folder) }
+        // Agents keep a worktree in a hidden folder of the project.
+        mac.file("~/code/site/.git/HEAD")
+        build("~/code/site/.claude/worktrees/fix/target")
+        // Plug-ins run from their build folder, also when the settings around them are a repository.
+        mac.file("~/.tmux/.git/HEAD")
+        for plugin in ["~/.tmux/plugins/thumbs", "~/.local/share/nvim/lazy/blink"] {
+            mac.file("\(plugin)/.git/HEAD")
+            mac.file("\(plugin)/Cargo.toml")
+            build("\(plugin)/target")
+        }
+        mac.file("~/.agent/worktrees/shop/.git", text: "gitdir: \(mac.path("~/code/shop/.git/worktrees/shop"))\n")
+        build("~/.agent/worktrees/shop/plugins/pay/target")
+        // The downloads of Cargo have its tag, Trash has a row of its own.
+        mac.file("~/.cargo/registry/CACHEDIR.TAG", text: signature + "# This file is a cache directory tag created by cargo.\n")
+        mac.file("~/.cargo/registry/src/crate/lib.rs")
+        build("~/.Trash/old/target")
         build("~/builds/fresh", daysAgo: 3)
         // Next to its project it is as old as the project.
         build("~/code/quiet/target-mac")
@@ -33,11 +49,25 @@ enum ProjectChecks {
         build("~/tests", tag: "# This file is a cache directory tag created by pytest.\n")
         build("~/builds/vms", tag: "")
         mac.file("~/fake/CACHEDIR.TAG", text: "created by cargo")
+        mac.file("~/fake/release/app")
         // Keys of a Solana program are next to the binary.
         build("~/builds/solana")
         mac.file("~/builds/solana/deploy/app-keypair.json", daysAgo: 60)
         let found = mac.builds()
-        check("project: builds with the tag of Cargo", found == [".cache/target", ".cargo-target", ".cargo/build", "builds/shared", "code/quiet/target-mac", "rust-builds"], "\(found)")
+        check("project: builds with the tag of Cargo", found == [
+            ".agent/tmp/501/task/scratch/target", ".agent/worktrees/shop/plugins/pay/target", ".cache/target", ".cargo-target", ".cargo/build",
+            "builds/shared", "code/quiet/target-mac", "code/site/.claude/worktrees/fix/target", "rust-builds"
+        ], "\(found)")
+
+        // A package manager can fill a hidden folder with more folders than all projects have.
+        let cache = FixtureMac()
+        project(cache, "~/code/team/app")
+        project(cache, "~/code/team/app/.cache/tool")
+        for number in 0..<60 {
+            cache.file("~/.npm/\(number)/a")
+            cache.file("~/code/.store\(number)/a")
+        }
+        check("project: a large cache does not end the search", cache.builds(maxFolders: 20) == ["code/team/app/node_modules"], "\(cache.builds(maxFolders: 20))")
     }
 
     private static func everyKindOfProject() {

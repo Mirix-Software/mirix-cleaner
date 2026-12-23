@@ -353,10 +353,10 @@ final class CleanService: @unchecked Sendable {
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,
-                        allowExplicitAICleanupSubpaths: false,
+                        allowExplicitAICleanupSubpaths: item.project != nil,
                         allowLocalICloudInstaller: isICloudInstaller,
                         allowUnusedData: item.unchangedSince != nil,
-                        checkRunningOwner: !isInstallerCategory,
+                        checkRunningOwner: !isInstallerCategory && item.project == nil,
                         checkLiveFiles: !isInstallerCategory
                     ) else {
                         continue
@@ -410,10 +410,10 @@ final class CleanService: @unchecked Sendable {
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,
-                        allowExplicitAICleanupSubpaths: false,
+                        allowExplicitAICleanupSubpaths: item.project != nil,
                         allowLocalICloudInstaller: entry.isICloudInstaller,
                         allowUnusedData: item.unchangedSince != nil,
-                        checkRunningOwner: !entry.isInstaller,
+                        checkRunningOwner: !entry.isInstaller && item.project == nil,
                         checkLiveFiles: !entry.isInstaller
                     ) else {
                         continue
@@ -3569,8 +3569,9 @@ final class CleanService: @unchecked Sendable {
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
     ) async -> [CleanItem] {
+        // Agents build projects in their own worktrees, the rest of their folders stays protected.
         let folders = scanner.buildFolders(in: home).filter {
-            guardEngine.allowsPath($0.path, snapshot: snapshot, allowUnusedData: true, checkRunningOwner: false)
+            guardEngine.allowsPath($0.path, snapshot: snapshot, allowExplicitAICleanupSubpaths: true, allowUnusedData: true, checkRunningOwner: false)
         }
         let sizes = await parallelSizes(paths: folders.map(\.path))
         return zip(folders, sizes).filter { $0.1 >= 10_000_000 }.map { folder, size in
