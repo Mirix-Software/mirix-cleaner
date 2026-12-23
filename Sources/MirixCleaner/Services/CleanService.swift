@@ -10,8 +10,13 @@ final class CleanService: @unchecked Sendable {
     private static let maxSizingConcurrency = max(4, min(8, ProcessInfo.processInfo.activeProcessorCount))
 
     private let fm = FileManager.default
+    private let browserRestarter: BrowserRestarter
     private var home: String {
         Self.normalizePath(fm.homeDirectoryForCurrentUser.path)
+    }
+
+    init(browserRestarter: BrowserRestarter = .system) {
+        self.browserRestarter = browserRestarter
     }
 
     // MARK: - Public API
@@ -286,19 +291,28 @@ final class CleanService: @unchecked Sendable {
     /// Trash first would leave them there on Macs where the app cannot read `~/.Trash`.
     ///
     /// With `keepsUserData` data of removed apps goes to Trash in any case and stays there, like installers do.
+    ///
+    /// Browsers named in `quitting` are quit first and opened again as soon as their caches are gone. The caches of a browser
+    /// that is still open stay, and its name is returned.
     func executeClean(
         categories: [CleanCategory],
         moveToTrash: Bool,
         keepsUserData: Bool = false,
+        quitting browsersToQuit: Set<String> = [],
         onProgress: @escaping @Sendable (String, Double) -> Void,
         passwordProvider: (@Sendable (Int) async -> String?)? = nil
-    ) async -> (freedBytes: Int64, removedCount: Int) {
+    ) async -> (freedBytes: Int64, removedCount: Int, removedPaths: Set<String>, openBrowsers: [String]) {
         _ = passwordProvider
 
         let homePath = self.home
+        let guardEngine = SafeDeleteGuard(home: homePath)
+        if !browsersToQuit.isEmpty {
+            onProgress("Quitting \(browsersToQuit.sorted().joined(separator: ", "))...", 0)
+        }
+        let closedBrowsers = await quitBrowsers(browsersToQuit, among: guardEngine.browsers)
         let snapshot = await RunningAppSnapshot.capture()
         let foldersInUse = await Self.foldersInUse(home: homePath)
-        let guardEngine = SafeDeleteGuard(home: homePath)
+        let openBrowsers = Self.openBrowsers(in: categories, among: guardEngine.browsers, snapshot: snapshot)
         let emptiesTrash = categories.first(where: { $0.id == "trash" })?.allSelected == true
         let keepsInTrash = moveToTrash && !emptiesTrash
 
@@ -375,17 +389,21 @@ final class CleanService: @unchecked Sendable {
         var totalFreed: Int64 = 0
         var totalRemoved = 0
         var keptTrashPaths = Set<String>()
+        var removedPaths = Set<String>()
 
-        // 1. Non-Trash user-writable path removals run first.
-        if !nonTrashUserItems.isEmpty {
+        // 1. Non-Trash user-writable path removals run first, starting with the browsers that wait to be opened again.
+        let browserItems = nonTrashUserItems.filter { entry in closedBrowsers.contains { $0.spec.owns(entry.item.path) } }
+        let otherItems = nonTrashUserItems.filter { entry in !closedBrowsers.contains { $0.spec.owns(entry.item.path) } }
+        for (batch, isLast) in [(browserItems, false), (otherItems, true)] {
+            let workDone = completedWork
             let userResult = await Task.detached(priority: .userInitiated) {
                 var freed: Int64 = 0
-                var removed = 0
+                var removed: [String] = []
                 var trashed: [String] = []
-                for (index, entry) in nonTrashUserItems.enumerated() {
+                for (index, entry) in batch.enumerated() {
                     let item = entry.item
                     let norm = Self.normalizePath(item.path)
-                    let progress = Double(index) / Double(totalWork)
+                    let progress = Double(workDone + index) / Double(totalWork)
                     onProgress(item.name, progress)
 
                     guard Self.lstatExists(norm) else { continue }
@@ -405,7 +423,7 @@ final class CleanService: @unchecked Sendable {
                     let outcome = ShellRunner.removeItemReturningTrashedPath(atPath: norm, moveToTrash: shouldTrash)
                     if !Self.lstatExists(norm) {
                         freed += item.sizeBytes
-                        removed += 1
+                        removed.append(item.path)
                         if entry.staysInTrash, let trashedPath = outcome.trashedPath {
                             trashed.append(trashedPath)
                         }
@@ -415,9 +433,11 @@ final class CleanService: @unchecked Sendable {
             }.value
 
             totalFreed += userResult.0
-            totalRemoved += userResult.1
+            totalRemoved += userResult.1.count
+            removedPaths.formUnion(userResult.1)
             keptTrashPaths.formUnion(userResult.2.map { Self.normalizePath($0).lowercased() })
-            completedWork += nonTrashUserItems.count
+            completedWork += batch.count
+            if !isLast { closedBrowsers.forEach(reopen) }
         }
 
         // 2. Single batched administrator elevation prompt for all selected non-Trash system paths.
@@ -516,7 +536,69 @@ final class CleanService: @unchecked Sendable {
         }
 
         onProgress("Cleanup complete", 1.0)
-        return (totalFreed, totalRemoved)
+        return (totalFreed, totalRemoved, removedPaths, openBrowsers.map(\.name))
+    }
+
+    // MARK: - Open Browsers
+
+    /// Browsers that work with the checked caches now.
+    func openBrowsers(in categories: [CleanCategory]) async -> [OpenBrowser] {
+        let snapshot = await RunningAppSnapshot.capture()
+        return Self.openBrowsers(in: categories, among: SafeDeleteGuard(home: home).browsers, snapshot: snapshot)
+    }
+
+    private static func openBrowsers(in categories: [CleanCategory], among browsers: [BrowserSpec], snapshot: RunningAppSnapshot) -> [OpenBrowser] {
+        let items = categories.flatMap(\.items).filter(\.isSelected)
+        return browsers.compactMap { browser in
+            let caches = items.filter { browser.owns($0.path) }
+            guard !caches.isEmpty, isOpen(browser, snapshot: snapshot) else { return nil }
+            return OpenBrowser(name: browser.name, sizeBytes: caches.reduce(0) { $0 + $1.sizeBytes })
+        }
+    }
+
+    private struct ClosedBrowser: Sendable {
+        let spec: BrowserSpec
+        let apps: Set<URL>
+        /// Firefox profiles that were open.
+        let profiles: [String]
+    }
+
+    private func quitBrowsers(_ names: Set<String>, among browsers: [BrowserSpec]) async -> [ClosedBrowser] {
+        let restarter = browserRestarter
+        return await withTaskGroup(of: ClosedBrowser.self) { group in
+            for browser in browsers where names.contains(browser.name) {
+                let locks = browser.supportRoots.flatMap { browser.isFirefoxFamily ? Self.firefoxLocks(in: $0) : Self.chromiumLocks(in: $0) }
+                group.addTask {
+                    let apps = await restarter.quit(Set(locks.map(\.process)), browser.bundleIDs)
+                    return ClosedBrowser(spec: browser, apps: apps, profiles: locks.map(\.folder))
+                }
+            }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+    }
+
+    /// Opens a browser with the tabs that it had. Each engine has its own way to ask for that once, whatever its settings say.
+    private func reopen(_ browser: ClosedBrowser) {
+        guard !browser.apps.isEmpty else { return }
+        let arguments: [String]
+        if browser.spec.isFirefoxFamily {
+            browser.profiles.forEach(Self.restoreFirefoxTabsOnce)
+            arguments = []
+        } else if browser.spec.supportRoots.isEmpty {
+            arguments = ["-AlwaysRestoreSessionAtLaunch", "YES"]
+        } else {
+            arguments = ["--restore-last-session"]
+        }
+        browser.apps.forEach { browserRestarter.open($0, arguments) }
+    }
+
+    /// Firefox sets the same preference before it restarts by itself, for example after an update, and clears it at the start.
+    private static func restoreFirefoxTabsOnce(profile: String) {
+        let fd = open("\(profile)/prefs.js", O_WRONLY | O_APPEND | O_NOFOLLOW)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let line = "\nuser_pref(\"browser.sessionstore.resume_session_once\", true);\n"
+        _ = write(fd, line, line.utf8.count)
     }
 
     /// Containers work with folders of this Mac too, and Docker tells about them at its socket. `curl` of macOS asks, because
@@ -796,7 +878,6 @@ final class CleanService: @unchecked Sendable {
                 ("Codex", "Codex App Cache", "\(userCaches)/Codex", true),
                 ("Codex", "Codex App Logs", "\(userLogs)/com.openai.codex", true),
                 ("Codex", "Codex Runtimes Cache", "\(homePath)/.cache/codex-runtimes", false),
-                ("Gemini CLI", "Gemini CLI Temp", "\(homePath)/.gemini/tmp", true),
                 ("Gemini CLI", "Gemini CLI Logs", "\(homePath)/.gemini/logs", true),
                 ("OpenCode", "OpenCode Logs", "\(homePath)/.local/share/opencode/log", true),
                 ("OpenCode", "OpenCode Cache", "\(homePath)/.cache/opencode", true),
@@ -805,7 +886,6 @@ final class CleanService: @unchecked Sendable {
                 ("Continue", "Continue Index", "\(homePath)/.continue/index", false),
                 ("Goose", "Goose Logs", "\(homePath)/.local/share/goose/logs", true),
                 ("Amp", "Amp Cache", "\(homePath)/.cache/amp", true),
-                ("Qwen Code", "Qwen Temp", "\(homePath)/.qwen/tmp", true),
                 ("Kimi Code", "Kimi Temp", "\(homePath)/.kimi/tmp", true),
                 ("Factory Droid", "Factory Logs", "\(homePath)/.factory/logs", true),
                 ("GitHub Copilot CLI", "Copilot CLI Logs", "\(homePath)/.copilot/logs", true),
@@ -831,6 +911,10 @@ final class CleanService: @unchecked Sendable {
                 ("Xcode / Clang", "Clang Module Cache", "\(homePath)/Library/Developer/Xcode/DerivedData/ModuleCache.noindex", true)
             ]
             aiCacheTargets.append(contentsOf: cliAndHeavyTargets)
+            // Gemini CLI calls the folder of a project temporary, but its chats, memory, plans and checkpoints are there too.
+            for project in (try? fm.contentsOfDirectory(atPath: "\(homePath)/.gemini/tmp")) ?? [] where !project.hasPrefix(".") {
+                aiCacheTargets.append(("Gemini CLI", "Gemini CLI Logs · \(project)", "\(homePath)/.gemini/tmp/\(project)/logs", true))
+            }
 
             var seenCachePaths = Set<String>()
             for target in aiCacheTargets where Self.lstatExists(target.path) && !Self.isSymlink(target.path) {
@@ -913,177 +997,24 @@ final class CleanService: @unchecked Sendable {
             }
 
             // Old AI sessions (unchecked by default, filtered by effectiveDays using real file timestamps).
-            let codexSessionsRoot = "\(homePath)/.codex/sessions"
-            if !Self.isSymlink(codexSessionsRoot),
-               let children = try? fm.contentsOfDirectory(atPath: codexSessionsRoot) {
-                detectedTools.insert("Codex")
-                let sessionPredicate: (String) -> Bool = { name in
-                    let lower = name.lowercased()
-                    return lower.hasSuffix(".jsonl") || lower.hasPrefix("rollout-")
-                }
-                for child in children where !child.hasPrefix(".") {
-                    let full = Self.normalizePath("\(codexSessionsRoot)/\(child)")
-                    guard !Self.isSymlink(full) else { continue }
-                    if Self.isDirectoryNoFollow(full), child.count == 4, child.allSatisfy(\.isNumber) {
-                        var rolloutFiles: [String] = []
-                        Self.collectMatchingFiles(under: full, maxDepth: 3, matching: sessionPredicate, into: &rolloutFiles)
-                        for file in rolloutFiles {
-                            let normFile = Self.normalizePath(file)
-                            guard guardEngine.allowsPath(
-                                normFile,
-                                snapshot: snapshot,
-                                allowExplicitAICleanupSubpaths: true,
-                                allowLocalICloudInstaller: false,
-                                checkRunningOwner: true
-                            ) else { continue }
-                            let days = Self.ageInDays(of: normFile, now: now)
-                            guard days >= effectiveDays else { continue }
-                            let size = FastDiskScanner.directorySizeSingleThread(atPath: normFile)
-                            guard size > 20_000 else { continue }
-                            let label = (normFile as NSString).lastPathComponent
-                            oldSessionEntries.append(AICleanupEntry(
-                                name: "Codex · \(label)",
-                                path: normFile,
-                                sizeBytes: size,
-                                ageDays: days,
-                                isSelected: false
-                            ))
-                        }
-                    } else {
-                        guard guardEngine.allowsPath(
-                            full,
-                            snapshot: snapshot,
-                            allowExplicitAICleanupSubpaths: true,
-                            allowLocalICloudInstaller: false,
-                            checkRunningOwner: true
-                        ) else { continue }
-                        guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3, filePredicate: sessionPredicate),
-                              days >= effectiveDays else {
-                            continue
-                        }
-                        let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
-                        guard size > 20_000 else { continue }
-                        oldSessionEntries.append(AICleanupEntry(
-                            name: "Codex · \(child)",
-                            path: full,
-                            sizeBytes: size,
-                            ageDays: days,
-                            isSelected: false
-                        ))
-                    }
-                }
-            }
-
-            // Old Claude Code *.jsonl transcripts inside ~/.claude/projects/*/ (never memory/ or non-jsonl settings).
-            let claudeProjectsRoot = "\(homePath)/.claude/projects"
-            if Self.isDirectoryNoFollow(claudeProjectsRoot),
-               let projectDirs = try? fm.contentsOfDirectory(atPath: claudeProjectsRoot) {
-                detectedTools.insert("Claude Code")
-                for project in projectDirs where !project.hasPrefix(".") {
-                    let projectPath = "\(claudeProjectsRoot)/\(project)"
-                    guard Self.isDirectoryNoFollow(projectPath),
-                          let entries = try? fm.contentsOfDirectory(atPath: projectPath) else { continue }
-                    for entry in entries where !entry.hasPrefix(".") && entry.lowercased() != "memory" && entry.lowercased().hasSuffix(".jsonl") {
-                        let full = Self.normalizePath("\(projectPath)/\(entry)")
-                        var st = stat()
-                        guard lstat(full, &st) == 0,
-                              (st.st_mode & S_IFMT) == S_IFREG,
-                              (st.st_flags & Self.sfDataless) == 0,
-                              guardEngine.allowsPath(
-                                  full,
-                                  snapshot: snapshot,
-                                  allowExplicitAICleanupSubpaths: true,
-                                  allowLocalICloudInstaller: false,
-                                  checkRunningOwner: true
-                              ) else {
-                            continue
-                        }
-                        let days = Self.ageInDays(of: full, now: now)
-                        guard days >= effectiveDays else { continue }
-                        let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
-                        guard size > 10_000 else { continue }
-                        oldSessionEntries.append(AICleanupEntry(
-                            name: "Claude · \(entry)",
-                            path: full,
-                            sizeBytes: size,
-                            ageDays: days,
-                            isSelected: false
-                        ))
-                    }
-                }
-            }
-
-            // Old Cursor agent-transcripts inside ~/.cursor/projects/*/agent-transcripts.
-            let cursorProjectsRoot = "\(homePath)/.cursor/projects"
-            if Self.isDirectoryNoFollow(cursorProjectsRoot),
-               let projectDirs = try? fm.contentsOfDirectory(atPath: cursorProjectsRoot) {
-                detectedTools.insert("Cursor")
-                let transcriptPredicate: (String) -> Bool = { name in
-                    let lower = name.lowercased()
-                    return lower.hasSuffix(".jsonl") || lower.hasSuffix(".json") || lower.hasSuffix(".txt")
-                }
-                for project in projectDirs where !project.hasPrefix(".") {
-                    let transcriptsDir = "\(cursorProjectsRoot)/\(project)/agent-transcripts"
-                    guard Self.isDirectoryNoFollow(transcriptsDir),
-                          let entries = try? fm.contentsOfDirectory(atPath: transcriptsDir) else { continue }
-                    for entry in entries where !entry.hasPrefix(".") {
-                        let full = Self.normalizePath("\(transcriptsDir)/\(entry)")
-                        guard !Self.isSymlink(full),
-                              guardEngine.allowsPath(
-                                  full,
-                                  snapshot: snapshot,
-                                  allowExplicitAICleanupSubpaths: true,
-                                  allowLocalICloudInstaller: false,
-                                  checkRunningOwner: true
-                              ) else {
-                            continue
-                        }
-                        guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3, filePredicate: transcriptPredicate),
-                              days >= effectiveDays else {
-                            continue
-                        }
-                        let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
-                        guard size > 10_000 else { continue }
-                        oldSessionEntries.append(AICleanupEntry(
-                            name: "Cursor · \(entry)",
-                            path: full,
-                            sizeBytes: size,
-                            ageDays: days,
-                            isSelected: false
-                        ))
-                    }
-                }
-            }
-
-            // Old VS Code Cline / Roo Code tasks.
-            let vscodeTaskRoots: [(label: String, path: String)] = [
-                ("Cline", "\(appSupport)/Code/User/globalStorage/saoudrizwan.claude-dev/tasks"),
-                ("Roo Code", "\(appSupport)/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks")
-            ]
-            for root in vscodeTaskRoots {
-                guard Self.isDirectoryNoFollow(root.path),
-                      let entries = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
-                detectedTools.insert(root.label)
-                for entry in entries where !entry.hasPrefix(".") {
-                    let full = Self.normalizePath("\(root.path)/\(entry)")
-                    guard !Self.isSymlink(full),
-                          guardEngine.allowsPath(
-                              full,
-                              snapshot: snapshot,
-                              allowExplicitAICleanupSubpaths: true,
-                              allowLocalICloudInstaller: false,
-                              checkRunningOwner: true
-                          ) else {
-                        continue
-                    }
-                    guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3),
-                          days >= effectiveDays else {
-                        continue
-                    }
+            var titles = AISessionTitles()
+            for store in AISessionStore.all {
+                let sessions = store.sessions(in: homePath)
+                if !sessions.isEmpty { detectedTools.insert(store.tool) }
+                for session in sessions {
+                    let full = Self.normalizePath(session)
+                    guard guardEngine.allowsPath(
+                        full,
+                        snapshot: snapshot,
+                        allowExplicitAICleanupSubpaths: true,
+                        allowLocalICloudInstaller: false,
+                        checkRunningOwner: true
+                    ) else { continue }
+                    guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3), days >= effectiveDays else { continue }
                     let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
-                    guard size > 20_000 else { continue }
+                    guard size > store.smallest else { continue }
                     oldSessionEntries.append(AICleanupEntry(
-                        name: "\(root.label) · \(entry)",
+                        name: "\(store.label) · \(titles.title(of: full) ?? (full as NSString).lastPathComponent)",
                         path: full,
                         sizeBytes: size,
                         ageDays: days,
@@ -1315,6 +1246,7 @@ final class CleanService: @unchecked Sendable {
         let userWhitelistPatterns: [String]
         let userWhitelistLoadFailed: Bool
         let nonOverridablePatterns: [String]
+        let browsers: [BrowserSpec]
 
         // Layer 4 exact roots (case-folded for APFS safety).
         private let credentialAndPIMRoots: [String]
@@ -1418,6 +1350,8 @@ final class CleanService: @unchecked Sendable {
 
         init(home: String) {
             self.home = home
+            let listed = CleanService.browserSpecs(home: home)
+            self.browsers = listed + CleanService.unlistedBrowserSpecs(home: home, listed: listed)
             let lowerHome = home.lowercased()
             self.lowerHome = lowerHome
             self.mobileDocumentsRoot = "\(home)/Library/Mobile Documents"
@@ -1522,7 +1456,6 @@ final class CleanService: @unchecked Sendable {
             ]
 
             self.explicitAICacheSubpaths = [
-                "\(lowerHome)/.gemini/tmp",
                 "\(lowerHome)/.gemini/logs",
                 "\(lowerHome)/.gemini/antigravity/cache",
                 "\(lowerHome)/.gemini/antigravity/log",
@@ -1802,7 +1735,10 @@ final class CleanService: @unchecked Sendable {
                         let tailParts = tail.split(separator: "/")
                         return tailParts.count == 2 && tailParts[0] != "memory"
                     }()
-                    if !isAllowedCache && !isAllowedSessionOrWorktree && !isAllowedClaudeTranscript {
+                    let isAllowedGeminiPath = ["chats/session-*", "logs"].contains {
+                        fnmatch("\(lowerHome)/.gemini/tmp/*/\($0)", lowerPath, FNM_PATHNAME) == 0
+                    }
+                    if !isAllowedCache && !isAllowedSessionOrWorktree && !isAllowedClaudeTranscript && !isAllowedGeminiPath {
                         return false
                     }
                 }
@@ -1898,7 +1834,7 @@ final class CleanService: @unchecked Sendable {
 
             // Layer 5: Running-app & lock guard (checks both path owner and leaf identifier).
             if checkRunningOwner {
-                if CleanService.isPathOwnerRunning(path: path, home: home, snapshot: snapshot) {
+                if CleanService.isPathOwnerRunning(path: path, home: home, browsers: browsers, snapshot: snapshot) {
                     return false
                 }
             }
@@ -2126,9 +2062,9 @@ final class CleanService: @unchecked Sendable {
         return items.sorted { $0.sizeBytes > $1.sizeBytes }
     }
 
-    // MARK: - Category 2: Browser Caches (15 Browsers + Incomplete Downloads)
+    // MARK: - Category 2: Browser Caches (15 Browsers, Everything Built Like Chromium or Firefox + Incomplete Downloads)
 
-    private struct BrowserSpec {
+    private struct BrowserSpec: Sendable {
         let name: String
         let bundleIDs: [String]
         let processNames: [String]
@@ -2136,6 +2072,14 @@ final class CleanService: @unchecked Sendable {
         let supportRoots: [String]
         let isFirefoxFamily: Bool
         let claimCacheParents: [String]
+
+        func owns(_ path: String) -> Bool {
+            let lowerPath = path.lowercased()
+            return (cacheRoots + supportRoots).contains { root in
+                let lowerRoot = root.lowercased()
+                return lowerPath == lowerRoot || lowerPath.hasPrefix(lowerRoot + "/")
+            }
+        }
     }
 
     private struct NamedAppSpec {
@@ -2155,7 +2099,10 @@ final class CleanService: @unchecked Sendable {
                 name: "Safari",
                 bundleIDs: ["com.apple.Safari"],
                 processNames: ["Safari"],
-                cacheRoots: ["\(caches)/com.apple.Safari"],
+                cacheRoots: [
+                    "\(caches)/com.apple.Safari",
+                    "\(home)/Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari"
+                ],
                 supportRoots: [],
                 isFirefoxFamily: false,
                 claimCacheParents: ["\(caches)/com.apple.Safari"]
@@ -2236,10 +2183,10 @@ final class CleanService: @unchecked Sendable {
                 name: "Vivaldi",
                 bundleIDs: ["com.vivaldi.Vivaldi"],
                 processNames: ["Vivaldi"],
-                cacheRoots: ["\(caches)/com.vivaldi.Vivaldi"],
+                cacheRoots: ["\(caches)/com.vivaldi.Vivaldi", "\(caches)/Vivaldi"],
                 supportRoots: ["\(support)/Vivaldi"],
                 isFirefoxFamily: false,
-                claimCacheParents: ["\(caches)/com.vivaldi.Vivaldi"]
+                claimCacheParents: ["\(caches)/com.vivaldi.Vivaldi", "\(caches)/Vivaldi"]
             ),
             BrowserSpec(
                 name: "Opera",
@@ -2289,6 +2236,53 @@ final class CleanService: @unchecked Sendable {
         ]
     }
 
+    /// Betas, forks and new browsers. Their folders are laid out like those of Chromium or Firefox, and both engines keep the
+    /// cache of "Application Support/X" in "Caches/X".
+    private static func unlistedBrowserSpecs(home: String, listed: [BrowserSpec]) -> [BrowserSpec] {
+        let support = "\(home)/Library/Application Support"
+        let listedRoots = Set(listed.flatMap(\.supportRoots).map { $0.lowercased() })
+        var specs: [BrowserSpec] = []
+        var folders = [(path: support, depth: 1)]
+        while let folder = folders.popLast() {
+            for entry in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !entry.hasPrefix(".") {
+                let path = "\(folder.path)/\(entry)"
+                guard !listedRoots.contains(path.lowercased()), isDirectoryNoFollow(path) else { continue }
+                let isFirefox = lstatExists("\(path)/profiles.ini") && isDirectoryNoFollow("\(path)/Profiles")
+                let isChromium = lstatExists("\(path)/Local State")
+                    && ["Default", "Profile 1"].contains { lstatExists("\(path)/\($0)/Preferences") }
+                guard isFirefox || isChromium else {
+                    if folder.depth < 3 { folders.append((path, folder.depth + 1)) }
+                    continue
+                }
+                let cache = "\(home)/Library/Caches\(path.dropFirst(support.count))"
+                specs.append(BrowserSpec(
+                    name: browserName(folder: path.dropFirst(support.count)),
+                    bundleIDs: [],
+                    processNames: [],
+                    cacheRoots: [cache],
+                    supportRoots: [path],
+                    isFirefoxFamily: isFirefox,
+                    claimCacheParents: [cache]
+                ))
+            }
+        }
+        return specs
+    }
+
+    /// "Google/Chrome Beta" is Chrome Beta, "com.operasoftware.OperaGX" is OperaGX.
+    private static func browserName(folder: Substring) -> String {
+        let parts = folder.split(separator: "/").map(String.init)
+        let name = parts.last { !["User Data", "browser-data", "host"].contains($0) } ?? ""
+        let words = name.split(separator: ".")
+        return words.count > 2 ? String(words[words.count - 1]) : name
+    }
+
+    /// True while the browser works with its folders. A lock tells it for every browser, a name only for the listed ones.
+    private static func isOpen(_ spec: BrowserSpec, snapshot: RunningAppSnapshot) -> Bool {
+        snapshot.isAnyRunning(bundleIDs: spec.bundleIDs, names: spec.processNames)
+            || spec.supportRoots.contains { spec.isFirefoxFamily ? hasFirefoxParentLock(in: $0) : hasLiveChromiumSingletonLock(at: $0) }
+    }
+
     private static func namedAppSpecs(home: String) -> [NamedAppSpec] {
         let caches = "\(home)/Library/Caches"
         let support = "\(home)/Library/Application Support"
@@ -2310,25 +2304,13 @@ final class CleanService: @unchecked Sendable {
         ]
     }
 
-    private static func isPathOwnerRunning(path: String, home: String, snapshot: RunningAppSnapshot) -> Bool {
+    private static func isPathOwnerRunning(path: String, home: String, browsers: [BrowserSpec], snapshot: RunningAppSnapshot) -> Bool {
         let lowerPath = path.lowercased()
         let lowerHome = home.lowercased()
 
         // 1. Browser specs (bundleID, process name, Chromium SingletonLock / Firefox parentlock).
-        for spec in browserSpecs(home: home) {
-            let matchesBrowser = (spec.cacheRoots + spec.supportRoots).contains { root in
-                let lowerRoot = root.lowercased()
-                return lowerPath == lowerRoot || lowerPath.hasPrefix(lowerRoot + "/")
-            }
-            if matchesBrowser {
-                if snapshot.isAnyRunning(bundleIDs: spec.bundleIDs, names: spec.processNames) {
-                    return true
-                }
-                if spec.supportRoots.contains(where: { spec.isFirefoxFamily ? hasFirefoxParentLock(in: $0) : hasLiveChromiumSingletonLock(at: $0) }) {
-                    return true
-                }
-                return false
-            }
+        if let browser = browsers.first(where: { $0.owns(path) }) {
+            return isOpen(browser, snapshot: snapshot)
         }
 
         // 2. Named Electron/desktop app specs.
@@ -2425,6 +2407,9 @@ final class CleanService: @unchecked Sendable {
         if lowerPath.hasPrefix("\(lowerHome)/.cargo/registry/cache") || lowerPath.hasPrefix("\(lowerHome)/.rustup/downloads") {
             return snapshot.isAnyRunning(names: ["cargo", "rustup"])
         }
+        if lowerPath.hasPrefix("\(lowerHome)/.cargo/registry/src") || lowerPath.hasPrefix("\(lowerHome)/.cargo/git/") {
+            return snapshot.isAnyRunning(names: ["cargo", "rustup", "rustc", "rust-analyzer"])
+        }
         if lowerPath.hasPrefix("\(lowerHome)/library/developer/xcode/deriveddata")
             || lowerPath.hasPrefix("\(lowerHome)/library/caches/com.apple.dt.xcode")
             || lowerPath.hasPrefix("\(lowerHome)/library/developer/coresimulator/caches") {
@@ -2465,7 +2450,6 @@ final class CleanService: @unchecked Sendable {
         snapshot: RunningAppSnapshot
     ) async -> (items: [CleanItem], claimedPrefixes: Set<String>) {
         let fm = FileManager.default
-        let specs = browserSpecs(home: home)
 
         let chromiumLeafNames = [
             "Code Cache",
@@ -2482,7 +2466,7 @@ final class CleanService: @unchecked Sendable {
         var claimed = Set<String>()
         var pending: [(name: String, path: String, detail: String)] = []
 
-        for spec in specs {
+        for spec in guardEngine.browsers {
             for p in spec.claimCacheParents {
                 claimed.insert(normalizePath(p))
             }
@@ -2490,13 +2474,8 @@ final class CleanService: @unchecked Sendable {
                 claimed.insert(normalizePath(sRoot))
             }
 
-            let isRunning = snapshot.isAnyRunning(bundleIDs: spec.bundleIDs, names: spec.processNames)
-            let hasLiveLock = spec.supportRoots.contains { root in
-                spec.isFirefoxFamily ? hasFirefoxParentLock(in: root) : hasLiveChromiumSingletonLock(at: root)
-            }
-            if isRunning || hasLiveLock {
-                continue
-            }
+            // An open browser is listed as well. The cleanup asks to quit it first and skips it while it is open.
+            let note = isOpen(spec, snapshot: snapshot) ? "open now · " : ""
 
             // 1. Direct browser cache roots in ~/Library/Caches/...
             for cRoot in spec.cacheRoots where lstatExists(cRoot) && !isSymlink(cRoot) {
@@ -2506,7 +2485,7 @@ final class CleanService: @unchecked Sendable {
                         guard guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else {
                             continue
                         }
-                        pending.append(("\(spec.name) · \(child)", full, ShellRunner.displayPath(full)))
+                        pending.append(("\(spec.name) · \(child)", full, note + ShellRunner.displayPath(full)))
                     }
                 }
             }
@@ -2523,7 +2502,7 @@ final class CleanService: @unchecked Sendable {
                               guardEngine.allowsPath(cache2, snapshot: snapshot, checkRunningOwner: false) else {
                             continue
                         }
-                        pending.append(("\(spec.name) Profile Cache", cache2, ShellRunner.displayPath(cache2)))
+                        pending.append(("\(spec.name) Profile Cache", cache2, note + ShellRunner.displayPath(cache2)))
                     }
                 } else {
                     // Top-level Chromium shader/crash leaves
@@ -2531,7 +2510,7 @@ final class CleanService: @unchecked Sendable {
                         let full = "\(sRoot)/\(leaf)"
                         if lstatExists(full),
                            guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) {
-                            pending.append(("\(spec.name) \(leaf)", full, ShellRunner.displayPath(full)))
+                            pending.append(("\(spec.name) \(leaf)", full, note + ShellRunner.displayPath(full)))
                         }
                     }
 
@@ -2545,7 +2524,7 @@ final class CleanService: @unchecked Sendable {
                             let full = "\(profileDir)/\(leaf)"
                             if lstatExists(full),
                                guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) {
-                                pending.append(("\(spec.name) (\(entry)) \(leaf)", full, ShellRunner.displayPath(full)))
+                                pending.append(("\(spec.name) (\(entry)) \(leaf)", full, note + ShellRunner.displayPath(full)))
                             }
                         }
 
@@ -2564,7 +2543,7 @@ final class CleanService: @unchecked Sendable {
                                       guardEngine.allowsPath(cachePath, snapshot: snapshot, checkRunningOwner: false) else {
                                     continue
                                 }
-                                pending.append(("\(spec.name) SW Cache", cachePath, ShellRunner.displayPath(cachePath)))
+                                pending.append(("\(spec.name) SW Cache", cachePath, note + ShellRunner.displayPath(cachePath)))
                             }
                         }
                     }
@@ -2845,6 +2824,7 @@ final class CleanService: @unchecked Sendable {
         let xcodeBusy = snapshot.isAnyRunning(bundleIDs: ["com.apple.dt.Xcode"], names: ["Xcode", "xcodebuild", "Simulator"])
         let goBusy = snapshot.isAnyRunning(names: ["go", "gopls"])
         let cargoBusy = snapshot.isAnyRunning(names: ["cargo", "rustup"])
+        let rustSourcesBusy = snapshot.isAnyRunning(names: ["cargo", "rustup", "rustc", "rust-analyzer"])
         let dockerBusy = snapshot.isAnyRunning(bundleIDs: ["com.docker.docker"], names: ["docker", "com.docker.backend"])
         let nodeBusy = snapshot.isAnyRunning(names: ["npm", "pnpm", "yarn", "bun"])
 
@@ -2884,6 +2864,8 @@ final class CleanService: @unchecked Sendable {
         addTarget(name: "Go Build Cache", path: "\(caches)/go-build", guardBusy: goBusy)
         addTarget(name: "Go Module Cache", path: "\(home)/go/pkg/mod/cache", guardBusy: goBusy)
         addTarget(name: "Cargo Registry Cache", path: "\(home)/.cargo/registry/cache", guardBusy: cargoBusy)
+        addTarget(name: "Cargo Unpacked Sources", path: "\(home)/.cargo/registry/src", guardBusy: rustSourcesBusy)
+        addTarget(name: "Cargo Git Checkouts", path: "\(home)/.cargo/git/checkouts", guardBusy: rustSourcesBusy)
         addTarget(name: "Rustup Downloads", path: "\(home)/.rustup/downloads", guardBusy: cargoBusy)
 
         if !xcodeBusy, isDirectoryNoFollow("\(home)/Library/Developer/Xcode/DerivedData"),
@@ -3593,11 +3575,12 @@ final class CleanService: @unchecked Sendable {
         let sizes = await parallelSizes(paths: folders.map(\.path))
         return zip(folders, sizes).filter { $0.1 >= 10_000_000 }.map { folder, size in
             let days = DataAge.days(since: folder.lastActivity, now: scanner.now)
+            let isOnItsOwn = folder.repository == folder.path
             return CleanItem(
-                name: ((folder.path as NSString).deletingLastPathComponent as NSString).lastPathComponent,
+                name: ((isOnItsOwn ? folder.path : (folder.path as NSString).deletingLastPathComponent) as NSString).lastPathComponent,
                 path: folder.path,
                 sizeBytes: size,
-                detail: "project untouched \(days) days · \(ShellRunner.displayPath(folder.path))",
+                detail: "\(isOnItsOwn ? "build" : "project") untouched \(days) days · \(ShellRunner.displayPath(folder.path))",
                 requiresAdmin: needsAdminPrivilege(path: folder.path),
                 unchangedSince: scanner.now,
                 project: folder.repository,
@@ -3679,7 +3662,7 @@ final class CleanService: @unchecked Sendable {
 
         let directExts: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip"]
         let brewPrefix = normalizePath("\(home)/Library/Caches/Homebrew") + "/"
-        var candidates: [(path: String, isICloud: Bool)] = []
+        var candidates: [(path: String, isICloud: Bool, otherFiles: Int)] = []
         var seen = Set<String>()
 
         for loc in locations {
@@ -3714,9 +3697,10 @@ final class CleanService: @unchecked Sendable {
                 name: (entry.path as NSString).lastPathComponent,
                 path: entry.path,
                 sizeBytes: size,
-                detail: ShellRunner.displayPath(entry.path),
+                detail: (entry.otherFiles > 0 ? "has \(entry.otherFiles.formatted()) other files · " : "") + ShellRunner.displayPath(entry.path),
                 requiresAdmin: needsAdminPrivilege(path: entry.path),
                 action: .removePath,
+                otherFiles: entry.otherFiles,
                 isSelected: false
             ))
         }
@@ -3731,7 +3715,7 @@ final class CleanService: @unchecked Sendable {
         brewPrefix: String,
         isICloud: Bool,
         seen: inout Set<String>,
-        into output: inout [(path: String, isICloud: Bool)]
+        into output: inout [(path: String, isICloud: Bool, otherFiles: Int)]
     ) {
         var dirSt = stat()
         guard lstat(dir, &dirSt) == 0,
@@ -3756,13 +3740,13 @@ final class CleanService: @unchecked Sendable {
             if directExts.contains(ext) {
                 let isValidInstallerType = mode == S_IFREG || (mode == S_IFDIR && (ext == "pkg" || ext == "mpkg"))
                 if isValidInstallerType && seen.insert(norm).inserted {
-                    output.append((norm, isICloud))
+                    output.append((norm, isICloud, 0))
                 }
                 continue
             }
             if mode == S_IFREG && ext == "zip" {
-                if isInstallerZip(atPath: norm), seen.insert(norm).inserted {
-                    output.append((norm, isICloud))
+                if let otherFiles = otherFilesInInstallerZip(atPath: norm), seen.insert(norm).inserted {
+                    output.append((norm, isICloud, otherFiles))
                 }
                 continue
             }
@@ -3786,20 +3770,21 @@ final class CleanService: @unchecked Sendable {
     }
 
     /// Pure Swift ZIP Central Directory reader (supports ZIP32 and ZIP64, zero subprocesses).
-    /// Reads the last <= 65,557 bytes for EOCD `0x06054b50` and checks up to 50 `0x02014b50` entries
-    /// matching `\.(app|pkg|dmg|xip)(/|$)` case-insensitively while skipping `__MACOSX/` stubs.
-    private static func isInstallerZip(atPath path: String) -> Bool {
+    /// Reads the last <= 65,557 bytes for EOCD `0x06054b50`. An archive with a program among its first 50 `0x02014b50`
+    /// entries is an installer. The whole list then shows how many files do not belong to the program: a backup of
+    /// somebody's folder may have a program in it too. Nil means that this is not an installer.
+    private static func otherFilesInInstallerZip(atPath path: String) -> Int? {
         // Pre-check with lstat before open() so dataless iCloud stubs never hydrate.
         var lst = stat()
         guard lstat(path, &lst) == 0,
               (lst.st_mode & S_IFMT) == S_IFREG,
               (lst.st_flags & sfDataless) == 0,
               lst.st_size >= 22 else {
-            return false
+            return nil
         }
 
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
 
         var st = stat()
@@ -3807,7 +3792,7 @@ final class CleanService: @unchecked Sendable {
               (st.st_mode & S_IFMT) == S_IFREG,
               (st.st_flags & sfDataless) == 0,
               st.st_size >= 22 else {
-            return false
+            return nil
         }
 
         let fileSize = UInt64(st.st_size)
@@ -3817,7 +3802,7 @@ final class CleanService: @unchecked Sendable {
         let tailRead = tail.withUnsafeMutableBytes { buf in
             pread(fd, buf.baseAddress, tailLen, tailOffset)
         }
-        guard tailRead >= 22 else { return false }
+        guard tailRead >= 22 else { return nil }
 
         // Locate EOCD record `0x06054b50` (little-endian: 50 4B 05 06).
         var eocdIndex: Int? = nil
@@ -3833,9 +3818,9 @@ final class CleanService: @unchecked Sendable {
             if i == 0 { break }
             i -= 1
         }
-        guard let eocd = eocdIndex else { return false }
+        guard let eocd = eocdIndex else { return nil }
 
-        var totalEntries = UInt64(readUInt16LE(tail, at: eocd + 10))
+        let totalEntries = UInt64(readUInt16LE(tail, at: eocd + 10))
         var cdSize = UInt64(readUInt32LE(tail, at: eocd + 12))
         var cdOffset = UInt64(readUInt32LE(tail, at: eocd + 16))
 
@@ -3850,7 +3835,6 @@ final class CleanService: @unchecked Sendable {
                         pread(fd, buf.baseAddress, 56, off_t(z64Offset))
                     }
                     if zRead == 56 && z64[0] == 0x50 && z64[1] == 0x4B && z64[2] == 0x06 && z64[3] == 0x06 {
-                        totalEntries = readUInt64LE(z64, at: 32)
                         cdSize = readUInt64LE(z64, at: 40)
                         cdOffset = readUInt64LE(z64, at: 48)
                     }
@@ -3858,51 +3842,61 @@ final class CleanService: @unchecked Sendable {
             }
         }
 
-        guard cdSize >= 46, cdOffset < fileSize else { return false }
-        let availableCD = fileSize - cdOffset
-        let readLen = Int(min(min(cdSize, availableCD), 256 * 1024))
-        guard readLen >= 46 else { return false }
+        // An archive with a longer list is not a download of one program, and one with a damaged list stays out as well.
+        guard cdSize >= 46, cdSize <= 64 * 1024 * 1024, cdOffset < fileSize, fileSize - cdOffset >= cdSize else { return nil }
+        let length = Int(cdSize)
+        var cdBuf = [UInt8](repeating: 0, count: min(length, 256 * 1024))
+        guard pread(fd, &cdBuf, cdBuf.count, off_t(cdOffset)) == cdBuf.count else { return nil }
 
-        var cdBuf = [UInt8](repeating: 0, count: readLen)
-        let cdRead = cdBuf.withUnsafeMutableBytes { buf in
-            pread(fd, buf.baseAddress, readLen, off_t(cdOffset))
-        }
-        guard cdRead >= 46 else { return false }
-
-        let maxEntries = Int(min(totalEntries == 0 ? 50 : totalEntries, 50))
         var cursor = 0
-        for _ in 0..<maxEntries {
-            guard cursor + 46 <= cdRead else { break }
-            guard cdBuf[cursor] == 0x50 && cdBuf[cursor + 1] == 0x4B && cdBuf[cursor + 2] == 0x01 && cdBuf[cursor + 3] == 0x02 else {
-                break
+        var entries = 0
+        var hasProgram = false
+        var otherFiles = 0
+        while cursor < length {
+            if entries == 50 {
+                guard hasProgram else { return nil }
+                if cdBuf.count < length {
+                    cdBuf = [UInt8](repeating: 0, count: length)
+                    guard pread(fd, &cdBuf, length, off_t(cdOffset)) == length else { return nil }
+                }
+            }
+            guard cursor + 46 <= cdBuf.count,
+                  cdBuf[cursor] == 0x50 && cdBuf[cursor + 1] == 0x4B && cdBuf[cursor + 2] == 0x01 && cdBuf[cursor + 3] == 0x02 else {
+                return nil
             }
             let nameLen = Int(readUInt16LE(cdBuf, at: cursor + 28))
             let extraLen = Int(readUInt16LE(cdBuf, at: cursor + 30))
             let commentLen = Int(readUInt16LE(cdBuf, at: cursor + 32))
             let nameStart = cursor + 46
-            guard nameStart <= cdRead, nameLen <= cdRead - nameStart else { break }
+            guard nameStart + nameLen <= cdBuf.count else { return nil }
 
-            let nameSlice = cdBuf[nameStart..<(nameStart + nameLen)]
-            let entryName = String(decoding: nameSlice, as: UTF8.self).lowercased()
-            if !entryName.hasPrefix("__macosx/") && matchesInstallerArchiveEntry(entryName) {
-                return true
+            switch installerEntryKind(String(decoding: cdBuf[nameStart..<(nameStart + nameLen)], as: UTF8.self).lowercased()) {
+            case .program: hasProgram = true
+            case .otherFile: otherFiles += 1
+            case .ignored: break
             }
-
-            let step = 46 + nameLen + extraLen + commentLen
-            guard step <= cdRead - cursor else { break }
-            cursor += step
+            cursor = nameStart + nameLen + extraLen + commentLen
+            entries += 1
         }
-        return false
+        return hasProgram && cursor == length ? otherFiles : nil
     }
 
-    private static func matchesInstallerArchiveEntry(_ lowerEntry: String) -> Bool {
-        let suffixes = [".app", ".pkg", ".dmg", ".xip"]
-        for suffix in suffixes {
-            if lowerEntry.hasSuffix(suffix) || lowerEntry.contains(suffix + "/") {
-                return true
-            }
+    private enum InstallerEntryKind { case program, otherFile, ignored }
+
+    private static func installerEntryKind(_ lowerEntry: String) -> InstallerEntryKind {
+        // Only a real bundle is a program, phones name folders "ru.example.app" too.
+        if lowerEntry.contains(".app/contents/") || lowerEntry.contains(".pkg/contents/")
+            || [".pkg", ".dmg", ".xip"].contains(where: lowerEntry.hasSuffix) {
+            return lowerEntry.hasPrefix("__macosx/") ? .ignored : .program
         }
-        return false
+        let name = lowerEntry.split(separator: "/").last ?? ""
+        if lowerEntry.hasSuffix("/") || lowerEntry.hasPrefix("__macosx/") || name.hasPrefix("._") || name == ".ds_store" || name == "icon\r" {
+            return .ignored
+        }
+        // Notes that developers put next to a program.
+        let words = String(name.filter(\.isLetter))
+        let isNote = ["readme", "license", "licence", "changelog", "releasenotes", "copying", "eula"].contains(where: words.hasPrefix)
+        return isNote ? .ignored : .otherFile
     }
 
     @inline(__always)
@@ -4571,51 +4565,44 @@ final class CleanService: @unchecked Sendable {
     }
 
     private static func hasLiveChromiumSingletonLock(at dir: String) -> Bool {
-        let lockPath = "\(dir)/SingletonLock"
-        var st = stat()
-        guard lstat(lockPath, &st) == 0 else { return false }
-        if (st.st_mode & S_IFMT) == S_IFLNK {
-            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-            let len = readlink(lockPath, &buf, buf.count - 1)
-            if len > 0 {
-                buf[len] = 0
-                let target = String(cString: buf)
-                if let dash = target.lastIndex(of: "-"),
-                   let pid = pid_t(target[target.index(after: dash)...]),
-                   pid > 0 {
-                    if kill(pid, 0) == 0 || errno == EPERM {
-                        return true
-                    }
-                    // Confirmed dead PID from a stale crash lock.
-                    return false
-                }
-            }
-        }
-        // Fail closed for unreadable or non-PID lock files.
-        return true
+        !chromiumLocks(in: dir).isEmpty
     }
 
     private static func hasFirefoxParentLock(in supportRoot: String) -> Bool {
+        !firefoxLocks(in: supportRoot).isEmpty
+    }
+
+    /// The process that holds a Chromium folder, 0 for a lock that cannot be read.
+    private static func chromiumLocks(in dir: String) -> [(folder: String, process: pid_t)] {
+        let lockPath = "\(dir)/SingletonLock"
+        guard lstatExists(lockPath) else { return [] }
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: lockPath),
+              let dash = target.lastIndex(of: "-"),
+              let pid = pid_t(target[target.index(after: dash)...]), pid > 0 else {
+            return [(dir, 0)]
+        }
+        // A dead process left the lock behind when it crashed.
+        return kill(pid, 0) == 0 || errno == EPERM ? [(dir, pid)] : []
+    }
+
+    /// Open Firefox profiles with the processes that hold them, 0 for a lock that cannot be read.
+    private static func firefoxLocks(in supportRoot: String) -> [(folder: String, process: pid_t)] {
         let profilesDir = "\(supportRoot)/Profiles"
         guard isDirectoryNoFollow(profilesDir),
               let profiles = try? FileManager.default.contentsOfDirectory(atPath: profilesDir) else {
-            return false
+            return []
         }
-        for profile in profiles {
-            for lockName in [".parentlock", "parent.lock"] {
-                let lockPath = "\(profilesDir)/\(profile)/\(lockName)"
-                if isAdvisoryFileLocked(atPath: lockPath) {
-                    return true
-                }
-            }
+        return profiles.compactMap { profile in
+            let folder = "\(profilesDir)/\(profile)"
+            return [".parentlock", "parent.lock"].lazy.compactMap { lockHolder(ofFile: "\(folder)/\($0)") }.first.map { (folder, $0) }
         }
-        return false
     }
 
-    private static func isAdvisoryFileLocked(atPath path: String) -> Bool {
+    /// The process that locked a file, 0 when that is not known, nil for a file without a lock.
+    private static func lockHolder(ofFile path: String) -> pid_t? {
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0 {
-            return errno != ENOENT
+            return errno == ENOENT ? nil : 0
         }
         defer { close(fd) }
         var fl = flock()
@@ -4624,9 +4611,9 @@ final class CleanService: @unchecked Sendable {
         fl.l_start = 0
         fl.l_len = 0
         if fcntl(fd, F_GETLK, &fl) != 0 {
-            return true
+            return 0
         }
-        return fl.l_type != Int16(F_UNLCK)
+        return fl.l_type == Int16(F_UNLCK) ? nil : max(fl.l_pid, 0)
     }
 
     private static func isChromiumProfileDirName(_ name: String) -> Bool {
@@ -4650,24 +4637,15 @@ final class CleanService: @unchecked Sendable {
 
     private static func containsLiveSocketOrActiveSQLite(atPath root: String, maxDepth: Int) -> Bool {
         var stack: [(path: String, depth: Int)] = [(root, 0)]
-        let maxEntriesPerDir = 512
 
         while let current = stack.popLast() {
             guard let dir = opendir(current.path) else { continue }
             defer { closedir(dir) }
 
-            var seen = 0
-            var namesInDir = Set<String>()
             var sidecarBases: [String] = []
             var subdirs: [String] = []
 
             while let entryPtr = readdir(dir) {
-                seen += 1
-                if seen > maxEntriesPerDir {
-                    // Fail closed when a directory exceeds the entry cap.
-                    return true
-                }
-
                 let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr -> String in
                     ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
                         String(cString: $0)
@@ -4699,18 +4677,14 @@ final class CleanService: @unchecked Sendable {
                     subdirs.append(child)
                 }
 
-                if lowerName.hasSuffix("-wal") {
-                    sidecarBases.append(String(lowerName.dropLast(4)))
-                } else if lowerName.hasSuffix("-shm") {
-                    sidecarBases.append(String(lowerName.dropLast(4)))
+                if lowerName.hasSuffix("-wal") || lowerName.hasSuffix("-shm") {
+                    sidecarBases.append(String(name.dropLast(4)))
                 } else if lowerName.hasSuffix("-journal") {
-                    sidecarBases.append(String(lowerName.dropLast(8)))
-                } else {
-                    namesInDir.insert(lowerName)
+                    sidecarBases.append(String(name.dropLast(8)))
                 }
             }
 
-            for base in sidecarBases where namesInDir.contains(base) {
+            for base in sidecarBases where lstatExists("\(current.path)/\(base)") {
                 return true
             }
             for sub in subdirs {

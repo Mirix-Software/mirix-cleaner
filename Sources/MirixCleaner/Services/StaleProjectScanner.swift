@@ -2,11 +2,11 @@ import Darwin
 import Foundation
 
 /// Finds folders that a project rebuilds by itself, such as `node_modules`, `target` or `.venv`, in projects nobody
-/// touched for a while. A folder counts only next to the file it is rebuilt from.
+/// touched for a while. A folder counts only next to the file it is rebuilt from or with a tag of the program that made it.
 struct StaleProjectScanner: Sendable {
     struct BuildFolder: Sendable {
         let path: String
-        /// The repository around it, or the project itself when there is none.
+        /// The repository around it, or the project itself when there is none. A build away from its project is on its own.
         let repository: String
         let lastActivity: Date
     }
@@ -93,8 +93,13 @@ struct StaleProjectScanner: Sendable {
     func buildFolders(in home: String) -> [BuildFolder] {
         guard let homeDisk = Self.info(home)?.st_dev else { return [] }
         var builds: [Folder] = []
-        var level = Self.list(home).folders
-            .filter { !$0.hasPrefix(".") && $0 != "node_modules" && !Self.skippedInHome.contains($0) }
+        let inHome = Self.list(home).folders
+        // Builds of all projects may share one folder in home, often a hidden one, like ~/.cargo-target or ~/.cache/target.
+        let inHidden = inHome.filter { $0.hasPrefix(".") }.flatMap { folder in Self.list("\(home)/\(folder)").folders.map { "\(folder)/\($0)" } }
+        let shared = Set((inHome + inHidden).filter { Self.isTaggedByCargo("\(home)/\($0)") })
+        builds += shared.map { Folder(path: "\(home)/\($0)", repository: "\(home)/\($0)", checkout: nil) }
+        var level = inHome
+            .filter { !$0.hasPrefix(".") && $0 != "node_modules" && !Self.skippedInHome.contains($0) && !shared.contains($0) }
             .map { Folder(path: "\(home)/\($0)", repository: nil, checkout: nil) }
         var depth = 1, visited = 0
         while !level.isEmpty, visited < 200_000 {
@@ -140,6 +145,9 @@ struct StaleProjectScanner: Sendable {
             let path = "\(folder.path)/\(name)"
             if isRebuildable(name, at: path, next: content) {
                 builds.append(Folder(path: path, repository: repository ?? folder.path, checkout: checkout))
+            } else if isTaggedByCargo(path) {
+                let project = content.files.contains("Cargo.toml") ? folder.path : path
+                builds.append(Folder(path: path, repository: repository ?? project, checkout: checkout))
             } else if !name.hasPrefix("."), name != "node_modules", !packages.contains((name as NSString).pathExtension.lowercased()) {
                 folders.append(Folder(path: path, repository: repository, checkout: checkout))
             }
@@ -156,6 +164,17 @@ struct StaleProjectScanner: Sendable {
                 (content.files + content.folders).contains { source.hasPrefix("*.") ? $0.hasSuffix(source.dropFirst()) : $0 == source }
             }
         }
+    }
+
+    /// Cargo marks its build folder, so it is found under any name. People mark folders too, to keep them out of backups, and
+    /// such a tag does not name the program.
+    private static func isTaggedByCargo(_ folder: String) -> Bool {
+        guard let file = fopen("\(folder)/CACHEDIR.TAG", "r") else { return false }
+        defer { fclose(file) }
+        var bytes = [UInt8](repeating: 0, count: 512)
+        let count = fread(&bytes, 1, bytes.count, file)
+        let text = String(decoding: bytes.prefix(count), as: UTF8.self)
+        return text.hasPrefix("Signature: 8a477f597d28d172789f06886806bc55") && text.contains("created by cargo")
     }
 
     /// Where git keeps its data: `.git` itself or the folder that this file of a worktree or a submodule points to.

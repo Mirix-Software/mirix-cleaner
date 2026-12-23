@@ -16,6 +16,7 @@ func check(_ name: String, _ isRight: Bool, _ note: @autoclosure () -> String = 
 ReleaseNotesChecks.run()
 LeftoverChecks.run()
 ProjectChecks.run()
+SessionChecks.run()
 Task {
     await WindowChecks.run()
     await CleanupChecks.run()

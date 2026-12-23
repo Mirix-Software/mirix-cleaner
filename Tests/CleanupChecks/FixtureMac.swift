@@ -75,6 +75,36 @@ final class FixtureMac {
         }
     }
 
+    /// A browser built on Chromium, `files` is the number of files in its cache.
+    func browser(_ folder: String, files: Int = 1) {
+        for name in ["Local State", "Default/Preferences", "Default/GPUCache/index"] {
+            file("~/Library/Application Support/\(folder)/\(name)", daysAgo: 0)
+        }
+        for number in 0..<files {
+            file("~/Library/Caches/\(folder)/Default/Cache/Cache_Data/f_\(number)", Data(count: 400_000 / files), daysAgo: 0)
+        }
+    }
+
+    /// An archive with empty files in this order.
+    func zip(_ path: String, _ names: [String]) {
+        func bytes(_ value: Int, _ count: Int) -> Data { Data((0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }) }
+        var body = Data(), list = Data()
+        for name in names {
+            let start = body.count, length = bytes(name.utf8.count, 2)
+            body += bytes(0x0403_4B50, 4) + Data(count: 22) + length + Data(count: 2) + Data(name.utf8)
+            list += bytes(0x0201_4B50, 4) + Data(count: 24) + length + Data(count: 12) + bytes(start, 4) + Data(name.utf8)
+        }
+        let count = bytes(names.count, 2)
+        file(path, body + list + bytes(0x0605_4B50, 4) + Data(count: 4) + count + count + bytes(list.count, 4) + bytes(body.count, 4) + Data(count: 2))
+    }
+
+    /// Breaks the last record in the list of an archive.
+    func damageList(_ path: String) {
+        var data = try! Data(contentsOf: URL(fileURLWithPath: self.path(path)))
+        data[data.range(of: Data([0x50, 0x4B, 0x01, 0x02]), options: .backwards)!.lowerBound] = 0
+        file(path, data)
+    }
+
     func bundle(_ path: String, id: String?, info: [String: Any] = [:], resources: [String: Data] = [:]) {
         var info = info
         info["CFBundleIdentifier"] = id

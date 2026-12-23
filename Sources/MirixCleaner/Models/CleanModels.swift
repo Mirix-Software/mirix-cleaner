@@ -45,6 +45,8 @@ struct CleanItem: Identifiable, Hashable, Sendable {
     let unchangedSince: Date?
     /// The project around a build. It has to stay unused as well.
     let project: String?
+    /// Files in an archive that do not belong to the program in it. Such an archive is asked about before it is checked.
+    let otherFiles: Int
     var isSelected: Bool
 
     init(
@@ -57,6 +59,7 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         action: CleanItemAction = .removePath,
         unchangedSince: Date? = nil,
         project: String? = nil,
+        otherFiles: Int = 0,
         isSelected: Bool = true
     ) {
         self.id = id
@@ -68,15 +71,23 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         self.action = action
         self.unchangedSince = unchangedSince
         self.project = project
+        self.otherFiles = otherFiles
         self.isSelected = isSelected
     }
 
     func with(sizeBytes: Int64) -> CleanItem {
         CleanItem(
             id: id, name: name, path: path, sizeBytes: sizeBytes, detail: detail,
-            requiresAdmin: requiresAdmin, action: action, unchangedSince: unchangedSince, project: project, isSelected: isSelected
+            requiresAdmin: requiresAdmin, action: action, unchangedSince: unchangedSince, project: project,
+            otherFiles: otherFiles, isSelected: isSelected
         )
     }
+}
+
+/// A browser that works with its cache now, so it has to be quit before the cleanup.
+struct OpenBrowser: Hashable, Sendable {
+    let name: String
+    let sizeBytes: Int64
 }
 
 struct CleanCategory: Identifiable, Sendable {
@@ -113,6 +124,26 @@ struct CleanCategory: Identifiable, Sendable {
 
     var partiallySelected: Bool {
         selectedCount > 0 && selectedCount < items.count
+    }
+
+    /// Checks everything, or clears it when everything is checked. Archives with other files in them are never checked along
+    /// with the rest, the ones that were left out are returned.
+    mutating func toggleAll() -> [CleanItem] {
+        let plain = items.filter { $0.otherFiles == 0 }
+        let isOn = plain.isEmpty ? !allSelected : !plain.allSatisfy(\.isSelected)
+        isSelectedWhenEmpty = isOn
+        for index in items.indices where !isOn || items[index].otherFiles == 0 {
+            items[index].isSelected = isOn
+        }
+        return isOn ? items.filter { !$0.isSelected } : []
+    }
+
+    /// Returns the item when it stays unchecked until the person agrees to it.
+    mutating func toggle(_ itemID: UUID) -> [CleanItem] {
+        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return [] }
+        if items[index].otherFiles > 0 && !items[index].isSelected { return [items[index]] }
+        items[index].isSelected.toggle()
+        return []
     }
 }
 
