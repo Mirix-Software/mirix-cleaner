@@ -47,6 +47,7 @@ final class AppState {
     private static let showAICleanupMoonKey = "mirix.showAICleanupMoon"
     static let hideDockIconKey = "mirix.hideDockIcon"
     private static let aiAgeFilterDaysKey = "mirix.aiAgeFilterDays"
+    private static let projectBuildsAgeDaysKey = "mirix.projectBuildsAgeDays"
     private static let backgroundUpdateInitialDelaySeconds: UInt64 = 3
     private static let backgroundUpdateIntervalSeconds: TimeInterval = 6 * 60 * 60 // 6h
 
@@ -132,6 +133,16 @@ final class AppState {
     var cleanCategories: [CleanCategory] = []
     /// Browsers whose caches the last cleanup left, because they were still open.
     var browsersLeftOpen: [String] = []
+    /// Builds that the last cleanup left, because a program works with them.
+    var buildsLeftInUse: [String] = []
+    /// Zero is any age, also until the person chooses one.
+    var projectBuildsAgeDays: Int = UserDefaults.standard.integer(forKey: AppState.projectBuildsAgeDaysKey) {
+        didSet {
+            UserDefaults.standard.set(projectBuildsAgeDays, forKey: Self.projectBuildsAgeDaysKey)
+            // A list on the screen would show builds of another age.
+            if !cleanCategories.isEmpty { Task { await startCleanScan() } }
+        }
+    }
     var isEmptyingTrash: Bool = false
     @ObservationIgnored private var trashEmptyOverride: (expiresAt: TimeInterval, previousSize: Int64?, size: Int64)? = nil
 
@@ -700,7 +711,9 @@ final class AppState {
         if case .scanning = cleanPhase { return }
         if case .cleaning = cleanPhase { return }
         cleanPhase = .scanning(currentCategory: "Scanning caches...", bytesFound: 0, itemsFound: 0)
-        let results = await cleanService.scanAllCategories(staleDays: aiAgeFilterDays) { [weak self] category, bytes, count in
+        let results = await cleanService.scanAllCategories(
+            staleDays: aiAgeFilterDays, buildDays: projectBuildsAgeDays
+        ) { [weak self] category, bytes, count in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if case .scanning = self.cleanPhase {
@@ -768,6 +781,7 @@ final class AppState {
             }
         }
         browsersLeftOpen = result.openBrowsers
+        buildsLeftInUse = result.usedBuilds
         cleanCategories.showInTrash(await cleanService.itemsInTrash())
         dropEmptyCleanCategories()
 

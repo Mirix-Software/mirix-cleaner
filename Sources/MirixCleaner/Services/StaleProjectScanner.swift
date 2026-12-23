@@ -2,17 +2,22 @@ import Darwin
 import Foundation
 
 /// Finds folders that a project rebuilds by itself, such as `node_modules`, `target` or `.venv`, in projects nobody
-/// touched for a while. A folder counts only next to the file it is rebuilt from or with a tag of the program that made it.
+/// touched for a while or in all of them. A folder counts only next to the file it is rebuilt from or with a tag of the
+/// program that made it.
 struct StaleProjectScanner: Sendable {
     struct BuildFolder: Sendable {
         let path: String
         /// The repository around it, or the project itself when there is none. A build away from its project is on its own.
         let repository: String
+        /// The last change of the project, or of the build itself when any age counts.
         let lastActivity: Date
+        /// A program works with it. Only any age lists such a build.
+        var isInUse = false
     }
 
     let index: InstalledSoftwareIndex
     let foldersInUse: FoldersInUse
+    /// Zero is any age: a project may be in work, only its build matters.
     let staleDays: Int
     let now: Date
     /// The search does not go deeper after that many folders.
@@ -125,14 +130,21 @@ struct StaleProjectScanner: Sendable {
         // A repository is quiet as a whole: one package can wait for a month while its neighbour is being changed.
         let limit = now.addingTimeInterval(-TimeInterval(staleDays) * 86_400)
         return Array(Dictionary(grouping: builds, by: \.repository)).concurrentMap { repository, folders -> [BuildFolder] in
-            guard let repository, !foldersInUse.contains(repository), !index.isReferenced(repository),
-                  let last = Self.lastActivity(in: repository, builds: folders.map(\.path), stopAfter: limit), last <= limit else { return [] }
-            return folders.filter { build in
-                // The developer may use the app right from its build folder.
+            guard let repository, !index.isReferenced(repository) else { return [] }
+            let canGo = { (build: Folder) in
                 !Self.isCommitted(build.path, in: build.checkout) && !Self.holdsRepository(build.path)
                     && !Self.holdsSecrets(build.path) && !Self.holdsProject(build.path)
-                    && index.lastLaunch(in: build.path) ?? last <= limit
-            }.map {
+            }
+            guard staleDays > 0 else {
+                return folders.filter(canGo).map {
+                    let changed = Date(timeIntervalSince1970: Self.lastBuild(in: $0.path))
+                    return BuildFolder(path: $0.path, repository: repository, lastActivity: changed, isInUse: foldersInUse.contains($0.path))
+                }
+            }
+            guard !foldersInUse.contains(repository),
+                  let last = Self.lastActivity(in: repository, builds: folders.map(\.path), stopAfter: limit), last <= limit else { return [] }
+            // The developer may use the app right from its build folder.
+            return folders.filter { canGo($0) && index.lastLaunch(in: $0.path) ?? last <= limit }.map {
                 BuildFolder(path: $0.path, repository: repository, lastActivity: last)
             }
         }.flatMap { $0 }

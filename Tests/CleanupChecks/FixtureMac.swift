@@ -163,6 +163,6 @@ final class FixtureMac {
     /// Build folders that are offered, relative to home.
     func builds(inUse: [String] = [], staleDays: Int = 30, maxFolders: Int = 200_000) -> [String] {
         StaleProjectScanner(index: index, foldersInUse: FoldersInUse(paths: Set(inUse.map(path))), staleDays: staleDays, now: now, maxFolders: maxFolders)
-            .buildFolders(in: home).map { String($0.path.dropFirst(home.count + 1)) }.sorted()
+            .buildFolders(in: home).map { $0.path.dropFirst(home.count + 1) + ($0.isInUse ? " in use" : "") }.sorted()
     }
 }

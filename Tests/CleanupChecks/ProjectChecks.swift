@@ -8,6 +8,7 @@ enum ProjectChecks {
         usage()
         repositories()
         cargo()
+        anyAge()
     }
 
     /// Cargo puts a tag into its build folder, so it is found under any name and away from the project.
@@ -58,6 +59,8 @@ enum ProjectChecks {
             ".agent/tmp/501/task/scratch/target", ".agent/worktrees/shop/plugins/pay/target", ".cache/target", ".cargo-target", ".cargo/build",
             "builds/shared", "code/quiet/target-mac", "code/site/.claude/worktrees/fix/target", "rust-builds"
         ], "\(found)")
+        let all = mac.builds(staleDays: 0)
+        check("project: fresh builds of Cargo", Set(all).subtracting(found) == ["builds/fresh", "code/busy/target-mac"] && all.count == found.count + 2, "\(all)")
 
         // A package manager can fill a hidden folder with more folders than all projects have.
         let cache = FixtureMac()
@@ -68,6 +71,24 @@ enum ProjectChecks {
             cache.file("~/code/.store\(number)/a")
         }
         check("project: a large cache does not end the search", cache.builds(maxFolders: 20) == ["code/team/app/node_modules"], "\(cache.builds(maxFolders: 20))")
+    }
+
+    /// The project may be in work, but what no build creates again stays all the same.
+    private static func anyAge() {
+        let mac = FixtureMac()
+        for name in ["edited", "opened", "running", "job", "kept", "clone"] { project(mac, "~/code/\(name)", daysAgo: 0) }
+        mac.job("~/Library/LaunchAgents/bot.plist", ["ProgramArguments": ["/bin/sh", "-c", "cd ~/code/job && node src/index.js"]])
+        mac.file("~/code/kept/.git/index", gitIndex(version: 2, ["node_modules/a/index.js"]))
+        mac.file("~/code/clone/node_modules/@acme/ui/.git/HEAD")
+        mac.file("~/code/tool/Cargo.toml", daysAgo: 0)
+        mac.bundle("~/code/tool/target/release/bundle/macos/Tool.app", id: "com.me.tool")
+        mac.file("~/Library/Preferences/com.me.tool.plist", daysAgo: 2)
+        let inUse = ["~/code/opened/src/index.js", "~/code/running/node_modules/a/index.js"]
+        let found = mac.builds(inUse: inUse, staleDays: 0)
+        check("builds of any age", found == [
+            "code/edited/node_modules", "code/opened/node_modules", "code/running/node_modules in use", "code/tool/target"
+        ], "\(found)")
+        check("the same projects with an age limit", mac.builds(inUse: inUse, staleDays: 1).isEmpty)
     }
 
     private static func everyKindOfProject() {

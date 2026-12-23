@@ -108,6 +108,20 @@ struct CleanView: View {
         }
     }
 
+    /// What the last cleanup left and why.
+    private var leftNotes: [String] {
+        let browsers = state.browsersLeftOpen, builds = state.buildsLeftInUse
+        var notes: [String] = []
+        if !browsers.isEmpty {
+            let names = browsers.formatted(.list(type: .and))
+            notes.append(browsers.count == 1 ? "\(names) is still open, its cache was left" : "\(names) are still open, their caches were left")
+        }
+        if !builds.isEmpty {
+            notes.append(builds.count == 1 ? "The build \(builds[0]) is in use, it was left" : "\(builds.count) builds are in use, they were left")
+        }
+        return notes
+    }
+
     private var isBusy: Bool {
         switch state.cleanPhase {
         case .scanning, .cleaning: return true
@@ -216,9 +230,8 @@ struct CleanView: View {
                     .handCursor()
                 }
 
-                if !state.browsersLeftOpen.isEmpty {
-                    let names = state.browsersLeftOpen.formatted(.list(type: .and))
-                    Text(state.browsersLeftOpen.count == 1 ? "\(names) is still open, its cache was left" : "\(names) are still open, their caches were left")
+                ForEach(leftNotes, id: \.self) { note in
+                    Text(note)
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.58))
                 }
