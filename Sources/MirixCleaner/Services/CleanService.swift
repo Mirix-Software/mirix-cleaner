@@ -997,177 +997,24 @@ final class CleanService: @unchecked Sendable {
             }
 
             // Old AI sessions (unchecked by default, filtered by effectiveDays using real file timestamps).
-            let codexSessionsRoot = "\(homePath)/.codex/sessions"
-            if !Self.isSymlink(codexSessionsRoot),
-               let children = try? fm.contentsOfDirectory(atPath: codexSessionsRoot) {
-                detectedTools.insert("Codex")
-                let sessionPredicate: (String) -> Bool = { name in
-                    let lower = name.lowercased()
-                    return lower.hasSuffix(".jsonl") || lower.hasPrefix("rollout-")
-                }
-                for child in children where !child.hasPrefix(".") {
-                    let full = Self.normalizePath("\(codexSessionsRoot)/\(child)")
-                    guard !Self.isSymlink(full) else { continue }
-                    if Self.isDirectoryNoFollow(full), child.count == 4, child.allSatisfy(\.isNumber) {
-                        var rolloutFiles: [String] = []
-                        Self.collectMatchingFiles(under: full, maxDepth: 3, matching: sessionPredicate, into: &rolloutFiles)
-                        for file in rolloutFiles {
-                            let normFile = Self.normalizePath(file)
-                            guard guardEngine.allowsPath(
-                                normFile,
-                                snapshot: snapshot,
-                                allowExplicitAICleanupSubpaths: true,
-                                allowLocalICloudInstaller: false,
-                                checkRunningOwner: true
-                            ) else { continue }
-                            let days = Self.ageInDays(of: normFile, now: now)
-                            guard days >= effectiveDays else { continue }
-                            let size = FastDiskScanner.directorySizeSingleThread(atPath: normFile)
-                            guard size > 20_000 else { continue }
-                            let label = (normFile as NSString).lastPathComponent
-                            oldSessionEntries.append(AICleanupEntry(
-                                name: "Codex · \(label)",
-                                path: normFile,
-                                sizeBytes: size,
-                                ageDays: days,
-                                isSelected: false
-                            ))
-                        }
-                    } else {
-                        guard guardEngine.allowsPath(
-                            full,
-                            snapshot: snapshot,
-                            allowExplicitAICleanupSubpaths: true,
-                            allowLocalICloudInstaller: false,
-                            checkRunningOwner: true
-                        ) else { continue }
-                        guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3, filePredicate: sessionPredicate),
-                              days >= effectiveDays else {
-                            continue
-                        }
-                        let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
-                        guard size > 20_000 else { continue }
-                        oldSessionEntries.append(AICleanupEntry(
-                            name: "Codex · \(child)",
-                            path: full,
-                            sizeBytes: size,
-                            ageDays: days,
-                            isSelected: false
-                        ))
-                    }
-                }
-            }
-
-            // Old Claude Code *.jsonl transcripts inside ~/.claude/projects/*/ (never memory/ or non-jsonl settings).
-            let claudeProjectsRoot = "\(homePath)/.claude/projects"
-            if Self.isDirectoryNoFollow(claudeProjectsRoot),
-               let projectDirs = try? fm.contentsOfDirectory(atPath: claudeProjectsRoot) {
-                detectedTools.insert("Claude Code")
-                for project in projectDirs where !project.hasPrefix(".") {
-                    let projectPath = "\(claudeProjectsRoot)/\(project)"
-                    guard Self.isDirectoryNoFollow(projectPath),
-                          let entries = try? fm.contentsOfDirectory(atPath: projectPath) else { continue }
-                    for entry in entries where !entry.hasPrefix(".") && entry.lowercased() != "memory" && entry.lowercased().hasSuffix(".jsonl") {
-                        let full = Self.normalizePath("\(projectPath)/\(entry)")
-                        var st = stat()
-                        guard lstat(full, &st) == 0,
-                              (st.st_mode & S_IFMT) == S_IFREG,
-                              (st.st_flags & Self.sfDataless) == 0,
-                              guardEngine.allowsPath(
-                                  full,
-                                  snapshot: snapshot,
-                                  allowExplicitAICleanupSubpaths: true,
-                                  allowLocalICloudInstaller: false,
-                                  checkRunningOwner: true
-                              ) else {
-                            continue
-                        }
-                        let days = Self.ageInDays(of: full, now: now)
-                        guard days >= effectiveDays else { continue }
-                        let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
-                        guard size > 10_000 else { continue }
-                        oldSessionEntries.append(AICleanupEntry(
-                            name: "Claude · \(entry)",
-                            path: full,
-                            sizeBytes: size,
-                            ageDays: days,
-                            isSelected: false
-                        ))
-                    }
-                }
-            }
-
-            // Old Cursor agent-transcripts inside ~/.cursor/projects/*/agent-transcripts.
-            let cursorProjectsRoot = "\(homePath)/.cursor/projects"
-            if Self.isDirectoryNoFollow(cursorProjectsRoot),
-               let projectDirs = try? fm.contentsOfDirectory(atPath: cursorProjectsRoot) {
-                detectedTools.insert("Cursor")
-                let transcriptPredicate: (String) -> Bool = { name in
-                    let lower = name.lowercased()
-                    return lower.hasSuffix(".jsonl") || lower.hasSuffix(".json") || lower.hasSuffix(".txt")
-                }
-                for project in projectDirs where !project.hasPrefix(".") {
-                    let transcriptsDir = "\(cursorProjectsRoot)/\(project)/agent-transcripts"
-                    guard Self.isDirectoryNoFollow(transcriptsDir),
-                          let entries = try? fm.contentsOfDirectory(atPath: transcriptsDir) else { continue }
-                    for entry in entries where !entry.hasPrefix(".") {
-                        let full = Self.normalizePath("\(transcriptsDir)/\(entry)")
-                        guard !Self.isSymlink(full),
-                              guardEngine.allowsPath(
-                                  full,
-                                  snapshot: snapshot,
-                                  allowExplicitAICleanupSubpaths: true,
-                                  allowLocalICloudInstaller: false,
-                                  checkRunningOwner: true
-                              ) else {
-                            continue
-                        }
-                        guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3, filePredicate: transcriptPredicate),
-                              days >= effectiveDays else {
-                            continue
-                        }
-                        let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
-                        guard size > 10_000 else { continue }
-                        oldSessionEntries.append(AICleanupEntry(
-                            name: "Cursor · \(entry)",
-                            path: full,
-                            sizeBytes: size,
-                            ageDays: days,
-                            isSelected: false
-                        ))
-                    }
-                }
-            }
-
-            // Old VS Code Cline / Roo Code tasks.
-            let vscodeTaskRoots: [(label: String, path: String)] = [
-                ("Cline", "\(appSupport)/Code/User/globalStorage/saoudrizwan.claude-dev/tasks"),
-                ("Roo Code", "\(appSupport)/Code/User/globalStorage/rooveterinaryinc.roo-cline/tasks")
-            ]
-            for root in vscodeTaskRoots {
-                guard Self.isDirectoryNoFollow(root.path),
-                      let entries = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
-                detectedTools.insert(root.label)
-                for entry in entries where !entry.hasPrefix(".") {
-                    let full = Self.normalizePath("\(root.path)/\(entry)")
-                    guard !Self.isSymlink(full),
-                          guardEngine.allowsPath(
-                              full,
-                              snapshot: snapshot,
-                              allowExplicitAICleanupSubpaths: true,
-                              allowLocalICloudInstaller: false,
-                              checkRunningOwner: true
-                          ) else {
-                        continue
-                    }
-                    guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3),
-                          days >= effectiveDays else {
-                        continue
-                    }
+            var titles = AISessionTitles()
+            for store in AISessionStore.all {
+                let sessions = store.sessions(in: homePath)
+                if !sessions.isEmpty { detectedTools.insert(store.tool) }
+                for session in sessions {
+                    let full = Self.normalizePath(session)
+                    guard guardEngine.allowsPath(
+                        full,
+                        snapshot: snapshot,
+                        allowExplicitAICleanupSubpaths: true,
+                        allowLocalICloudInstaller: false,
+                        checkRunningOwner: true
+                    ) else { continue }
+                    guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3), days >= effectiveDays else { continue }
                     let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
-                    guard size > 20_000 else { continue }
+                    guard size > store.smallest else { continue }
                     oldSessionEntries.append(AICleanupEntry(
-                        name: "\(root.label) · \(entry)",
+                        name: "\(store.label) · \(titles.title(of: full) ?? (full as NSString).lastPathComponent)",
                         path: full,
                         sizeBytes: size,
                         ageDays: days,

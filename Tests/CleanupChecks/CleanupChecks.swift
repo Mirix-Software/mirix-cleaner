@@ -27,6 +27,7 @@ enum CleanupChecks {
         await browserCaches()
         await openBrowsers()
         await openFirefox()
+        await geminiFolder()
     }
 
     // MARK: - Checks
