@@ -184,23 +184,51 @@ static int cmd_set(io_connect_t conn, const char *preset) {
         fprintf(stderr, "No fans detected\n");
         return 1;
     }
+    if (fan_count > 4) fan_count = 4;
 
     if (strcmp(preset, "auto") == 0) {
+        int ok_count = 0;
+        int failed = 0;
         for (int i = 0; i < fan_count; i++) {
-            char kMd[5]; snprintf(kMd, sizeof(kMd), "F%dMd", i);
-            smc_write_float_or_fpe2(conn, kMd, 0.0);
+            char kMd[5];
+            snprintf(kMd, sizeof(kMd), "F%dMd", i);
+            if (smc_write_float_or_fpe2(conn, kMd, 0.0) == 0) {
+                ok_count++;
+            } else {
+                failed++;
+            }
         }
-        smc_write_float_or_fpe2(conn, "Ftst", 0.0);
+        int r_ftst = smc_write_float_or_fpe2(conn, "Ftst", 0.0);
+        if (r_ftst != 0) {
+            failed++;
+        }
+        if (failed > 0 || ok_count != fan_count) {
+            fprintf(stderr, "Failed to restore auto fan control (ok=%d/%d, ftst=%d)\n", ok_count, fan_count, r_ftst);
+            return 1;
+        }
         return 0;
     }
 
-    double ratio = strcmp(preset, "max") == 0 ? 1.0 : 0.58; // cool = 58%, max = 100%
+    double ratio;
+    if (strcmp(preset, "max") == 0) {
+        ratio = 1.0;
+    } else if (strcmp(preset, "cool") == 0) {
+        ratio = 0.58;
+    } else {
+        fprintf(stderr, "Unknown preset: %s\n", preset);
+        return 1;
+    }
 
     // Apple Silicon requires Ftst=1 to unlock manual fan speed control
-    smc_write_float_or_fpe2(conn, "Ftst", 1.0);
+    int r_ftst = smc_write_float_or_fpe2(conn, "Ftst", 1.0);
+    if (r_ftst != 0) {
+        fprintf(stderr, "Failed to enable manual fan control (ftst=%d)\n", r_ftst);
+        return 1;
+    }
     usleep(120000);
 
-    int any_ok = 0;
+    int ok_count = 0;
+    int failed = 0;
     for (int i = 0; i < fan_count; i++) {
         char kMn[5], kMx[5], kTg[5], kMd[5];
         snprintf(kMn, sizeof(kMn), "F%dMn", i);
@@ -215,9 +243,17 @@ static int cmd_set(io_connect_t conn, const char *preset) {
 
         int r1 = smc_write_float_or_fpe2(conn, kMd, 1.0);
         int r2 = smc_write_float_or_fpe2(conn, kTg, target);
-        if (r1 == 0 || r2 == 0) any_ok = 1;
+        if (r1 == 0 && r2 == 0) {
+            ok_count++;
+        } else {
+            failed++;
+            fprintf(stderr, "Failed to set fan %d (mode=%d, target=%d)\n", i, r1, r2);
+        }
     }
-    return any_ok ? 0 : 2;
+    if (ok_count == 0) {
+        (void)smc_write_float_or_fpe2(conn, "Ftst", 0.0);
+    }
+    return (failed == 0 && ok_count == fan_count) ? 0 : 1;
 }
 
 int main(int argc, char **argv) {

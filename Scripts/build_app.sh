@@ -12,40 +12,7 @@ APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 BUILD_DIR="$PROJECT_DIR/.build"
 mkdir -p "$BUILD_DIR"
 
-SWIFTC_FLAGS=(
-    -O
-    -parse-as-library
-    -target arm64-apple-macosx14.0
-    -swift-version 5
-    -framework SwiftUI
-    -framework AppKit
-    -framework SceneKit
-    -framework CFNetwork
-    -framework IOKit
-    -framework CoreAudio
-    -framework AVFoundation
-    -framework CoreServices
-    -framework ServiceManagement
-    -framework CoreWLAN
-)
-
-# Handle stale macOS CLT duplicate module.modulemap without modifying system files
-if [[ -f "/Library/Developer/CommandLineTools/usr/include/swift/module.modulemap" && -f "/Library/Developer/CommandLineTools/usr/include/swift/bridging.modulemap" ]]; then
-    VFS_DIR="$BUILD_DIR/vfs"
-    mkdir -p "$VFS_DIR"
-    printf "// masked stale duplicate modulemap\n" > "$VFS_DIR/empty.modulemap"
-    cat > "$VFS_DIR/overlay.yaml" <<YAML
-version: 0
-roots:
-  - name: "/Library/Developer/CommandLineTools/usr/include/swift"
-    type: directory
-    contents:
-      - name: "module.modulemap"
-        type: file
-        external-contents: "$VFS_DIR/empty.modulemap"
-YAML
-    SWIFTC_FLAGS+=(-vfsoverlay "$VFS_DIR/overlay.yaml" -Xcc -ivfsoverlay -Xcc "$VFS_DIR/overlay.yaml")
-fi
+source "$PROJECT_DIR/Scripts/compile_swift.sh"
 
 SWIFT_FILES=()
 while IFS= read -r f; do
@@ -54,7 +21,7 @@ done < <(find "$PROJECT_DIR/Sources/MirixCleaner" -name "*.swift" | sort)
 
 echo "==> Compiling ${#SWIFT_FILES[@]} Swift files for $APP_NAME..."
 BIN_PATH="$BUILD_DIR/$BIN_NAME"
-swiftc "${SWIFTC_FLAGS[@]}" "${SWIFT_FILES[@]}" -o "$BIN_PATH"
+compile_swift "$BIN_PATH" -O -parse-as-library -- "${SWIFT_FILES[@]}"
 
 echo "==> Packaging $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
@@ -65,7 +32,7 @@ cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
 # Build native AppleSMC telemetry & fan control helper binary
 if [[ -f "$PROJECT_DIR/Sources/SMCHelper/mirix-smc.c" ]]; then
     echo "==> Compiling mirix-smc helper..."
-    clang -O2 -arch arm64 -framework IOKit "$PROJECT_DIR/Sources/SMCHelper/mirix-smc.c" -o "$APP_BUNDLE/Contents/MacOS/mirix-smc"
+    clang -O2 -arch arm64 -mmacosx-version-min=14.0 -framework IOKit "$PROJECT_DIR/Sources/SMCHelper/mirix-smc.c" -o "$APP_BUNDLE/Contents/MacOS/mirix-smc"
     chmod +x "$APP_BUNDLE/Contents/MacOS/mirix-smc"
 fi
 cp "$PROJECT_DIR/Sources/MirixCleaner/Resources/"*.png "$APP_BUNDLE/Contents/Resources/" 2>/dev/null || true

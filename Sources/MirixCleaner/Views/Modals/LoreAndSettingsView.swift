@@ -39,7 +39,7 @@ struct AboutModalView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(NavigationTab.allCases) { tab in
                             HStack(spacing: 18) {
-                                PlanetSceneView(planet: tab.planet, isFastSpinning: false, interactiveDrag: false)
+                                PlanetSceneView(planet: tab.planet, isFastSpinning: false, interactiveDrag: false, compactRender: true)
                                     .frame(width: 48, height: 48)
                                     .allowsHitTesting(false)
 
@@ -226,10 +226,19 @@ struct SettingsModalView: View {
             }
             rowDivider
 
-            settingRow(title: "Cache removal", subtitle: "Move to Trash removes selected items safely; Delete permanently removes them directly") {
+            settingRow(title: "Cache removal", subtitle: "Items wait in Trash only while the Trash row is unchecked in Clean") {
                 styledCapsuleMenu(title: state.moveCachesToTrash ? "Move to Trash" : "Delete permanently") {
                     Button("Move to Trash") { state.moveCachesToTrash = true }
                     Button("Delete permanently") { state.moveCachesToTrash = false }
+                }
+            }
+            rowDivider
+
+            settingRow(title: "Stale items age", subtitle: "Age threshold for AI sessions, worktrees, app leftovers, and project builds") {
+                styledCapsuleMenu(title: "\(state.aiAgeFilterDays) days") {
+                    ForEach([7, 14, 30, 60, 90], id: \.self) { days in
+                        Button("\(days) days") { state.aiAgeFilterDays = days }
+                    }
                 }
             }
             rowDivider

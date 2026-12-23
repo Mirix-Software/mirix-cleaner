@@ -7,6 +7,20 @@ enum CleanPhase: Equatable, Sendable {
     case reviewing
     case cleaning(currentItem: String, progress: Double)
     case completed(freedBytes: Int64, removedItems: Int)
+
+    /// The phase without its payload, so progress ticks do not count as a phase change for animations.
+    enum Stage: Hashable { case idle, scanning, found, reviewing, cleaning, completed }
+
+    var stage: Stage {
+        switch self {
+        case .idle: return .idle
+        case .scanning: return .scanning
+        case .found: return .found
+        case .reviewing: return .reviewing
+        case .cleaning: return .cleaning
+        case .completed: return .completed
+        }
+    }
 }
 
 enum CleanItemAction: Sendable, Hashable {
@@ -27,6 +41,12 @@ struct CleanItem: Identifiable, Hashable, Sendable {
     let detail: String
     let requiresAdmin: Bool
     let action: CleanItemAction
+    /// Set for items offered because nobody uses them. The cleanup skips the item when anything inside is newer.
+    let unchangedSince: Date?
+    /// The project around a build. It has to stay unused as well.
+    let project: String?
+    /// Files in an archive that do not belong to the program in it. Such an archive is asked about before it is checked.
+    let otherFiles: Int
     var isSelected: Bool
 
     init(
@@ -37,6 +57,9 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         detail: String = "",
         requiresAdmin: Bool = false,
         action: CleanItemAction = .removePath,
+        unchangedSince: Date? = nil,
+        project: String? = nil,
+        otherFiles: Int = 0,
         isSelected: Bool = true
     ) {
         self.id = id
@@ -46,8 +69,25 @@ struct CleanItem: Identifiable, Hashable, Sendable {
         self.detail = detail
         self.requiresAdmin = requiresAdmin
         self.action = action
+        self.unchangedSince = unchangedSince
+        self.project = project
+        self.otherFiles = otherFiles
         self.isSelected = isSelected
     }
+
+    func with(sizeBytes: Int64) -> CleanItem {
+        CleanItem(
+            id: id, name: name, path: path, sizeBytes: sizeBytes, detail: detail,
+            requiresAdmin: requiresAdmin, action: action, unchangedSince: unchangedSince, project: project,
+            otherFiles: otherFiles, isSelected: isSelected
+        )
+    }
+}
+
+/// A browser that works with its cache now, so it has to be quit before the cleanup.
+struct OpenBrowser: Hashable, Sendable {
+    let name: String
+    let sizeBytes: Int64
 }
 
 struct CleanCategory: Identifiable, Sendable {
@@ -58,6 +98,13 @@ struct CleanCategory: Identifiable, Sendable {
     let iconName: String
     var items: [CleanItem]
     var isExpanded: Bool = false
+    /// Checkbox state while the row has no items. Only Trash stays visible empty, because the cleanup itself fills it.
+    var isSelectedWhenEmpty: Bool = false
+    /// Shown instead of a size while the row has no items.
+    var emptyLabel: String = "Empty"
+
+    /// Data of removed apps. Unlike caches and builds, nothing can create it again.
+    var holdsUserData: Bool { id == "app_leftovers" }
 
     var totalBytes: Int64 {
         items.reduce(0) { $0 + $1.sizeBytes }
@@ -72,11 +119,51 @@ struct CleanCategory: Identifiable, Sendable {
     }
 
     var allSelected: Bool {
-        !items.isEmpty && items.allSatisfy(\.isSelected)
+        items.isEmpty ? isSelectedWhenEmpty : items.allSatisfy(\.isSelected)
     }
 
     var partiallySelected: Bool {
         selectedCount > 0 && selectedCount < items.count
+    }
+
+    /// Checks everything, or clears it when everything is checked. Archives with other files in them are never checked along
+    /// with the rest, the ones that were left out are returned.
+    mutating func toggleAll() -> [CleanItem] {
+        let plain = items.filter { $0.otherFiles == 0 }
+        let isOn = plain.isEmpty ? !allSelected : !plain.allSatisfy(\.isSelected)
+        isSelectedWhenEmpty = isOn
+        for index in items.indices where !isOn || items[index].otherFiles == 0 {
+            items[index].isSelected = isOn
+        }
+        return isOn ? items.filter { !$0.isSelected } : []
+    }
+
+    /// Returns the item when it stays unchecked until the person agrees to it.
+    mutating func toggle(_ itemID: UUID) -> [CleanItem] {
+        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return [] }
+        if items[index].otherFiles > 0 && !items[index].isSelected { return [items[index]] }
+        items[index].isSelected.toggle()
+        return []
+    }
+}
+
+extension [CleanCategory] {
+    /// Selected data of removed apps that a cleanup deletes right away instead of leaving it in Trash.
+    func userDataDeletedForGood(moveToTrash: Bool) -> [CleanItem] {
+        let emptiesTrash = first { $0.id == "trash" }?.allSelected == true
+        guard emptiesTrash || !moveToTrash else { return [] }
+        return filter(\.holdsUserData).flatMap(\.items).filter(\.isSelected)
+    }
+
+    /// Whatever is in Trash after a cleanup was kept there on purpose or was not selected. The row shows it unchecked, so the
+    /// next cleanup of the same list does not empty it silently.
+    mutating func showInTrash(_ items: [CleanItem]) {
+        guard let trash = firstIndex(where: { $0.id == "trash" }) else { return }
+        self[trash].items = items.map { item in
+            var item = item
+            item.isSelected = false
+            return item
+        }
     }
 }
 
@@ -147,5 +234,13 @@ struct AICleanupGroup: Identifiable, Sendable {
 
     var isSelected: Bool {
         !entries.isEmpty && entries.contains(where: \.isSelected)
+    }
+
+    var allSelected: Bool {
+        !entries.isEmpty && entries.allSatisfy(\.isSelected)
+    }
+
+    var partiallySelected: Bool {
+        selectedCount > 0 && selectedCount < entries.count
     }
 }

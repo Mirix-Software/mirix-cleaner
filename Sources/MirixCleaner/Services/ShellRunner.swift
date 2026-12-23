@@ -237,7 +237,15 @@ enum ShellRunner {
             "\(home)/.claude",
             "\(home)/.claude.json",
             "\(home)/claude",
-            "\(home)/.t3"
+            "\(home)/.t3",
+            "\(home)/.codex",
+            "\(home)/.gemini",
+            "\(home)/Library/HTTPStorages",
+            "\(home)/Library/WebKit",
+            "\(home)/Library/Application Scripts",
+            "\(home)/Library/Preferences/ByHost",
+            "\(home)/Library/Logs",
+            "\(home)/Library/Saved Application State"
         ].map { $0.lowercased() })
         guard !protectedRoots.contains(lower) else { return false }
 
@@ -272,30 +280,37 @@ enum ShellRunner {
         return true
     }
 
-    static func removeItem(atPath path: String, moveToTrash: Bool) -> Bool {
-        guard isSafeRemovalPath(path) else { return false }
+    static func removeItemReturningTrashedPath(atPath path: String, moveToTrash: Bool) -> (removed: Bool, trashedPath: String?) {
+        guard isSafeRemovalPath(path) else { return (false, nil) }
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return (false, nil) }
+        let url = URL(fileURLWithPath: path, isDirectory: (st.st_mode & S_IFMT) == S_IFDIR)
         let fm = FileManager.default
-        guard fm.fileExists(atPath: path) else { return false }
-        let url = URL(fileURLWithPath: path)
         do {
             if moveToTrash {
-                try fm.trashItem(at: url, resultingItemURL: nil)
+                var trashedURL: NSURL?
+                try fm.trashItem(at: url, resultingItemURL: &trashedURL)
+                return (true, trashedURL?.path)
             } else {
                 try fm.removeItem(at: url)
+                return (true, nil)
             }
-            return true
         } catch {
-            // Fallback: try direct removal if trash failed on /private/var/folders
-            if moveToTrash && path.hasPrefix("/private/var/folders") {
+            // Fallback: try direct removal if trash failed on /private/var/folders or /var/folders
+            if moveToTrash && (path.hasPrefix("/private/var/folders/") || path.hasPrefix("/var/folders/")) {
                 do {
                     try fm.removeItem(at: url)
-                    return true
+                    return (true, nil)
                 } catch {
-                    return false
+                    return (false, nil)
                 }
             }
-            return false
+            return (false, nil)
         }
+    }
+
+    static func removeItem(atPath path: String, moveToTrash: Bool) -> Bool {
+        removeItemReturningTrashedPath(atPath: path, moveToTrash: moveToTrash).removed
     }
 
     @MainActor

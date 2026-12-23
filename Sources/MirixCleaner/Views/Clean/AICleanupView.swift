@@ -2,6 +2,8 @@ import SwiftUI
 
 struct AICleanupView: View {
     @Bindable var state: AppState
+    @State private var expandedFullGroups: Set<String> = []
+    private let initialEntryLimit = 30
     private var palette: PlanetPalette { AppTheme.aiCleanupPalette }
 
     var body: some View {
@@ -12,6 +14,7 @@ struct AICleanupView: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea()
+            .movesInactiveWindow()
 
             VStack(spacing: 0) {
                 // Header
@@ -49,6 +52,7 @@ struct AICleanupView: View {
                     .background(RoundedRectangle(cornerRadius: 10).fill(AppTheme.emerald.opacity(0.14)))
                     .padding(.horizontal, 36)
                     .padding(.bottom, 12)
+                    .transition(.opacity)
                 }
 
                 if state.aiIsScanning {
@@ -56,10 +60,12 @@ struct AICleanupView: View {
                     VStack(spacing: 14) {
                         PlanetSceneView(planet: .moon, isFastSpinning: true)
                             .frame(width: 72, height: 72)
+                            .keepsWindowStill()
                         Text("Scanning AI tool caches, sessions and worktrees...")
                             .font(.system(size: 13))
                             .foregroundStyle(Color.white.opacity(0.62))
                     }
+                    .transition(.phaseSwap)
                     Spacer()
                 } else {
                     ScrollView {
@@ -74,6 +80,7 @@ struct AICleanupView: View {
                         .padding(.horizontal, 36)
                         .padding(.bottom, 20)
                     }
+                    .transition(.phaseSwap)
                 }
 
                 // Footer
@@ -99,6 +106,8 @@ struct AICleanupView: View {
                 .padding(.vertical, 16)
                 .background(Color.black.opacity(0.14))
             }
+            .animation(.easeInOut(duration: 0.25), value: state.aiIsScanning)
+            .animation(.easeInOut(duration: 0.22), value: state.aiCompletionBanner)
         }
     }
 
@@ -145,7 +154,8 @@ struct AICleanupView: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 SoftCheckbox(
-                    isChecked: group.isSelected,
+                    isChecked: group.allSelected,
+                    isPartial: group.partiallySelected,
                     tint: palette.checkboxFill
                 ) {
                     state.toggleAIGroup(group.id)
@@ -174,7 +184,7 @@ struct AICleanupView: View {
 
                 if group.supportsAgeFilter {
                     Menu {
-                        ForEach([30, 60, 90], id: \.self) { days in
+                        ForEach([7, 14, 30, 60, 90], id: \.self) { days in
                             Button("Older than \(days) days") {
                                 state.aiAgeFilterDays = days
                                 Task { await state.scanAICleanup() }
@@ -197,7 +207,7 @@ struct AICleanupView: View {
                     .handCursor()
                 }
 
-                Text(ByteFormatter.format(group.totalBytes))
+                Text(ByteFormatter.format(group.selectedBytes > 0 ? group.selectedBytes : group.totalBytes))
                     .font(AppTheme.monoFont(size: 12.5, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.88))
                     .frame(minWidth: 74, alignment: .trailing)
@@ -218,9 +228,13 @@ struct AICleanupView: View {
             }
 
             if group.isExpanded && !group.entries.isEmpty {
+                let isShowingAll = expandedFullGroups.contains(group.id)
+                let displayedEntries = isShowingAll ? group.entries : Array(group.entries.prefix(initialEntryLimit))
+                let hiddenCount = max(0, group.entries.count - displayedEntries.count)
+
                 Divider().overlay(Color.white.opacity(0.05))
-                VStack(spacing: 0) {
-                    ForEach(group.entries.prefix(30)) { entry in
+                LazyVStack(spacing: 0) {
+                    ForEach(displayedEntries) { entry in
                         HStack(spacing: 10) {
                             SoftCheckbox(
                                 isChecked: entry.isSelected,
@@ -232,7 +246,7 @@ struct AICleanupView: View {
                             Text(entry.name)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(Color.white.opacity(0.85))
-                                .frame(width: 185, alignment: .leading)
+                                .frame(width: group.section == .sessions ? 340 : 185, alignment: .leading)
                                 .lineLimit(1)
                             Text(ShellRunner.displayPath(entry.path))
                                 .font(AppTheme.monoFont(size: 11))
@@ -251,6 +265,34 @@ struct AICleanupView: View {
                                 ShellRunner.revealInFinder(path: entry.path)
                             }
                         }
+                    }
+
+                    if hiddenCount > 0 {
+                        Button {
+                            expandedFullGroups.insert(group.id)
+                        } label: {
+                            Text("Show \(hiddenCount) more items")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(palette.linkColor)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 41)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .handCursor()
+                    } else if isShowingAll && group.entries.count > initialEntryLimit {
+                        Button {
+                            expandedFullGroups.remove(group.id)
+                        } label: {
+                            Text("Show fewer")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.55))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 41)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .handCursor()
                     }
                 }
                 .padding(.vertical, 6)

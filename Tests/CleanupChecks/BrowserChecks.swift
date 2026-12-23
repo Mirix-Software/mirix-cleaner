@@ -1,0 +1,122 @@
+import Foundation
+import os
+
+/// Caches of browsers, also of browsers that are open. Real browsers are never started, quit or cleaned here.
+extension CleanupChecks {
+    static func browserCaches() async {
+        let mac = FixtureMac(home: home)
+        // A real cache has thousands of files in one folder.
+        mac.browser("Zorblax/Zorbrowser", files: 1_500)
+        mac.browser("com.quibble.ZorbrowserNext")
+        // A crash leaves the lock behind, no process has this number.
+        try! FileManager.default.createSymbolicLink(
+            atPath: "\(home)/Library/Application Support/com.quibble.ZorbrowserNext/SingletonLock", withDestinationPath: "some-mac.local-99999999"
+        )
+        mac.file("~/Library/Application Support/Snarkfox/profiles.ini")
+        mac.file("~/Library/Application Support/Snarkfox/Profiles/a.default/key4.db")
+        mac.file("~/Library/Caches/Snarkfox/Profiles/a.default/cache2/entries/A", Data(count: 300_000))
+        mac.file("~/Library/Containers/com.apple.Safari/Data/Library/Caches/com.apple.Safari/WebKitCache/Version 17/Blobs/a", Data(count: 300_000))
+        // A program with a web view inside is not a browser.
+        mac.file("~/Library/Application Support/Quibble/Local State")
+        mac.file("~/Library/Application Support/Quibble/Preferences")
+        let items = await scan(mac).first { $0.id == "browsers" }?.items ?? []
+        let names = items.map(\.name).sorted()
+        check("browsers: found by their folders", names == [
+            "Safari · WebKitCache", "Snarkfox · Profiles", "Zorbrowser (Default) GPUCache", "Zorbrowser · Default",
+            "ZorbrowserNext (Default) GPUCache", "ZorbrowserNext · Default"
+        ], "\(names)")
+        // The Safari of this Mac may be open.
+        let closed = items.filter { !$0.name.hasPrefix("Safari") }
+        check("browsers: closed ones", closed.allSatisfy { $0.isSelected && !$0.detail.hasPrefix("open now") }, "\(closed.map(\.detail))")
+    }
+
+    static func openBrowsers() async {
+        // What the browser does when it is asked to quit.
+        for answer in ["not asked", "quits", "stays"] {
+            let mac = FixtureMac(home: home)
+            let cache = "\(home)/Library/Caches/Zorblax/Zorbrowser/Default", other = "\(home)/Library/Caches/com.zorblax.free"
+            let lock = "\(home)/Library/Application Support/Zorblax/Zorbrowser/SingletonLock"
+            mac.browser("Zorblax/Zorbrowser")
+            mac.file("~/Library/Caches/com.zorblax.free/data", Data(count: 200_000), daysAgo: 1)
+            try! FileManager.default.createSymbolicLink(atPath: lock, withDestinationPath: "some-mac.local-\(getpid())")
+            let found = await scan(mac)
+            let row = found.flatMap(\.items).first { $0.path == cache }
+            check("browsers: an open one is listed", row?.isSelected == true && row?.detail.hasPrefix("open now · ") == true, row?.detail ?? "")
+
+            let app = URL(fileURLWithPath: "/Applications/Zorbrowser.app")
+            let log = OSAllocatedUnfairLock(initialState: [String]())
+            let service = CleanService(browserRestarter: BrowserRestarter(
+                quit: { processes, _ in
+                    log.withLock { $0.append("quit \(processes == [getpid()])") }
+                    guard answer == "quits" else { return [] }
+                    try? FileManager.default.removeItem(atPath: lock)
+                    return [app]
+                },
+                open: { app, arguments in
+                    log.withLock { $0.append("open \(app.lastPathComponent) \(arguments) \(exists(cache)) \(exists(other))") }
+                    // The browser starts a new cache at once.
+                    mac.file("~/Library/Caches/Zorblax/Zorbrowser/Default/Cache/Cache_Data/index")
+                }
+            ))
+            let asked = await service.openBrowsers(in: found)
+            check("browsers: the question", asked.map(\.name) == ["Zorbrowser"] && asked[0].sizeBytes > 300_000, "\(asked)")
+            let result = await service.executeClean(
+                categories: found, moveToTrash: true, quitting: answer == "not asked" ? [] : ["Zorbrowser"]
+            ) { _, _ in }
+            let steps = log.withLock { $0 }
+            if answer == "quits" {
+                check("browsers: quit, cleaned and opened again",
+                      steps == ["quit true", #"open Zorbrowser.app ["--restore-last-session"] false true"#], "\(steps)")
+                check("browsers: the old cache is reported as removed although a new one exists",
+                      result.removedPaths.contains(cache) && exists(cache) && result.openBrowsers.isEmpty && !exists(other), "\(result)")
+            } else {
+                check("browsers: \(answer), the cache is left",
+                      steps == (answer == "stays" ? ["quit true"] : []) && result.openBrowsers == ["Zorbrowser"]
+                      && !result.removedPaths.contains(cache) && exists("\(cache)/Cache/Cache_Data/f_0") && !exists(other), "\(steps) \(result)")
+            }
+        }
+    }
+
+    /// Firefox has no argument for old tabs. A preference that it clears by itself brings them back.
+    static func openFirefox() async {
+        let mac = FixtureMac(home: home)
+        let support = "~/Library/Application Support/Snarkfox"
+        mac.file("\(support)/profiles.ini")
+        for profile in ["open", "other"] {
+            mac.file("\(support)/Profiles/\(profile)/.parentlock")
+            mac.file("\(support)/Profiles/\(profile)/prefs.js", text: "user_pref(\"a\", 1);")
+        }
+        mac.file("~/Library/Caches/Snarkfox/Profiles/open/cache2/entries/A", Data(count: 300_000))
+        let found = await scan(mac)
+
+        // Another process has to hold the lock, a process does not see its own ones.
+        let firefox = Process(), output = Pipe()
+        firefox.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        firefox.arguments = [
+            "-e", "use Fcntl; $| = 1; open(F, '+<', $ARGV[0]); $l = pack('qqiss', 0, 0, 0, F_WRLCK, 0); fcntl(F, F_SETLK, $l) or die; print 'ok'; sleep 60;",
+            mac.path("\(support)/Profiles/open/.parentlock")
+        ]
+        firefox.standardOutput = output
+        try! firefox.run()
+        _ = output.fileHandleForReading.readData(ofLength: 2)
+        let process = firefox.processIdentifier
+        let service = CleanService(browserRestarter: BrowserRestarter(
+            quit: { processes, _ in
+                guard processes == [process] else { return [] }
+                firefox.terminate()
+                firefox.waitUntilExit()
+                return [URL(fileURLWithPath: "/Applications/Snarkfox.app")]
+            },
+            open: { _, arguments in mac.file("~/opened", text: "\(arguments)") }
+        ))
+        let asked = await service.openBrowsers(in: found)
+        check("browsers: an open Firefox", asked.map(\.name) == ["Snarkfox"], "\(asked)")
+        _ = await service.executeClean(categories: found, moveToTrash: true, quitting: ["Snarkfox"]) { _, _ in }
+        firefox.terminate()
+        func read(_ path: String) -> String { (try? String(contentsOfFile: mac.path(path), encoding: .utf8)) ?? "" }
+        let preferences = ["open", "other"].map { read("\(support)/Profiles/\($0)/prefs.js") }
+        check("browsers: Firefox opens with its tabs", read("~/opened") == "[]" && !exists("\(home)/Library/Caches/Snarkfox/Profiles")
+            && preferences == ["user_pref(\"a\", 1);\nuser_pref(\"browser.sessionstore.resume_session_once\", true);\n", "user_pref(\"a\", 1);"],
+              "\(read("~/opened")) \(preferences)")
+    }
+}

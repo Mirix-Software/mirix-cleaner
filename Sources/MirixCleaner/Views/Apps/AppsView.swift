@@ -3,6 +3,7 @@ import SwiftUI
 struct AppsView: View {
     @Bindable var state: AppState
     @Namespace private var subTabNS
+    @State private var showingUninstallConfirm = false
     private var palette: PlanetPalette { AppTheme.palette(for: .apps) }
 
     var body: some View {
@@ -44,6 +45,7 @@ struct AppsView: View {
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.06)))
                 .padding(.horizontal, 36)
                 .padding(.bottom, 10)
+                .transition(.opacity)
             }
 
             switch state.appsSubTab {
@@ -55,6 +57,7 @@ struct AppsView: View {
                 startupContent
             }
         }
+        .animation(.easeInOut(duration: 0.22), value: state.appsNotice)
         .onAppear {
             state.loadAppsIfNeeded()
         }
@@ -65,6 +68,36 @@ struct AppsView: View {
             case .startup: state.loadStartupIfNeeded()
             }
         }
+        .alert(
+            uninstallConfirmTitle,
+            isPresented: $showingUninstallConfirm
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button("Uninstall \(state.selectedApps.count)", role: .destructive) {
+                Task { await state.removeSelectedApps() }
+            }
+        } message: {
+            Text(uninstallConfirmMessage)
+        }
+    }
+
+    private var uninstallConfirmTitle: String {
+        let count = state.selectedApps.count
+        if count == 1, let only = state.selectedApps.first {
+            return "Uninstall \(only.name)?"
+        }
+        return "Uninstall \(count) apps?"
+    }
+
+    private var uninstallConfirmMessage: String {
+        let selected = state.selectedApps
+        let names = selected.prefix(8).map(\.name)
+        let extraCount = selected.count - names.count
+        let namesLine = extraCount > 0
+            ? names.joined(separator: ", ") + ", and \(extraCount) more"
+            : names.joined(separator: ", ")
+        let sizeText = ByteFormatter.format(state.selectedAppsTotalRemovalBytes)
+        return "\(namesLine)\n\nSelected files (\(sizeText)) will be moved to Trash. Running apps will be asked to quit gracefully."
     }
 
     private var toolbar: some View {
@@ -103,6 +136,13 @@ struct AppsView: View {
                 switch state.appsSubTab {
                 case .uninstall: return state.isRemovingApps || state.isLoadingApps
                 case .updates: return state.isLoadingUpdates || state.isLoadingApps
+                case .startup: return state.isLoadingStartup || !state.togglingStartupIDs.isEmpty
+                }
+            }()
+            let isRefreshing: Bool = {
+                switch state.appsSubTab {
+                case .uninstall: return state.isLoadingApps
+                case .updates: return state.isLoadingUpdates
                 case .startup: return state.isLoadingStartup
                 }
             }()
@@ -118,13 +158,20 @@ struct AppsView: View {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.62))
+                    .opacity(isRefreshing ? 0 : 1)
+                    .overlay {
+                        if isRefreshing {
+                            ProgressView().controlSize(.small).scaleEffect(0.85)
+                        }
+                    }
                     .frame(width: 28, height: 28)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .handCursor(!refreshDisabled)
             .disabled(refreshDisabled)
-            .opacity(refreshDisabled ? 0.4 : 1)
+            .opacity(refreshDisabled && !isRefreshing ? 0.4 : 1)
+            .animation(.easeInOut(duration: 0.2), value: isRefreshing)
 
             Spacer()
 
@@ -312,7 +359,9 @@ struct AppsView: View {
                         height: 44,
                         isDisabled: state.isRemovingApps || state.isLoadingApps
                     ) {
-                        Task { await state.removeSelectedApps() }
+                        if !state.selectedApps.isEmpty {
+                            showingUninstallConfirm = true
+                        }
                     }
                 }
                 .padding(.horizontal, 36)
@@ -322,33 +371,28 @@ struct AppsView: View {
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: state.selectedApps.isEmpty)
+        .animation(.easeInOut(duration: 0.25), value: state.installedApps.isEmpty)
     }
 
     // MARK: - Updates Tab
 
     private var updatesContent: some View {
         VStack(spacing: 0) {
-            if state.isLoadingUpdates {
-                Spacer()
-                VStack(spacing: 12) {
-                    ProgressView().tint(.white.opacity(0.7))
-                    Text("Checking Homebrew Cask updates...")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color.white.opacity(0.58))
-                }
-                Spacer()
-            } else if state.appUpdates.isEmpty {
+            if state.appUpdates.isEmpty {
                 Spacer(minLength: 48)
-                CelestialPlanetView(planet: .mars, size: 236, isScanning: false)
+                CelestialPlanetView(planet: .mars, size: 236, isScanning: state.isLoadingUpdates)
                     .padding(.bottom, 34)
                 VStack(spacing: 8) {
-                    Text("All Homebrew apps are up to date")
+                    Text(state.isLoadingUpdates ? "Checking Homebrew Cask updates..." : "All Homebrew apps are up to date")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Color.white)
                     Text("Click refresh to check for new cask versions.")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.55))
+                        .opacity(state.isLoadingUpdates ? 0 : 1)
                 }
+                .id(state.isLoadingUpdates)
+                .transition(.phaseSwap)
                 Spacer(minLength: 36)
             } else {
                 HStack(spacing: 8) {
@@ -422,8 +466,10 @@ struct AppsView: View {
                                     Label("Updated", systemImage: "checkmark.circle.fill")
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(AppTheme.emerald)
+                                        .transition(.phaseSwap)
                                 } else if item.isUpdating {
                                     ProgressView().controlSize(.small).tint(.white)
+                                        .transition(.phaseSwap)
                                 } else {
                                     Button("Update") {
                                         Task { await state.upgradeAppUpdate(item.id) }
@@ -435,10 +481,13 @@ struct AppsView: View {
                                     .padding(.vertical, 7)
                                     .background(Capsule().fill(Color.white.opacity(0.075)))
                                     .handCursor()
+                                    .transition(.phaseSwap)
                                 }
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 11)
+                            .animation(.easeInOut(duration: 0.2), value: item.isUpdating)
+                            .animation(.easeInOut(duration: 0.2), value: item.isUpdated)
                         }
                     }
                     .padding(.horizontal, 36)
@@ -446,6 +495,11 @@ struct AppsView: View {
                 }
             }
         }
+        // A refresh dims the current list instead of replacing it with a spinner.
+        .opacity(state.isLoadingUpdates && !state.appUpdates.isEmpty ? 0.5 : 1)
+        .disabled(state.isLoadingUpdates && !state.appUpdates.isEmpty)
+        .animation(.easeInOut(duration: 0.25), value: state.isLoadingUpdates)
+        .animation(.easeInOut(duration: 0.25), value: state.appUpdates.isEmpty)
     }
 
     // MARK: - Startup Tab
@@ -455,7 +509,7 @@ struct AppsView: View {
         let sysItems = state.startupItems.filter { $0.scope != "User" }
 
         return VStack(spacing: 0) {
-            if state.isLoadingStartup {
+            if state.isLoadingStartup && state.startupItems.isEmpty {
                 Spacer()
                 ProgressView().tint(.white.opacity(0.7))
                 Spacer()
@@ -474,6 +528,9 @@ struct AppsView: View {
                 }
             }
         }
+        .opacity(state.isLoadingStartup && !state.startupItems.isEmpty ? 0.5 : 1)
+        .disabled(state.isLoadingStartup)
+        .animation(.easeInOut(duration: 0.25), value: state.isLoadingStartup)
     }
 
     private func startupSection(title: String, items: [StartupItem], subtitleText: String, allowToggle: Bool) -> some View {
@@ -518,11 +575,14 @@ struct AppsView: View {
 
                     Spacer()
 
+                    startupStatusBadge(for: item)
+
                     Toggle("", isOn: Binding(
-                        get: { item.isRunning },
-                        set: { _ in
-                            if allowToggle {
-                                Task { await state.toggleStartup(item.id) }
+                        get: { item.isEnabled },
+                        set: { newValue in
+                            guard allowToggle, !state.togglingStartupIDs.contains(item.id) else { return }
+                            Task {
+                                await state.toggleStartup(item.id, enable: newValue)
                             }
                         }
                     ))
@@ -530,7 +590,7 @@ struct AppsView: View {
                     .tint(Color(hex: 0x4DCB86))
                     .controlSize(.small)
                     .labelsHidden()
-                    .disabled(!allowToggle)
+                    .disabled(!allowToggle || state.togglingStartupIDs.contains(item.id))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -541,6 +601,25 @@ struct AppsView: View {
                 }
             }
         }
+    }
+
+    private func startupStatusBadge(for item: StartupItem) -> some View {
+        let (title, fgColor, bgColor): (String, Color, Color) = {
+            if item.isRunning {
+                return ("Running", Color(hex: 0x5CC489), Color(hex: 0x5CC489).opacity(0.14))
+            }
+            if item.isEnabled {
+                return ("Enabled", Color.white.opacity(0.72), Color.white.opacity(0.08))
+            }
+            return ("Disabled", Color.white.opacity(0.45), Color.white.opacity(0.045))
+        }()
+
+        return Text(title)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(fgColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(bgColor))
     }
 }
 

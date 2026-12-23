@@ -40,12 +40,14 @@ private struct HandCursorRepresentable: NSViewRepresentable {
 extension View {
     /// Reliable macOS pointing-hand cursor that works everywhere including inside hidden titlebar,
     /// nav pills, Menu Bar popover, and buttons containing embedded NSViews (such as SceneKit moons).
+    /// It marks an active element, so the window does not move by it.
     @ViewBuilder
     func handCursor(_ enabled: Bool = true) -> some View {
         if #available(macOS 15.0, *) {
-            self.pointerStyle(enabled ? .link : .default)
+            self.keepsWindowStill(enabled)
+                .pointerStyle(enabled ? .link : .default)
         } else {
-            self
+            self.keepsWindowStill(enabled)
                 .background(HandCursorRepresentable(enabled: enabled))
                 .onContinuousHover { phase in
                     switch phase {
@@ -192,6 +194,42 @@ struct DismissCircleButton: View {
         .buttonStyle(.plain)
         .handCursor()
         .onHover { isHovering = $0 }
+    }
+}
+
+extension AnyTransition {
+    /// The old content fades out before the new one fades in, so two texts never overlap when a screen changes phase.
+    static var phaseSwap: AnyTransition {
+        .asymmetric(
+            insertion: .opacity.animation(.easeOut(duration: 0.18).delay(0.09)),
+            removal: .opacity.animation(.easeOut(duration: 0.09))
+        )
+    }
+}
+
+/// Progress bar that keeps up with frequent updates. The native linear `ProgressView` glides for about half a second
+/// per change without retargeting, so on a fast download it stood at 61% while the label already said 100%.
+struct GlideProgressBar: View {
+    let value: Double
+    var tint: Color = .white
+    var glide: Double = 0.08
+
+    private var fraction: Double { min(max(value, 0), 1) }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.12))
+                Capsule()
+                    .fill(tint)
+                    .frame(width: max(geo.size.height, geo.size.width * fraction))
+            }
+        }
+        .frame(height: 6)
+        .animation(.linear(duration: glide), value: fraction)
+        .accessibilityElement()
+        .accessibilityLabel("Progress")
+        .accessibilityValue(Text(fraction, format: .percent.precision(.fractionLength(0))))
     }
 }
 
@@ -468,16 +506,29 @@ struct DualSparklineView: View {
 
 /// Reusable warm-dark detail popover matching Mole's clickable card badge popovers.
 struct MetricPopoverRow: Identifiable, Sendable {
-    let id = UUID()
+    var id: String { label }
     let label: String
     let value: String
     var secondaryText: String? = nil
     var copyableValue: String? = nil
 }
 
+struct MetricPopoverAction {
+    let title: String
+    var busyTitle: String? = nil
+    var icon: String = "trash"
+    var isDestructive: Bool = false
+    var isBusy: Bool = false
+    var confirmationTitle: String? = nil
+    var confirmLabel: String = "Confirm"
+    let action: () -> Void
+}
+
 struct MetricDetailPopoverView: View {
     let rows: [MetricPopoverRow]
-    @State private var copiedID: UUID? = nil
+    var action: MetricPopoverAction? = nil
+    @State private var copiedID: String? = nil
+    @State private var confirmingAction: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -521,6 +572,75 @@ struct MetricDetailPopoverView: View {
                     Spacer(minLength: 0)
                 }
             }
+
+            if let action {
+                Divider()
+                    .overlay(Color.white.opacity(0.08))
+                    .padding(.top, 2)
+
+                if confirmingAction && !action.isBusy, let prompt = action.confirmationTitle {
+                    HStack(spacing: 8) {
+                        Text(prompt)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.86))
+                        Spacer(minLength: 4)
+                        Button("Cancel") {
+                            confirmingAction = false
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.68))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.08)))
+                        .handCursor()
+
+                        Button(action.confirmLabel) {
+                            confirmingAction = false
+                            action.action()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(action.isDestructive ? Color(hex: 0xF38B82) : Color.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(action.isDestructive ? Color(hex: 0xD95C57).opacity(0.22) : Color.white.opacity(0.14))
+                        )
+                        .handCursor()
+                    }
+                } else {
+                    Button {
+                        if action.confirmationTitle != nil {
+                            confirmingAction = true
+                        } else {
+                            action.action()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: action.icon)
+                                .font(.system(size: 11, weight: .medium))
+                            Text(action.isBusy ? (action.busyTitle ?? action.title) : action.title)
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(
+                            action.isBusy
+                                ? Color.white.opacity(0.42)
+                                : (action.isDestructive ? Color(hex: 0xF38B82) : Color.white.opacity(0.90))
+                        )
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(action.isDestructive ? Color(hex: 0xD95C57).opacity(0.16) : Color.white.opacity(0.08))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(action.isBusy)
+                    .handCursor(!action.isBusy)
+                }
+            }
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
@@ -533,6 +653,7 @@ struct ClickableBadgePill: View {
     let text: String
     let rows: [MetricPopoverRow]
     var compact: Bool = false
+    var action: MetricPopoverAction? = nil
 
     @State private var showPopover = false
     @State private var isHovering = false
@@ -558,7 +679,7 @@ struct ClickableBadgePill: View {
         .handCursor()
         .onHover { isHovering = $0 }
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-            MetricDetailPopoverView(rows: rows)
+            MetricDetailPopoverView(rows: rows, action: action)
         }
     }
 }

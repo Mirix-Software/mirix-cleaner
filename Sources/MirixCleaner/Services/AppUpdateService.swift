@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 struct AppReleaseInfo: Sendable, Equatable {
     let version: String
@@ -10,6 +11,32 @@ struct AppReleaseInfo: Sendable, Equatable {
     let zipAssetURL: URL?
     let zipAssetSize: Int64
     let dmgAssetURL: URL?
+    let checksumsAssetURL: URL?
+    let zipAssetName: String?
+
+    init(
+        version: String,
+        tagName: String,
+        title: String,
+        notes: String,
+        releaseURL: URL,
+        zipAssetURL: URL?,
+        zipAssetSize: Int64,
+        dmgAssetURL: URL?,
+        checksumsAssetURL: URL? = nil,
+        zipAssetName: String? = nil
+    ) {
+        self.version = version
+        self.tagName = tagName
+        self.title = title
+        self.notes = notes
+        self.releaseURL = releaseURL
+        self.zipAssetURL = zipAssetURL
+        self.zipAssetSize = zipAssetSize
+        self.dmgAssetURL = dmgAssetURL
+        self.checksumsAssetURL = checksumsAssetURL
+        self.zipAssetName = zipAssetName
+    }
 }
 
 enum AppUpdateState: Equatable {
@@ -20,6 +47,20 @@ enum AppUpdateState: Equatable {
     case downloading(version: String, progress: Double, downloadedBytes: Int64, totalBytes: Int64)
     case installing(version: String)
     case failed(message: String, releasesURL: URL)
+
+    /// The state without its payload, so download progress does not count as a phase change for animations.
+    enum Stage: Hashable { case checking, upToDate, available, downloading, installing, failed }
+
+    var stage: Stage {
+        switch self {
+        case .idle, .checking: return .checking
+        case .upToDate: return .upToDate
+        case .available: return .available
+        case .downloading: return .downloading
+        case .installing: return .installing
+        case .failed: return .failed
+        }
+    }
 }
 
 enum AppUpdateError: LocalizedError {
@@ -53,7 +94,7 @@ enum AppUpdateError: LocalizedError {
 
 /// Checks GitHub Releases for new Mirix Cleaner versions and performs verified in-place self-updates.
 final class AppUpdateService: @unchecked Sendable {
-    static let repoSlug = "aerosstube/mirix-cleaner"
+    static let repoSlug = "Mirix-Software/mirix-cleaner"
     static let latestReleaseAPI = URL(string: "https://api.github.com/repos/\(repoSlug)/releases/latest")!
     static let releasesPageURL = URL(string: "https://github.com/\(repoSlug)/releases")!
 
@@ -123,6 +164,8 @@ final class AppUpdateService: @unchecked Sendable {
     private let lock = NSLock()
     private var activeSession: URLSession?
     private var activeTask: URLSessionDownloadTask?
+    private var releasesByZipURL: [URL: AppReleaseInfo] = [:]
+    private var stagingToRelease: [URL: AppReleaseInfo] = [:]
 
     func fetchLatestRelease() async throws -> AppReleaseInfo {
         var req = URLRequest(url: Self.latestReleaseAPI)
@@ -131,7 +174,14 @@ final class AppUpdateService: @unchecked Sendable {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("Mirix-Cleaner/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 20
+        let delegate = GitHubRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
             throw AppUpdateError.invalidResponse
         }
@@ -147,17 +197,28 @@ final class AppUpdateService: @unchecked Sendable {
             ?? payload.assets.first(where: { $0.name.hasSuffix(".zip") })
         let dmgAsset = payload.assets.first(where: { $0.name.hasSuffix("-arm64.dmg") })
             ?? payload.assets.first(where: { $0.name.hasSuffix(".dmg") })
+        let checksumsAsset = payload.assets.first(where: { $0.name == "SHA256SUMS.txt" })
 
-        return AppReleaseInfo(
+        let zipURL = Self.validatedGitHubURL(zipAsset?.browser_download_url)
+        let info = AppReleaseInfo(
             version: version,
             tagName: payload.tag_name,
             title: (payload.name?.isEmpty == false ? payload.name! : "Mirix Cleaner \(payload.tag_name)"),
             notes: Self.cleanReleaseNotes(payload.body ?? ""),
             releaseURL: releaseURL,
-            zipAssetURL: Self.validatedGitHubURL(zipAsset?.browser_download_url),
+            zipAssetURL: zipURL,
             zipAssetSize: zipAsset?.size ?? 0,
-            dmgAssetURL: Self.validatedGitHubURL(dmgAsset?.browser_download_url)
+            dmgAssetURL: Self.validatedGitHubURL(dmgAsset?.browser_download_url),
+            checksumsAssetURL: Self.validatedGitHubURL(checksumsAsset?.browser_download_url),
+            zipAssetName: zipAsset?.name
         )
+
+        if let zipURL {
+            lock.withLock {
+                releasesByZipURL[zipURL] = info
+            }
+        }
+        return info
     }
 
     func cancelDownload() {
@@ -185,11 +246,17 @@ final class AppUpdateService: @unchecked Sendable {
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         let destZip = stagingDir.appendingPathComponent("Mirix-Cleaner-update.zip")
 
+        lock.withLock {
+            if let release = releasesByZipURL[url] {
+                stagingToRelease[stagingDir] = release
+            }
+        }
+
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let resumeLock = NSLock()
                 var didResume = false
-                let finishContinuation: (Result<(stagingDir: URL, zipURL: URL), Error>) -> Void = { result in
+                let finishContinuation: (Result<(stagingDir: URL, zipURL: URL), Error>) -> Void = { [weak self] result in
                     resumeLock.lock()
                     guard !didResume else {
                         resumeLock.unlock()
@@ -202,6 +269,11 @@ final class AppUpdateService: @unchecked Sendable {
                     case .success(let value):
                         continuation.resume(returning: value)
                     case .failure(let err):
+                        if let self {
+                            self.lock.lock()
+                            self.stagingToRelease.removeValue(forKey: stagingDir)
+                            self.lock.unlock()
+                        }
                         try? FileManager.default.removeItem(at: stagingDir)
                         continuation.resume(throwing: err)
                     }
@@ -269,8 +341,31 @@ final class AppUpdateService: @unchecked Sendable {
         }
     }
 
-    /// Extracts, verifies codesign and app bundle integrity, stages atomic swap script, and relaunches the new app.
-    func verifyAndStageInstall(stagingDir: URL, zipURL: URL) async throws -> URL {
+    /// Verifies archive SHA-256, extracts, verifies codesign and version integrity, and stages install.
+    func verifyAndStageInstall(
+        stagingDir: URL,
+        zipURL: URL,
+        expectedRelease: AppReleaseInfo? = nil
+    ) async throws -> URL {
+        let release = expectedRelease ?? takePendingRelease(for: stagingDir)
+        guard let release else {
+            throw AppUpdateError.invalidBundle("Missing release metadata for SHA-256 verification.")
+        }
+        guard let checksumsURL = release.checksumsAssetURL,
+              let zipAssetName = release.zipAssetName,
+              !zipAssetName.isEmpty else {
+            throw AppUpdateError.invalidBundle("Release is missing SHA256SUMS.txt checksum metadata.")
+        }
+
+        let checksumsText = try await fetchChecksumsText(from: checksumsURL)
+        guard let expectedHash = Self.parseSHA256Sum(from: checksumsText, matchingFileName: zipAssetName) else {
+            throw AppUpdateError.invalidBundle("SHA-256 checksum entry missing for \(zipAssetName).")
+        }
+        let actualHash = try Self.sha256Hex(of: zipURL)
+        guard actualHash == expectedHash else {
+            throw AppUpdateError.invalidBundle("SHA-256 checksum mismatch")
+        }
+
         let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
         try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
 
@@ -301,6 +396,12 @@ final class AppUpdateService: @unchecked Sendable {
               !extractedVer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AppUpdateError.invalidBundle("Missing CFBundleShortVersionString in Info.plist.")
         }
+        guard Self.isNewerVersion(extractedVer, than: Self.currentVersion) else {
+            throw AppUpdateError.invalidBundle("Update version \(extractedVer) is not newer than current version \(Self.currentVersion).")
+        }
+        guard Self.normalizeVersion(extractedVer) == Self.normalizeVersion(release.version) else {
+            throw AppUpdateError.invalidBundle("Update version mismatch (expected \(release.version), found \(extractedVer)).")
+        }
 
         _ = try? runTool("/usr/bin/xattr", args: ["-cr", appURL.path])
 
@@ -322,19 +423,97 @@ final class AppUpdateService: @unchecked Sendable {
         return appURL
     }
 
+    private func takePendingRelease(for stagingDir: URL) -> AppReleaseInfo? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stagingToRelease.removeValue(forKey: stagingDir)
+    }
+
+    private func fetchChecksumsText(from url: URL) async throws -> String {
+        guard let validated = Self.validatedGitHubURL(url.absoluteString) else {
+            throw AppUpdateError.invalidBundle("Invalid checksums URL.")
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        let delegate = GitHubRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: validated)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("Mirix-Cleaner/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw AppUpdateError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw AppUpdateError.httpError(http.statusCode)
+        }
+        guard data.count <= 64 * 1024, let text = String(data: data, encoding: .utf8) else {
+            throw AppUpdateError.invalidBundle("Invalid SHA256SUMS.txt payload.")
+        }
+        return text
+    }
+
+    private static func parseSHA256Sum(from text: String, matchingFileName fileName: String) -> String? {
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 2 else { continue }
+            let hash = String(parts[0]).lowercased()
+            guard hash.count == 64, hash.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { continue }
+            var name = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            if name.hasPrefix("*") {
+                name = String(name.dropFirst())
+            }
+            if name == fileName {
+                return hash
+            }
+        }
+        return nil
+    }
+
+    private static func sha256Hex(of fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        let chunkSize = 256 * 1024
+        var keepReading = true
+        while keepReading {
+            try autoreleasepool {
+                if let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                } else {
+                    keepReading = false
+                }
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     func launchSwapScriptAndRelaunch(newAppURL: URL, stagingDir: URL) throws {
         let targetApp = Bundle.main.bundleURL
         let pid = ProcessInfo.processInfo.processIdentifier
+        let parentDir = targetApp.deletingLastPathComponent()
+        let backupURL = parentDir.appendingPathComponent(".MirixCleaner.backup-\(pid)")
+        let fallbackBackupURL = stagingDir.appendingPathComponent(".MirixCleaner.backup-\(pid)")
 
         // Detached shell swapper: waits for current PID exit, aborts if still alive,
-        // atomically swaps .app with rollback + relaunch, clears quarantine, and cleans staging.
+        // keeps backup in target's parent directory for same-volume atomic APFS swap,
+        // falls back to stagingDir only if needed, rolls back on failure, and cleans staging.
         let script = """
         trap '' HUP
         PID="$1"
         TARGET="$2"
         NEW_APP="$3"
         STAGING="$4"
-        BACKUP="${TARGET}.mirix-backup"
+        BACKUP="$5"
+        FALLBACK_BACKUP="$6"
 
         i=0
         while kill -0 "$PID" 2>/dev/null && [ $i -lt 50 ]; do
@@ -347,25 +526,37 @@ final class AppUpdateService: @unchecked Sendable {
             exit 1
         fi
 
-        rm -rf -- "$BACKUP"
-        if mv -- "$TARGET" "$BACKUP"; then
-            if mv -- "$NEW_APP" "$TARGET"; then
-                rm -rf -- "$BACKUP"
-                /usr/bin/xattr -cr "$TARGET" 2>/dev/null || true
+        rm -rf -- "$BACKUP" "$FALLBACK_BACKUP"
+        ACTIVE_BACKUP="$BACKUP"
+        if ! mv -- "$TARGET" "$BACKUP" 2>/dev/null; then
+            ACTIVE_BACKUP="$FALLBACK_BACKUP"
+            if ! mv -- "$TARGET" "$FALLBACK_BACKUP"; then
                 /usr/bin/open -n "$TARGET"
-            else
-                mv -- "$BACKUP" "$TARGET" 2>/dev/null || true
-                /usr/bin/open -n "$TARGET"
+                rm -rf -- "$STAGING"
+                exit 1
             fi
-        else
-            /usr/bin/open -n "$TARGET"
         fi
-        rm -rf -- "$STAGING"
+
+        if mv -- "$NEW_APP" "$TARGET"; then
+            rm -rf -- "$ACTIVE_BACKUP"
+            /usr/bin/xattr -cr "$TARGET" 2>/dev/null || true
+            /usr/bin/open -n "$TARGET"
+            rm -rf -- "$STAGING"
+        else
+            if mv -- "$ACTIVE_BACKUP" "$TARGET" 2>/dev/null; then
+                /usr/bin/open -n "$TARGET"
+                rm -rf -- "$STAGING"
+            fi
+        fi
         """
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", script, "mirix-updater", "\(pid)", targetApp.path, newAppURL.path, stagingDir.path]
+        proc.arguments = [
+            "-c", script, "mirix-updater",
+            "\(pid)", targetApp.path, newAppURL.path, stagingDir.path,
+            backupURL.path, fallbackBackupURL.path
+        ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -428,11 +619,7 @@ final class AppUpdateService: @unchecked Sendable {
     }
 
     private static func cleanReleaseNotes(_ body: String) -> String {
-        let lines = body
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: "\n")
-            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
-        let cleaned = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = body.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? "Bug fixes and performance improvements." : cleaned
     }
 }
@@ -520,6 +707,7 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
     ) {
         guard let validated = AppUpdateService.validatedGitHubURL(request.url?.absoluteString) else {
             completionHandler(nil)
+            finish(.failure(AppUpdateError.invalidBundle("Blocked untrusted redirect.")))
             task.cancel()
             return
         }
@@ -539,5 +727,24 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
             // Safeguard: if session completed without error and without calling didFinishDownloadingTo, never hang continuation.
             finish(.failure(AppUpdateError.invalidResponse))
         }
+    }
+}
+
+private final class GitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let validated = AppUpdateService.validatedGitHubURL(request.url?.absoluteString) else {
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        var nextRequest = request
+        nextRequest.url = validated
+        completionHandler(nextRequest)
     }
 }

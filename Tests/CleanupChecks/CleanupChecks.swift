@@ -1,0 +1,302 @@
+import Foundation
+import ObjectiveC
+
+/// The whole way from a scan to removed files, in a home folder that exists only for the checks.
+enum CleanupChecks {
+    static let home = FileManager.default.homeDirectoryForCurrentUser.path
+
+    static func run() async {
+        // Without this folder the service would clean the Mac that runs the checks.
+        guard home.contains("/mirix-checks.") else { return check("cleanup: temporary home", false, home) }
+        replaceTrash()
+        await leftoverWithCaches()
+        await changedAfterTheScan()
+        await launchedAfterTheScan()
+        await personalDataAndTrash()
+        await keptDataSurvivesTheNextCleanup()
+        await protectedCaches()
+        await cacheUsedAfterTheScan()
+        await notesAboutContent()
+        await projects()
+        await projectIsUsedAgain()
+        await downloadsAreLeftAlone()
+        await updatePackages()
+        questionBeforeDeleting()
+        await archivesWithOtherFiles()
+        questionBeforeSelecting()
+        await browserCaches()
+        await openBrowsers()
+        await openFirefox()
+        await geminiFolder()
+    }
+
+    // MARK: - Checks
+
+    private static func leftoverWithCaches() async {
+        let mac = FixtureMac(home: home)
+        let folder = "\(home)/Library/Application Support/Zorblax Studio"
+        mac.webData("Zorblax Studio")
+        mac.file("~/Library/Application Support/Zorblax Studio/Code Cache/js/a", Data(count: 3_000_000))
+        mac.file("~/Library/Application Support/Zorblax Studio/IndexedDB/a", Data(count: 2_000_000))
+        var found = await scan(mac)
+        let item = found.first { $0.id == "app_leftovers" }?.items.first { $0.path == folder }
+        check("cleanup: leftover is listed", item != nil)
+        check("cleanup: leftover is not selected", item?.isSelected == false)
+        check("cleanup: reason and age", item?.detail.hasPrefix("app not installed, untouched 400 days") == true, item?.detail ?? "")
+
+        let inside = found.filter { $0.id != "app_leftovers" }.flatMap(\.items).filter { $0.path.hasPrefix(folder + "/") }
+        let size = (item?.sizeBytes ?? 0) + inside.reduce(0) { $0 + $1.sizeBytes }
+        check("cleanup: every byte is counted once", !inside.isEmpty && size == FastDiskScanner.directorySizeSingleThread(atPath: folder), "\(size)")
+
+        select(&found) { $0.path.hasPrefix(folder) }
+        let result = await clean(found)
+        check("cleanup: leftover and caches inside are removed", !exists(folder) && result.freedBytes == size, "\(result)")
+    }
+
+    private static func changedAfterTheScan() async {
+        let mac = FixtureMac(home: home)
+        mac.webData("Zorblax Studio")
+        var found = await scan(mac)
+        select(&found) { $0.path.hasSuffix("/Zorblax Studio") }
+        mac.file("~/Library/Application Support/Zorblax Studio/Cookies", daysAgo: 0)
+        _ = await clean(found)
+        check("cleanup: data used after the scan stays", exists("\(home)/Library/Application Support/Zorblax Studio/Cookies"))
+    }
+
+    /// The launcher is gone, but somebody plays its game between the scan and the cleanup. Nothing changes in the folder.
+    private static func launchedAfterTheScan() async {
+        for isPlayed in [true, false] {
+            let mac = FixtureMac(home: home)
+            mac.bundle("~/Library/Application Support/Zorblax Games/library/quest/mac/Tiny Quest.app", id: "com.quibble.quest")
+            mac.file("~/Library/Preferences/com.quibble.quest.plist", daysAgo: 200)
+            mac.file("~/code/tool/Cargo.toml")
+            mac.bundle("~/code/tool/target/release/bundle/macos/Tool.app", id: "com.quibble.tool")
+            mac.file("~/code/tool/target/release/tool", Data(count: 12_000_000))
+            var found = await scan(mac)
+            select(&found) { $0.path.hasSuffix("/Zorblax Games") || $0.path.hasSuffix("/target") }
+            let days = found.flatMap(\.items).first { $0.path.hasSuffix("/Zorblax Games") }?.detail ?? ""
+            check("cleanup: a launch counts as activity", days.contains("untouched 200 days"), days)
+            if isPlayed {
+                for id in ["quest", "tool"] { mac.file("~/Library/Preferences/com.quibble.\(id).plist", daysAgo: -1) }
+            }
+            _ = await clean(found)
+            let left = ["\(home)/Library/Application Support/Zorblax Games", "\(home)/code/tool/target"].filter(exists)
+            check("cleanup: apps launched after the scan: \(isPlayed)", left.count == (isPlayed ? 2 : 0), "\(left)")
+        }
+    }
+
+    private static func personalDataAndTrash() async {
+        for keeps in [true, false] {
+            let mac = FixtureMac(home: home)
+            mac.webData("Zorblax Studio")
+            mac.file("~/Library/Caches/com.zorblax.cache/blob", Data(count: 300_000), daysAgo: 0)
+            mac.file("~/.Trash/old.txt")
+            var found = await scan(mac)
+            select(&found) { $0.path.hasSuffix("/Zorblax Studio") || $0.path.hasSuffix("/com.zorblax.cache") || $0.path.contains("/.Trash/") }
+            _ = await clean(found, keepsUserData: keeps)
+            let trash = (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/.Trash")) ?? []
+            let gone = !exists("\(home)/Library/Application Support/Zorblax Studio") && !exists("\(home)/Library/Caches/com.zorblax.cache")
+            check("cleanup: \(keeps ? "app data waits in Trash" : "everything is deleted")", gone && trash == (keeps ? ["Zorblax Studio"] : []), "\(trash)")
+        }
+    }
+
+    /// The list on the screen is used again after a cleanup.
+    private static func keptDataSurvivesTheNextCleanup() async {
+        let mac = FixtureMac(home: home)
+        mac.webData("Zorblax Studio")
+        mac.file("~/Library/Caches/com.zorblax.cache/blob", Data(count: 300_000), daysAgo: 0)
+        var found = await scan(mac)
+        select(&found) { $0.path.hasSuffix("/Zorblax Studio") }
+        _ = await clean(found, keepsUserData: true)
+        found.showInTrash(await CleanService().itemsInTrash())
+        let row = found.first { $0.id == "trash" }
+        check("cleanup: kept data is shown in Trash", row?.items.map(\.name) == ["Zorblax Studio"] && row?.allSelected == false)
+        for index in found.indices where found[index].id != "trash" {
+            for item in found[index].items.indices { found[index].items[item].isSelected = found[index].items[item].path.hasSuffix("/com.zorblax.cache") }
+        }
+        _ = await CleanService().executeClean(categories: found, moveToTrash: false) { _, _ in }
+        check("cleanup: kept data survives the next cleanup", exists("\(home)/.Trash/Zorblax Studio") && !exists("\(home)/Library/Caches/com.zorblax.cache"))
+    }
+
+    /// Caches are checked by default, so a folder that has to stay must not become one of them.
+    private static func protectedCaches() async {
+        let mac = FixtureMac(home: home)
+        for root in ["Caches", "Logs"] {
+            for name in ["com.zorblax.plain", "com.zorblax.wallet", "com.zorblax.agent", "com.zorblax.server", "Zorblax Sync"] {
+                mac.file("~/Library/\(root)/\(name)/data", Data(count: 200_000))
+            }
+            mac.file("~/Library/\(root)/com.zorblax.wallet/main.wallet")
+            // A job is often named like its folder, and then the folder belongs to installed software.
+            for name in ["com.zorblax.agent", "Zorblax Sync"] {
+                mac.job("~/Library/LaunchAgents/\(root) \(name).plist", ["Label": name, "ProgramArguments": ["\(home)/Library/\(root)/\(name)/data"]])
+            }
+        }
+        let opened = ["Caches", "Logs"].map { FileHandle(forReadingAtPath: "\(home)/Library/\($0)/com.zorblax.server/data") }
+        let found = await scan(mac)
+        opened.forEach { try? $0?.close() }
+        let rows = found.flatMap { row in
+            row.items.filter { $0.path.lowercased().contains("zorblax") }.map { "\(row.id) \($0.name) \($0.isSelected)" }
+        }.sorted()
+        check("cleanup: caches that have to stay", rows == ["app_leftovers com.zorblax.plain Logs false", "app_leftovers com.zorblax.plain false"], "\(rows)")
+
+        // Not certain who owns it, but quiet, so it is not checked either.
+        mac.bundle("~/Applications/Quibble.app", id: "com.quibble.editor")
+        mac.file("~/Library/Caches/com.quibble.old/data", Data(count: 200_000), daysAgo: 45)
+        let old = await scan(mac).flatMap { row in row.items.filter { $0.path.hasSuffix("/com.quibble.old") }.map { "\(row.id) \($0.isSelected) \($0.detail)" } }
+        check("cleanup: quiet cache of a present vendor", old.count == 1 && old[0].hasPrefix("app_leftovers false owner unknown, untouched 45 days"), "\(old)")
+    }
+
+    private static func cacheUsedAfterTheScan() async {
+        let mac = FixtureMac(home: home)
+        for name in ["Zorblax Sync", "com.zorblax.free"] { mac.file("~/Library/Caches/\(name)/data", Data(count: 200_000), daysAgo: 1) }
+        let found = await scan(mac)
+        let opened = FileHandle(forReadingAtPath: "\(home)/Library/Caches/Zorblax Sync/data")
+        _ = await clean(found)
+        try? opened?.close()
+        let left = ["Zorblax Sync", "com.zorblax.free"].filter { exists("\(home)/Library/Caches/\($0)") }
+        check("cleanup: a cache that a program opened after the scan", left == ["Zorblax Sync"], "\(left)")
+    }
+
+    private static func notesAboutContent() async {
+        let mac = FixtureMac(home: home)
+        mac.file("~/Library/Containers/com.zorblax.notes/Data/Documents/Diary.note")
+        mac.file("~/Library/Containers/com.zorblax.timer/Data/Library/state")
+        mac.file("~/Library/Application Support/Zorbrowser/Default/Login Data")
+        mac.file("~/Library/Application Support/Snarkfox/Profiles/a.default/key4.db")
+        let rows = await scan(mac).first { $0.id == "app_leftovers" }?.items ?? []
+        // The start of the line is visible in a window of any width.
+        func marked(_ note: String) -> Set<String> { Set(rows.filter { $0.detail.hasPrefix(note) }.map(\.name)) }
+        check("cleanup: documents in a container are mentioned", marked("has documents") == ["Container · com.zorblax.notes"], "\(rows.map(\.detail))")
+        check("cleanup: passwords are mentioned", rows.count == 4 && marked("may hold passwords") == ["Zorbrowser", "Snarkfox"], "\(rows.map(\.detail))")
+    }
+
+    private static func projectIsUsedAgain() async {
+        // The path of a socket is limited to 103 characters, so in a very deep folder nobody can play Docker.
+        for change in ["edited", "opened", "mounted", "refreshed", "nothing"] where change != "mounted" || home.utf8.count < 80 {
+            let mac = FixtureMac(home: home)
+            mac.file("~/code/shop/package.json")
+            mac.file("~/code/shop/src/index.js")
+            mac.file("~/code/shop/node_modules/a/index.js", Data(count: 12_000_000))
+            var found = await scan(mac)
+            select(&found) { $0.path.contains("/code/") }
+            if change == "edited" { mac.file("~/code/shop/src/index.js", daysAgo: -1) }
+            // An open editor asks git for changes every few minutes.
+            if change == "refreshed" { mac.file("~/code/shop/.git/FETCH_HEAD", daysAgo: -1) }
+            let editor = change == "opened" ? FileHandle(forReadingAtPath: "\(home)/code/shop/src/index.js") : nil
+            let docker = change == "mounted" ? startDocker(withContainerIn: "\(home)/code/shop") : nil
+            _ = await clean(found)
+            try? editor?.close()
+            docker?.terminate()
+            check("cleanup: project after the scan: \(change)", exists("\(home)/code/shop/node_modules") == ["edited", "opened", "mounted"].contains(change))
+        }
+    }
+
+    private static func projects() async {
+        let mac = FixtureMac(home: home)
+        mac.file("~/code/shop/package.json")
+        mac.file("~/code/shop/src/index.js")
+        mac.file("~/code/shop/node_modules/a/index.js", Data(count: 12_000_000))
+        mac.file("~/code/tiny/package.json")
+        mac.file("~/code/tiny/node_modules/a/index.js", Data(count: 1_000))
+        var found = await scan(mac)
+        let items = found.first { $0.id == "stale_projects" }?.items ?? []
+        check("cleanup: old build is listed", items.map(\.name) == ["shop"] && items.allSatisfy { !$0.isSelected }, "\(items.map(\.path))")
+        select(&found) { $0.path.contains("/code/") }
+        _ = await clean(found)
+        check("cleanup: build is removed, sources stay", !exists("\(home)/code/shop/node_modules") && exists("\(home)/code/shop/src/index.js"))
+    }
+
+    /// People keep their own files here, so only installers and unfinished downloads are offered.
+    private static func downloadsAreLeftAlone() async {
+        let mac = FixtureMac(home: home)
+        for name in ["lecture.mp4", "photos/one.jpg", "shop/node_modules/lib.js", "Tool.app/Contents/MacOS/Tool", "Setup.dmg"] {
+            mac.file("~/Downloads/\(name)", Data(count: 1_500_000))
+        }
+        mac.file("~/Downloads/shop/package.json")
+        let found = await scan(mac).flatMap(\.items).filter { $0.path.contains("/Downloads/") }
+        check("cleanup: downloads are left alone", found.map(\.name) == ["Setup.dmg"], "\(found.map(\.path))")
+    }
+
+    private static func updatePackages() async {
+        let mac = FixtureMac(home: home)
+        mac.file("~/Library/Application Support/Caches/old-updater/pending/update.zip", Data(count: 200_000))
+        mac.file("~/Library/Application Support/Caches/new-updater/pending/update.zip", Data(count: 200_000), daysAgo: 2)
+        mac.file("~/Library/Application Support/Caches/notes/data", Data(count: 200_000))
+        let names = await scan(mac).flatMap(\.items).filter { $0.path.contains("/Application Support/Caches/") }.map(\.name)
+        check("cleanup: packages of installed updates", names == ["Downloaded Update · old"], "\(names)")
+    }
+
+    private static func questionBeforeDeleting() {
+        func row(_ id: String, selected: Bool) -> CleanCategory {
+            CleanCategory(id: id, title: id, subtitle: "", safetyNote: "", iconName: "", items: [
+                CleanItem(name: id, path: "/\(id)", sizeBytes: 1, isSelected: selected)
+            ])
+        }
+        func asks(_ rows: [CleanCategory], moveToTrash: Bool = true) -> [String] {
+            rows.userDataDeletedForGood(moveToTrash: moveToTrash).map(\.name)
+        }
+        let data = [row("app_leftovers", selected: true), row("stale_projects", selected: true)]
+        check("question: Trash is emptied", asks(data + [row("trash", selected: true)]) == ["app_leftovers"])
+        check("question: Trash is kept", asks(data + [row("trash", selected: false)]).isEmpty)
+        check("question: direct removal is on", asks(data, moveToTrash: false) == ["app_leftovers"])
+        check("question: only caches", asks([row("app_caches", selected: true), row("app_leftovers", selected: false), row("trash", selected: true)]).isEmpty)
+    }
+
+    // MARK: - Helpers
+
+    /// Only rows from the temporary home, so nothing real can get into a cleanup.
+    static func scan(_ mac: FixtureMac) async -> [CleanCategory] {
+        await CleanService().scanAllCategories(staleDays: 30, now: mac.now) { _, _, _ in }.map { category in
+            var category = category
+            category.items.removeAll { $0.action != .removePath || !$0.path.hasPrefix(home + "/") }
+            return category
+        }
+    }
+
+    private static func select(_ categories: inout [CleanCategory], where matches: (CleanItem) -> Bool) {
+        for row in categories.indices {
+            for item in categories[row].items.indices {
+                categories[row].items[item].isSelected = matches(categories[row].items[item])
+            }
+        }
+    }
+
+    private static func clean(_ categories: [CleanCategory], keepsUserData: Bool = false) async -> (freedBytes: Int64, removedCount: Int) {
+        let result = await CleanService().executeClean(categories: categories, moveToTrash: true, keepsUserData: keepsUserData) { _, _ in }
+        return (result.freedBytes, result.removedCount)
+    }
+
+    static func exists(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0
+    }
+
+    /// Answers one question like Docker does.
+    private static func startDocker(withContainerIn folder: String) -> Process {
+        let answer = #"HTTP/1.0 200 OK\r\n\r\n[{"Mounts": [{"Source": "/host_mnt%s"}]}]"#
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "mkdir -p ~/.docker/run && cd ~/.docker/run && printf '\(answer)' \"$0\" | nc -lU docker.sock", folder]
+        process.standardOutput = FileHandle.nullDevice
+        try! process.run()
+        repeat { usleep(100_000) } while process.isRunning && !exists("\(home)/.docker/run/docker.sock")
+        return process
+    }
+
+    /// macOS moves files to the real Trash even when the home folder is replaced.
+    private static func replaceTrash() {
+        let original = class_getInstanceMethod(FileManager.self, #selector(FileManager.trashItem(at:resultingItemURL:)))!
+        let replacement = class_getInstanceMethod(FileManager.self, #selector(FileManager.moveToTemporaryTrash(_:resultingItemURL:)))!
+        method_exchangeImplementations(original, replacement)
+    }
+}
+
+extension FileManager {
+    @objc fileprivate func moveToTemporaryTrash(_ url: URL, resultingItemURL: AutoreleasingUnsafeMutablePointer<NSURL?>?) throws {
+        let trash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+        try createDirectory(at: trash, withIntermediateDirectories: true)
+        let target = trash.appendingPathComponent(url.lastPathComponent)
+        try moveItem(at: url, to: target)
+        resultingItemURL?.pointee = target as NSURL
+    }
+}

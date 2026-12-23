@@ -1,15 +1,17 @@
 import SwiftUI
+import AppKit
 
 struct CleanView: View {
     @Bindable var state: AppState
     @State private var moonHover = false
+    @State private var needsFullDiskAccess = false
 
     private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
 
     var body: some View {
         ZStack {
             if case .reviewing = state.cleanPhase {
-                CleanReviewView(state: state)
+                CleanReviewView(state: state, needsFullDiskAccess: needsFullDiskAccess)
                     .transition(.opacity.combined(with: .scale(scale: 0.985)))
             } else {
                 heroView
@@ -17,6 +19,17 @@ struct CleanView: View {
             }
         }
         .animation(.easeInOut(duration: 0.28), value: isReviewing)
+        .onAppear {
+            refreshFullDiskAccess()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshFullDiskAccess()
+        }
+    }
+
+    private func refreshFullDiskAccess() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        needsFullDiskAccess = !ShellRunner.hasFullDiskAccess() || CleanService.isTrashAccessDenied(home: home)
     }
 
     private var isReviewing: Bool {
@@ -78,11 +91,20 @@ struct CleanView: View {
                 .padding(.bottom, 34)
 
                 statusSection
+                    .id(state.cleanPhase.stage)
+                    .transition(.phaseSwap)
                     .frame(minHeight: 132)
+
+                if needsFullDiskAccess {
+                    FullDiskAccessBanner()
+                        .frame(maxWidth: 520)
+                        .padding(.top, 18)
+                }
 
                 Spacer(minLength: 36)
             }
             .padding(.horizontal, 40)
+            .animation(.easeInOut(duration: 0.25), value: state.cleanPhase.stage)
         }
     }
 
@@ -116,6 +138,7 @@ struct CleanView: View {
                     .monospacedDigit()
                     .foregroundStyle(Color.white)
                     .contentTransition(.numericText())
+                    .animation(.snappy(duration: 0.25), value: bytesFound)
 
                 HStack(spacing: 6) {
                     ProgressView()
@@ -135,7 +158,7 @@ struct CleanView: View {
                     .foregroundStyle(Color.white)
 
                 HStack(spacing: 6) {
-                    Text("\(state.totalCleanItemsCount) items in \(state.cleanCategories.count) categories")
+                    Text("\(state.totalCleanItemsCount) items in \(state.cleanCategoriesWithItemsCount) categories")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.56))
                     Text("·")
@@ -168,9 +191,7 @@ struct CleanView: View {
                     .foregroundStyle(Color.white.opacity(0.58))
                     .lineLimit(1)
 
-                ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                    .tint(palette.accent)
+                GlideProgressBar(value: progress, tint: palette.accent, glide: 0.2)
                     .frame(width: 240)
             }
 
@@ -195,6 +216,13 @@ struct CleanView: View {
                     .handCursor()
                 }
 
+                if !state.browsersLeftOpen.isEmpty {
+                    let names = state.browsersLeftOpen.formatted(.list(type: .and))
+                    Text(state.browsersLeftOpen.count == 1 ? "\(names) is still open, its cache was left" : "\(names) are still open, their caches were left")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.58))
+                }
+
                 if !state.cleanCategories.isEmpty {
                     PrimaryPillButton(title: "Review remaining") {
                         state.cleanPhase = .reviewing
@@ -211,6 +239,12 @@ struct CleanView: View {
 
 private struct CleanReviewView: View {
     @Bindable var state: AppState
+    let needsFullDiskAccess: Bool
+    @State private var confirmsUserData = false
+    @State private var archives: [CleanItem] = []
+    @State private var openBrowsers: [OpenBrowser] = []
+    /// Browsers that the person agreed to quit.
+    @State private var quitting: Set<String> = []
     private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
 
     var body: some View {
@@ -221,7 +255,7 @@ private struct CleanReviewView: View {
                     Text("Clean Review")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundStyle(Color.white)
-                    Text("\(state.cleanCategories.count) categories, \(ByteFormatter.format(state.totalCleanBytes)) in all")
+                    Text("\(state.cleanCategoriesWithItemsCount) categories, \(ByteFormatter.format(state.totalCleanBytes)) in all")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.white.opacity(0.55))
                 }
@@ -253,6 +287,12 @@ private struct CleanReviewView: View {
             .padding(.top, 16)
             .padding(.bottom, 16)
 
+            if needsFullDiskAccess {
+                FullDiskAccessBanner()
+                    .padding(.horizontal, 36)
+                    .padding(.bottom, 12)
+            }
+
             // Categories List
             ScrollView {
                 LazyVStack(spacing: 10) {
@@ -260,14 +300,21 @@ private struct CleanReviewView: View {
                         CleanCategoryCard(
                             category: category,
                             palette: palette,
-                            onToggleCategory: { state.toggleCleanCategory(category.id) },
+                            onToggleCategory: { archives = state.toggleCleanCategory(category.id) },
                             onToggleExpand: { state.toggleCleanCategoryExpanded(category.id) },
-                            onToggleItem: { itemID in state.toggleCleanItem(categoryID: category.id, itemID: itemID) }
+                            onToggleItem: { itemID in archives = state.toggleCleanItem(categoryID: category.id, itemID: itemID) }
                         )
                     }
                 }
                 .padding(.horizontal, 36)
                 .padding(.bottom, 16)
+            }
+            .alert(archivesTitle, isPresented: Binding { !archives.isEmpty } set: { if !$0 { archives = [] } }, presenting: archives) { archives in
+                Button("Leave Unchecked", role: .cancel) {}
+                Button("Select Anyway") { state.selectCleanItems(archives) }
+            } message: { archives in
+                Text(archives.map { "\($0.name) has \($0.otherFiles.formatted()) other files." }.joined(separator: "\n")
+                    + "\n\nIt may be a backup. A cleanup moves the whole archive to Trash.")
             }
 
             // Sticky Footer
@@ -284,13 +331,107 @@ private struct CleanReviewView: View {
                     height: 44,
                     isDisabled: state.selectedCleanItemsCount == 0
                 ) {
-                    Task { await state.runCleanSelected() }
+                    Task {
+                        openBrowsers = await state.openBrowsersToClean()
+                        if openBrowsers.isEmpty { cleanUp(quitting: []) }
+                    }
                 }
             }
             .padding(.horizontal, 36)
             .padding(.vertical, 16)
             .background(Color.black.opacity(0.14))
+            .alert(browsersTitle, isPresented: Binding { !openBrowsers.isEmpty } set: { if !$0 { openBrowsers = [] } }, presenting: openBrowsers) { browsers in
+                Button("Cancel", role: .cancel) {}
+                Button("Quit and Clean") { cleanUp(quitting: Set(browsers.map(\.name))) }
+                Button("Skip") { cleanUp(quitting: []) }
+            } message: { browsers in
+                Text(browsersMessage(browsers))
+            }
         }
+        .alert("Delete app data permanently?", isPresented: $confirmsUserData) {
+            Button("Cancel", role: .cancel) {}
+            Button("Keep in Trash") {
+                Task { await state.runCleanSelected(keepsUserData: true, quitting: quitting) }
+            }
+            Button("Delete Permanently", role: .destructive) {
+                Task { await state.runCleanSelected(quitting: quitting) }
+            }
+        } message: {
+            Text(userDataMessage)
+        }
+    }
+
+    /// The next question opens after the previous one is gone.
+    private func cleanUp(quitting browsers: Set<String>) {
+        quitting = browsers
+        Task {
+            if state.userDataDeletedForGood.isEmpty {
+                await state.runCleanSelected(quitting: browsers)
+            } else {
+                confirmsUserData = true
+            }
+        }
+    }
+
+    private var archivesTitle: String {
+        archives.count == 1 ? "This archive holds more than a program" : "These archives hold more than a program"
+    }
+
+    private var browsersTitle: String {
+        "Quit \(openBrowsers.map(\.name).formatted(.list(type: .and))) to clean?"
+    }
+
+    private func browsersMessage(_ browsers: [OpenBrowser]) -> String {
+        let sizes = browsers.map { "\($0.name), about \(ByteFormatter.format($0.sizeBytes))" }.joined(separator: "\n")
+        let them = browsers.count == 1 ? "it" : "them"
+        return "\(sizes)\n\nMirix Cleaner quits \(them), cleans the cache and opens \(them) again. Private windows and unsent forms do not come back."
+    }
+
+    private var userDataMessage: String {
+        let items = state.userDataDeletedForGood
+        let names = items.prefix(5).map(\.name).joined(separator: ", ")
+        let more = items.count > 5 ? ", and \(items.count - 5) more" : ""
+        let size = ByteFormatter.format(items.reduce(0) { $0 + $1.sizeBytes })
+        return "\(names)\(more)\n\nThis cleanup deletes this data (\(size)) right away, so it cannot be restored."
+    }
+}
+
+private struct FullDiskAccessBanner: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Color.orange.opacity(0.92))
+
+            Text("Full Disk Access is needed to scan ~/.Trash and system caches.")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.white.opacity(0.78))
+                .lineLimit(2)
+
+            Spacer(minLength: 8)
+
+            Button("Open Settings") {
+                ShellRunner.openFullDiskAccessSettings()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.orange.opacity(0.28)))
+            .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 1))
+            .handCursor()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.orange.opacity(0.24), lineWidth: 1)
+                )
+        )
     }
 }
 
@@ -302,6 +443,9 @@ private struct CleanCategoryCard: View {
     let onToggleItem: (UUID) -> Void
 
     @State private var isHovering = false
+    @State private var showAllItems = false
+
+    private let initialVisibleLimit = 40
 
     var body: some View {
         VStack(spacing: 0) {
@@ -311,9 +455,11 @@ private struct CleanCategoryCard: View {
                     Text(category.title)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.92))
-                    Text(ByteFormatter.format(category.totalBytes))
-                        .font(AppTheme.monoFont(size: 11.5))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                    if !category.items.isEmpty {
+                        Text(ByteFormatter.format(category.totalBytes))
+                            .font(AppTheme.monoFont(size: 11.5))
+                            .foregroundStyle(Color.white.opacity(0.48))
+                    }
                 }
                 Spacer()
                 Text(category.safetyNote)
@@ -337,9 +483,11 @@ private struct CleanCategoryCard: View {
                             Text(category.title)
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(Color.white)
-                            Text("\(category.selectedCount)/\(category.items.count) selected")
-                                .font(AppTheme.monoFont(size: 11.5))
-                                .foregroundStyle(Color.white.opacity(0.45))
+                            if !category.items.isEmpty {
+                                Text("\(category.selectedCount)/\(category.items.count) selected")
+                                    .font(AppTheme.monoFont(size: 11.5))
+                                    .foregroundStyle(Color.white.opacity(0.45))
+                            }
                         }
                         Text(category.subtitle)
                             .font(.system(size: 12))
@@ -349,30 +497,38 @@ private struct CleanCategoryCard: View {
 
                     Spacer()
 
-                    Text(ByteFormatter.format(category.selectedBytes > 0 ? category.selectedBytes : category.totalBytes))
+                    Text(category.items.isEmpty
+                        ? category.emptyLabel
+                        : ByteFormatter.format(category.selectedBytes > 0 ? category.selectedBytes : category.totalBytes))
                         .font(AppTheme.monoFont(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.88))
+                        .foregroundStyle(Color.white.opacity(category.items.isEmpty ? 0.45 : 0.88))
 
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.45))
-                        .rotationEffect(.degrees(category.isExpanded ? 180 : 0))
-                        .animation(.easeOut(duration: 0.18), value: category.isExpanded)
+                    if !category.items.isEmpty {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.45))
+                            .rotationEffect(.degrees(category.isExpanded ? 180 : 0))
+                            .animation(.easeOut(duration: 0.18), value: category.isExpanded)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 13)
                 .contentShape(Rectangle())
-                .handCursor()
+                .handCursor(!category.items.isEmpty)
                 .onTapGesture {
+                    guard !category.items.isEmpty else { return }
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                         onToggleExpand()
                     }
                 }
 
-                if category.isExpanded {
+                if category.isExpanded && !category.items.isEmpty {
+                    let displayedItems = showAllItems ? category.items : Array(category.items.prefix(initialVisibleLimit))
+                    let hiddenCount = max(0, category.items.count - displayedItems.count)
+
                     Divider().overlay(Color.white.opacity(0.06))
-                    VStack(spacing: 0) {
-                        ForEach(category.items.prefix(40)) { item in
+                    LazyVStack(spacing: 0) {
+                        ForEach(displayedItems) { item in
                             HStack(spacing: 10) {
                                 SoftCheckbox(
                                     isChecked: item.isSelected,
@@ -407,6 +563,34 @@ private struct CleanCategoryCard: View {
                                     ShellRunner.revealInFinder(path: item.path)
                                 }
                             }
+                        }
+
+                        if hiddenCount > 0 {
+                            Button {
+                                showAllItems = true
+                            } label: {
+                                Text("Show \(hiddenCount) more items")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(palette.linkColor)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 41)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
+                            .handCursor()
+                        } else if showAllItems && category.items.count > initialVisibleLimit {
+                            Button {
+                                showAllItems = false
+                            } label: {
+                                Text("Show fewer")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.55))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 41)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
+                            .handCursor()
                         }
                     }
                     .padding(.vertical, 6)

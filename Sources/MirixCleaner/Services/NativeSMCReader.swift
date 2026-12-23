@@ -9,6 +9,13 @@ final class NativeSMCReader: @unchecked Sendable {
     private let lock = NSLock()
     private var conn: io_connect_t = 0
     private var keyInfoCache: [String: (size: UInt32, type: UInt32)] = [:]
+    private var missingKeys: Set<String> = []
+    private var cachedFanCount: Int?
+    private var cachedFanLimits: [Int: (min: Double, max: Double)] = [:]
+    private var snapshotTick: UInt64 = 0
+    private var cachedStorageTemp: Double = 0
+    private var cachedAirflowTemp: Double = 0
+    private var cachedWifiTemp: Double = 0
 
     private init() {
         openIfNeeded()
@@ -54,8 +61,14 @@ final class NativeSMCReader: @unchecked Sendable {
         return UInt32(littleEndian: v)
     }
 
-    private func callSMC(_ input: [UInt8]) -> [UInt8]? {
-        guard conn != 0 else { return nil }
+    private enum SMCCallResult {
+        case ok([UInt8])
+        case keyNotFound
+        case error
+    }
+
+    private func callSMC(_ input: [UInt8]) -> SMCCallResult {
+        guard conn != 0 else { return .error }
         var output = [UInt8](repeating: 0, count: 80)
         var outSize: Int = 80
         let kr = input.withUnsafeBytes { inPtr in
@@ -63,21 +76,42 @@ final class NativeSMCReader: @unchecked Sendable {
                 IOConnectCallStructMethod(conn, 2, inPtr.baseAddress, 80, outPtr.baseAddress, &outSize)
             }
         }
-        guard kr == KERN_SUCCESS, output[40] == 0 else { return nil }
-        return output
+        guard kr == KERN_SUCCESS else {
+            IOServiceClose(conn)
+            conn = 0
+            return .error
+        }
+        if output[40] == 0 {
+            return .ok(output)
+        }
+        if output[40] == 0x84 {
+            return .keyNotFound
+        }
+        return .error
     }
 
     private func readKeyInfo(_ key: String) -> (size: UInt32, type: UInt32)? {
+        if missingKeys.contains(key) { return nil }
         if let cached = keyInfoCache[key] { return cached }
         var input = [UInt8](repeating: 0, count: 80)
         writeUInt32(fourCC(key), into: &input, offset: 0)
         input[42] = 9 // kSMCGetKeyInfo
-        guard let out = callSMC(input) else { return nil }
-        let size = readUInt32(from: out, offset: 28)
-        let type = readUInt32(from: out, offset: 32)
-        guard size > 0 && size <= 32 else { return nil }
-        keyInfoCache[key] = (size, type)
-        return (size, type)
+        switch callSMC(input) {
+        case .ok(let out):
+            let size = readUInt32(from: out, offset: 28)
+            let type = readUInt32(from: out, offset: 32)
+            guard size > 0 && size <= 32 else {
+                missingKeys.insert(key)
+                return nil
+            }
+            keyInfoCache[key] = (size, type)
+            return (size, type)
+        case .keyNotFound:
+            missingKeys.insert(key)
+            return nil
+        case .error:
+            return nil
+        }
     }
 
     private func readDouble(_ key: String) -> Double? {
@@ -86,7 +120,7 @@ final class NativeSMCReader: @unchecked Sendable {
         writeUInt32(fourCC(key), into: &input, offset: 0)
         writeUInt32(info.size, into: &input, offset: 28)
         input[42] = 5 // kSMCReadKey
-        guard let out = callSMC(input) else { return nil }
+        guard case .ok(let out) = callSMC(input) else { return nil }
 
         let fltType = fourCC("flt ")
         let fpe2Type = fourCC("fpe2")
@@ -132,9 +166,25 @@ final class NativeSMCReader: @unchecked Sendable {
 
         let cpuTemp = averageTemp(["Tp01", "Tp05", "Tp09", "Tp0D", "Tp0H", "Tp0L", "Tp0P", "Tp0T", "TC0P", "TC0D"])
         let gpuTemp = averageTemp(["Tg05", "Tg0D", "Tg0L", "Tg0T", "Tg0f", "Tg0j", "TG0P"])
-        let storageTemp = averageTemp(["TH0a", "TH0b", "TH0x", "TH0c", "TN0n"])
-        let airflowTemp = averageTemp(["TaRF", "TaLP", "TaLC", "TaRC"])
-        let wifiTemp = averageTemp(["TW0P", "Tw0P"])
+
+        // Slow secondary temperatures refresh once every 6 snapshots to cut SMC traps
+        let shouldRefreshSecondary = (snapshotTick % 6 == 0)
+        snapshotTick &+= 1
+        let storageTemp: Double
+        let airflowTemp: Double
+        let wifiTemp: Double
+        if shouldRefreshSecondary {
+            storageTemp = averageTemp(["TH0a", "TH0b", "TH0x", "TH0c", "TN0n"])
+            airflowTemp = averageTemp(["TaRF", "TaLP", "TaLC", "TaRC"])
+            wifiTemp = averageTemp(["TW0P", "Tw0P"])
+            cachedStorageTemp = storageTemp
+            cachedAirflowTemp = airflowTemp
+            cachedWifiTemp = wifiTemp
+        } else {
+            storageTemp = cachedStorageTemp
+            airflowTemp = cachedAirflowTemp
+            wifiTemp = cachedWifiTemp
+        }
 
         let sysW: Double = {
             if let v = readDouble("PSTR"), v > 0.0 && v < 300.0 { return v }
@@ -149,17 +199,39 @@ final class NativeSMCReader: @unchecked Sendable {
             }
         }
 
-        let fanCount = max(0, min(4, Int(readDouble("FNum") ?? 0)))
+        let fanCount: Int
+        if let cached = cachedFanCount {
+            fanCount = cached
+        } else if let raw = readDouble("FNum") {
+            let clamped = max(0, min(4, Int(raw)))
+            cachedFanCount = clamped
+            fanCount = clamped
+        } else {
+            if missingKeys.contains("FNum") {
+                cachedFanCount = 0
+            }
+            fanCount = 0
+        }
         let ftst = Int(readDouble("Ftst") ?? 0)
 
         var fans: [SMCFanReading] = []
         for i in 0..<fanCount {
             let rpm = readDouble("F\(i)Ac") ?? 0
-            let mn = readDouble("F\(i)Mn") ?? 0
-            let mx = readDouble("F\(i)Mx") ?? 0
+            let limits: (min: Double, max: Double)
+            if let cached = cachedFanLimits[i] {
+                limits = cached
+            } else {
+                let mn = readDouble("F\(i)Mn")
+                let mx = readDouble("F\(i)Mx")
+                let resolved = (min: mn ?? 0, max: mx ?? 0)
+                if mn != nil && mx != nil {
+                    cachedFanLimits[i] = resolved
+                }
+                limits = resolved
+            }
             let tg = readDouble("F\(i)Tg") ?? 0
             let md = Int(readDouble("F\(i)Md") ?? 0)
-            fans.append(SMCFanReading(index: i, rpm: rpm, min: mn, max: mx, target: tg, mode: md))
+            fans.append(SMCFanReading(index: i, rpm: rpm, min: limits.min, max: limits.max, target: tg, mode: md))
         }
 
         return SMCSnapshot(

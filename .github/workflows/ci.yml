@@ -17,10 +17,15 @@ permissions:
 jobs:
   build-macos:
     name: Build Mirix Cleaner (macOS arm64)
-    runs-on: macos-latest
+    # MAC_RUNNER is set while the owner's Mac takes the builds. Pull requests of other people always go to GitHub.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.user.login == 'aerosstube') && vars.MAC_RUNNER || 'macos-latest' }}
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Check cleanup rules
+        run: ./Scripts/run_checks.sh
 
       - name: Compile and package Mirix Cleaner.app
         run: ./Scripts/build_app.sh

@@ -72,8 +72,12 @@ struct NetworkMonitorPanel: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-        .onAppear {
-            Task { await state.refreshNetProcesses() }
+        .task(id: state.isMainWindowVisible && activeTab == 0) {
+            guard state.isMainWindowVisible, activeTab == 0 else { return }
+            while !Task.isCancelled {
+                await state.refreshNetProcessesOnce()
+                try? await Task.sleep(for: .seconds(2))
+            }
         }
     }
 

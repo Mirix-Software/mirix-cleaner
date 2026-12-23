@@ -127,14 +127,13 @@ enum ByteFormatter {
         let mb = kb * 1000.0
         let gb = mb * 1000.0
         let tb = gb * 1000.0
-        if b >= tb {
+        if b >= tb || ((b / gb) * 10.0).rounded() / 10.0 >= 1000.0 {
             return String(format: "%.2f TB", b / tb)
-        } else if b >= gb {
+        } else if b >= gb || ((b / mb) * 10.0).rounded() / 10.0 >= 1000.0 {
             let v = b / gb
             return v >= 100 ? String(format: "%.1f GB", v) : String(format: "%.2f GB", v)
-        } else if b >= mb {
-            let v = b / mb
-            return v >= 100 ? String(format: "%.1f MB", v) : String(format: "%.1f MB", v)
+        } else if b >= mb || (b / kb).rounded() >= 1000.0 {
+            return String(format: "%.1f MB", b / mb)
         } else if b >= kb {
             return String(format: "%.0f KB", b / kb)
         } else {
@@ -149,12 +148,12 @@ enum ByteFormatter {
         let mb = kb * 1000.0
         let gb = mb * 1000.0
         let tb = gb * 1000.0
-        if b >= tb {
+        if b >= tb || (b / gb).rounded() >= 1000.0 {
             return String(format: "%.1f TB", b / tb)
-        } else if b >= gb {
+        } else if b >= gb || (b / mb).rounded() >= 1000.0 {
             let v = b / gb
             return v >= 100 ? String(format: "%.0f GB", v) : String(format: "%.1f GB", v)
-        } else if b >= mb {
+        } else if b >= mb || (b / kb).rounded() >= 1000.0 {
             return String(format: "%.0f MB", b / mb)
         } else if b >= kb {
             return String(format: "%.0f KB", b / kb)
@@ -170,10 +169,10 @@ enum ByteFormatter {
         let kb = 1024.0
         let mb = kb * 1024.0
         let gb = mb * 1024.0
-        if b >= gb {
+        if b >= gb || ((b / mb) * 10.0).rounded() / 10.0 >= 1024.0 {
             let v = b / gb
             return v >= 100 ? String(format: "%.1f GB", v) : String(format: "%.2f GB", v)
-        } else if b >= mb {
+        } else if b >= mb || (b / kb).rounded() >= 1024.0 {
             return String(format: "%.1f MB", b / mb)
         } else if b >= kb {
             return String(format: "%.0f KB", b / kb)
@@ -188,14 +187,14 @@ enum ByteFormatter {
         let kb = 1024.0
         let mb = kb * 1024.0
         let gb = mb * 1024.0
-        if b >= gb {
+        if b >= gb || (b / mb).rounded() >= 1024.0 {
             let v = b / gb
             let roundedInt = v.rounded()
             if abs(v - roundedInt) < 0.05 && v >= 8 {
                 return "\(Int(roundedInt)) GB"
             }
             return v >= 100 ? String(format: "%.0f GB", v) : String(format: "%.1f GB", v)
-        } else if b >= mb {
+        } else if b >= mb || (b / kb).rounded() >= 1024.0 {
             return String(format: "%.0f MB", b / mb)
         } else if b >= kb {
             return String(format: "%.0f KB", b / kb)
@@ -206,11 +205,11 @@ enum ByteFormatter {
 
     static func formatRate(_ mbPerSec: Double) -> (value: String, unit: String) {
         let bytesPerSec = max(0, mbPerSec) * 1_000_000.0
-        if bytesPerSec >= 1_000_000_000 {
+        if bytesPerSec >= 1_000_000_000 || ((bytesPerSec / 1_000_000.0) * 10.0).rounded() / 10.0 >= 1000.0 {
             return (String(format: "%.1f", bytesPerSec / 1_000_000_000), "GB/s")
-        } else if bytesPerSec >= 1_000_000 {
+        } else if bytesPerSec >= 1_000_000 || (bytesPerSec / 1_000.0).rounded() >= 1000.0 {
             return (String(format: "%.1f", bytesPerSec / 1_000_000), "MB/s")
-        } else if bytesPerSec >= 1_000 {
+        } else if bytesPerSec >= 1_000 || bytesPerSec.rounded() >= 1000.0 {
             return (String(format: "%.0f", bytesPerSec / 1_000), "KB/s")
         } else {
             return (String(format: "%.0f", bytesPerSec), "B/s")

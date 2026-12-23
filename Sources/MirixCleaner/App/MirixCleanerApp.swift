@@ -10,9 +10,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func setupMenuBarIfNeeded(state: AppState, onOpenMainWindow: @escaping () -> Void) {
         observedAppState = state
+        showDockIcon()
         installWindowVisibilityObserversIfNeeded()
+        updateMainWindowActivity()
         guard menuBarController == nil else { return }
         menuBarController = MenuBarPanelController(state: state, onOpenMainWindow: onOpenMainWindow)
+    }
+
+    /// The Dock icon comes together with a window, before the app is activated, or its menus would not appear.
+    func showDockIcon() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+    }
+
+    /// The last closed window takes the Dock icon with it. A minimized one leaves it, that is where the window comes back from.
+    private func hideDockIconWithoutWindows() {
+        guard observedAppState?.hideDockIcon == true,
+              !NSApp.windows.contains(where: { $0.isMiniaturized || ($0.isVisible && isMainAppWindow($0)) }) else { return }
+        NSApp.setActivationPolicy(.accessory)
     }
 
     private func isMainAppWindow(_ window: NSWindow) -> Bool {
@@ -24,23 +40,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && window.canBecomeMain
     }
 
-    private func updateMainWindowVisibility(excludingWindowID: ObjectIdentifier? = nil) {
+    private func updateMainWindowActivity(
+        excludingWindowID: ObjectIdentifier? = nil,
+        forceUnfocused: Bool = false,
+        appHidden: Bool = false,
+        checkReleaseAnalyzeCache: Bool = false
+    ) {
         guard let state = observedAppState else { return }
-        let anyVisible = NSApp.windows.contains { w in
-            isMainAppWindow(w)
-                && ObjectIdentifier(w) != excludingWindowID
-                && w.isVisible
-                && !w.isMiniaturized
-                && w.occlusionState.contains(.visible)
+        var anyUnoccludedVisible = false
+        var anyOpenUnminiaturized = false
+        var anyFocused = false
+        for w in NSApp.windows {
+            guard isMainAppWindow(w),
+                  ObjectIdentifier(w) != excludingWindowID,
+                  w.isVisible,
+                  !w.isMiniaturized else { continue }
+            anyOpenUnminiaturized = true
+            if w.occlusionState.contains(.visible) {
+                anyUnoccludedVisible = true
+                if w.isKeyWindow || w.isMainWindow {
+                    anyFocused = true
+                }
+            }
         }
-        state.setMainWindowVisible(anyVisible)
+        let isVisible = !appHidden && anyUnoccludedVisible
+        let isFocused = isVisible && !forceUnfocused && NSApp.isActive && anyFocused
+        let releaseAnalyzeCache = checkReleaseAnalyzeCache && (appHidden || !anyOpenUnminiaturized)
+        state.updateWindowActivity(
+            visible: isVisible,
+            focused: isFocused,
+            releaseAnalyzeCache: releaseAnalyzeCache
+        )
     }
 
     private func installWindowVisibilityObserversIfNeeded() {
         guard windowObservers.isEmpty else { return }
         let nc = NotificationCenter.default
         let names: [Notification.Name] = [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didResignActiveNotification,
+            NSApplication.didHideNotification,
+            NSApplication.didUnhideNotification,
             NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
             NSWindow.didExposeNotification,
             NSWindow.didChangeOcclusionStateNotification,
             NSWindow.willCloseNotification,
@@ -54,7 +96,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let targetWindow = note.object as? NSWindow
                     if let targetWindow, !self.isMainAppWindow(targetWindow) { return }
                     let closingID = (name == NSWindow.willCloseNotification) ? targetWindow.map(ObjectIdentifier.init) : nil
-                    self.updateMainWindowVisibility(excludingWindowID: closingID)
+                    let forceUnfocused = (name == NSApplication.didResignActiveNotification)
+                    let appHidden = (name == NSApplication.didHideNotification)
+                        || (name != NSApplication.didUnhideNotification && NSApp.isHidden)
+                    let checkReleaseAnalyzeCache = (
+                        name == NSWindow.willCloseNotification
+                        || name == NSWindow.didMiniaturizeNotification
+                        || name == NSApplication.didHideNotification
+                    )
+                    self.updateMainWindowActivity(
+                        excludingWindowID: closingID,
+                        forceUnfocused: forceUnfocused,
+                        appHidden: appHidden,
+                        checkReleaseAnalyzeCache: checkReleaseAnalyzeCache
+                    )
+                    if closingID != nil {
+                        // The window is still on the screen here
+                        DispatchQueue.main.async { self.hideDockIconWithoutWindows() }
+                    }
                 }
             }
             windowObservers.append(token)
@@ -108,9 +167,12 @@ struct MirixCleanerApp: App {
     @State private var state = AppState()
 
     private func bringMainWindowToFront() {
+        appDelegate.showDockIcon()
         NSApp.activate(ignoringOtherApps: true)
         if let win = NSApp.windows.first(where: { !($0 is NSPanel) && $0.level != .statusBar && !$0.className.contains("StatusBar") && $0.canBecomeMain }) {
             win.makeKeyAndOrderFront(nil)
+        } else if let win = NSApp.windows.first(where: \.isMiniaturized) {
+            win.deminiaturize(nil)
         } else {
             openWindow(id: "main")
         }
