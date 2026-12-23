@@ -2,19 +2,26 @@ import Darwin
 import Foundation
 
 /// Finds folders that a project rebuilds by itself, such as `node_modules`, `target` or `.venv`, in projects nobody
-/// touched for a while. A folder counts only next to the file it is rebuilt from or with a tag of the program that made it.
+/// touched for a while or in all of them. A folder counts only next to the file it is rebuilt from or with a tag of the
+/// program that made it.
 struct StaleProjectScanner: Sendable {
     struct BuildFolder: Sendable {
         let path: String
         /// The repository around it, or the project itself when there is none. A build away from its project is on its own.
         let repository: String
+        /// The last change of the project, or of the build itself when any age counts.
         let lastActivity: Date
+        /// A program works with it. Only any age lists such a build.
+        var isInUse = false
     }
 
     let index: InstalledSoftwareIndex
     let foldersInUse: FoldersInUse
+    /// Zero is any age: a project may be in work, only its build matters.
     let staleDays: Int
     let now: Date
+    /// The search does not go deeper after that many folders.
+    var maxFolders = 200_000
 
     private struct Rule {
         let folder: String
@@ -80,6 +87,9 @@ struct StaleProjectScanner: Sendable {
         "vmwarevm", "pvm", "utm", "imovielibrary", "fcpbundle", "logicx", "band", "rtfd", "pages", "key", "numbers"
     ]
 
+    /// Where editors, shells and other programs keep their plug-ins.
+    private static let plugIns: Set<String> = ["plugins", "plugged", "lazy", "pack", "bundle", "straight", "elpaca", "extensions"]
+
     // MARK: - Search
 
     private struct Folder {
@@ -88,39 +98,53 @@ struct StaleProjectScanner: Sendable {
         let repository: String?
         /// The nearest folder with `.git`. For a submodule it is not the repository around it.
         let checkout: String?
+        /// Hidden folders belong to programs. Inside of them only a build that says what it is counts, like one in a worktree
+        /// of an agent.
+        var isHidden = false
     }
 
     func buildFolders(in home: String) -> [BuildFolder] {
         guard let homeDisk = Self.info(home)?.st_dev else { return [] }
-        var builds: [Folder] = []
         let inHome = Self.list(home).folders
-        // Builds of all projects may share one folder in home, often a hidden one, like ~/.cargo-target or ~/.cache/target.
-        let inHidden = inHome.filter { $0.hasPrefix(".") }.flatMap { folder in Self.list("\(home)/\(folder)").folders.map { "\(folder)/\($0)" } }
-        let shared = Set((inHome + inHidden).filter { Self.isTaggedByCargo("\(home)/\($0)") })
-        builds += shared.map { Folder(path: "\(home)/\($0)", repository: "\(home)/\($0)", checkout: nil) }
-        var level = inHome
-            .filter { !$0.hasPrefix(".") && $0 != "node_modules" && !Self.skippedInHome.contains($0) && !shared.contains($0) }
-            .map { Folder(path: "\(home)/\($0)", repository: nil, checkout: nil) }
-        var depth = 1, visited = 0
-        while !level.isEmpty, visited < 200_000 {
-            visited += level.count
-            let found = level.concurrentMap { Self.look(into: $0, disk: homeDisk) }
-            builds += found.flatMap(\.builds)
-            level = depth < 8 ? found.flatMap(\.folders) : []
-            depth += 1
+        // Builds of all projects may share one folder right in home, like ~/.cargo-target.
+        let shared = Set(inHome.filter { Self.isTaggedByCargo("\(home)/\($0)") })
+        var builds = shared.map { Folder(path: "\(home)/\($0)", repository: "\(home)/\($0)", checkout: nil) }
+        var waiting = inHome
+            .filter { $0 != ".Trash" && $0 != "node_modules" && !Self.skippedInHome.contains($0) && !shared.contains($0) }
+            .map { Folder(path: "\(home)/\($0)", repository: nil, checkout: nil, isHidden: $0.hasPrefix(".")) }
+        // Hidden folders wait until the projects are searched: a cache there can have more folders than all of them.
+        for isHidden in [false, true] {
+            var level = waiting.filter { $0.isHidden == isHidden }
+            var depth = 1, visited = 0
+            while !level.isEmpty, visited < maxFolders {
+                visited += level.count
+                let found = level.concurrentMap { Self.look(into: $0, disk: homeDisk) }
+                builds += found.flatMap(\.builds)
+                let next = depth < 8 ? found.flatMap(\.folders) : []
+                level = next.filter { $0.isHidden == isHidden }
+                if !isHidden { waiting += next.filter(\.isHidden) }
+                depth += 1
+            }
         }
 
         // A repository is quiet as a whole: one package can wait for a month while its neighbour is being changed.
         let limit = now.addingTimeInterval(-TimeInterval(staleDays) * 86_400)
         return Array(Dictionary(grouping: builds, by: \.repository)).concurrentMap { repository, folders -> [BuildFolder] in
-            guard let repository, !foldersInUse.contains(repository), !index.isReferenced(repository),
-                  let last = Self.lastActivity(in: repository, builds: folders.map(\.path), stopAfter: limit), last <= limit else { return [] }
-            return folders.filter { build in
-                // The developer may use the app right from its build folder.
+            guard let repository, !index.isReferenced(repository) else { return [] }
+            let canGo = { (build: Folder) in
                 !Self.isCommitted(build.path, in: build.checkout) && !Self.holdsRepository(build.path)
                     && !Self.holdsSecrets(build.path) && !Self.holdsProject(build.path)
-                    && index.lastLaunch(in: build.path) ?? last <= limit
-            }.map {
+            }
+            guard staleDays > 0 else {
+                return folders.filter(canGo).map {
+                    let changed = Date(timeIntervalSince1970: Self.lastBuild(in: $0.path))
+                    return BuildFolder(path: $0.path, repository: repository, lastActivity: changed, isInUse: foldersInUse.contains($0.path))
+                }
+            }
+            guard !foldersInUse.contains(repository),
+                  let last = Self.lastActivity(in: repository, builds: folders.map(\.path), stopAfter: limit), last <= limit else { return [] }
+            // The developer may use the app right from its build folder.
+            return folders.filter { canGo($0) && index.lastLaunch(in: $0.path) ?? last <= limit }.map {
                 BuildFolder(path: $0.path, repository: repository, lastActivity: last)
             }
         }.flatMap { $0 }
@@ -143,16 +167,23 @@ struct StaleProjectScanner: Sendable {
         var builds: [Folder] = [], folders: [Folder] = []
         for name in content.folders {
             let path = "\(folder.path)/\(name)"
-            if isRebuildable(name, at: path, next: content) {
+            if !folder.isHidden, isRebuildable(name, at: path, next: content) {
                 builds.append(Folder(path: path, repository: repository ?? folder.path, checkout: checkout))
             } else if isTaggedByCargo(path) {
                 let project = content.files.contains("Cargo.toml") ? folder.path : path
                 builds.append(Folder(path: path, repository: repository ?? project, checkout: checkout))
-            } else if !name.hasPrefix("."), name != "node_modules", !packages.contains((name as NSString).pathExtension.lowercased()) {
-                folders.append(Folder(path: path, repository: repository, checkout: checkout))
+            } else if name != ".git", name != "node_modules", !packages.contains((name as NSString).pathExtension.lowercased()),
+                      !folder.isHidden || !plugIns.contains(name) || isWorktree(checkout) {
+                folders.append(Folder(path: path, repository: repository, checkout: checkout, isHidden: folder.isHidden || name.hasPrefix(".")))
             }
         }
         return (builds, folders)
+    }
+
+    /// A plug-in is cloned and built right where it is used, so in a hidden folder it is installed software. Nobody installs
+    /// anything with a worktree, there a folder with such a name is a part of the project.
+    private static func isWorktree(_ checkout: String?) -> Bool {
+        checkout.flatMap { info("\($0)/.git") }.map { $0.st_mode & S_IFMT == S_IFREG } ?? false
     }
 
     private static func isRebuildable(_ folder: String, at path: String, next content: (folders: [String], files: [String])) -> Bool {
@@ -167,7 +198,7 @@ struct StaleProjectScanner: Sendable {
     }
 
     /// Cargo marks its build folder, so it is found under any name. People mark folders too, to keep them out of backups, and
-    /// such a tag does not name the program.
+    /// such a tag does not name the program. The downloads of Cargo have its tag too, but no build inside.
     private static func isTaggedByCargo(_ folder: String) -> Bool {
         guard let file = fopen("\(folder)/CACHEDIR.TAG", "r") else { return false }
         defer { fclose(file) }
@@ -175,6 +206,7 @@ struct StaleProjectScanner: Sendable {
         let count = fread(&bytes, 1, bytes.count, file)
         let text = String(decoding: bytes.prefix(count), as: UTF8.self)
         return text.hasPrefix("Signature: 8a477f597d28d172789f06886806bc55") && text.contains("created by cargo")
+            && [".rustc_info.json", "debug", "release"].contains { access("\(folder)/\($0)", F_OK) == 0 }
     }
 
     /// Where git keeps its data: `.git` itself or the folder that this file of a worktree or a submodule points to.

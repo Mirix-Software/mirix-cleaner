@@ -21,9 +21,11 @@ final class CleanService: @unchecked Sendable {
 
     // MARK: - Public API
 
-    /// Pure native parallel scanner covering all macOS cleanup categories using `FastDiskScanner`.
+    /// Pure native parallel scanner covering all macOS cleanup categories using `FastDiskScanner`. Builds of projects have
+    /// their own age, zero lists all of them.
     func scanAllCategories(
         staleDays: Int = 30,
+        buildDays: Int = 0,
         now: Date = Date(),
         onProgress: @escaping @Sendable (String, Int64, Int) -> Void
     ) async -> [CleanCategory] {
@@ -187,18 +189,19 @@ final class CleanService: @unchecked Sendable {
 
             group.addTask(priority: .userInitiated) {
                 let scanner = StaleProjectScanner(
-                    index: await installedIndex.value, foldersInUse: foldersInUse, staleDays: effectiveStaleDays, now: now
+                    index: await installedIndex.value, foldersInUse: foldersInUse, staleDays: max(0, buildDays), now: now
                 )
                 let items = await Self.scanStaleProjects(scanner, home: homePath, guardEngine: guardEngine, snapshot: snapshot)
                 let cat = items.isEmpty ? nil : CleanCategory(
                     id: "stale_projects",
-                    title: "Old Project Builds",
-                    subtitle: "node_modules, target, .venv and similar in projects untouched for \(effectiveStaleDays)+ days",
+                    title: "Project Builds",
+                    subtitle: "node_modules, target, .venv and similar in "
+                        + (buildDays > 0 ? "projects untouched for \(buildDays)+ days" : "all projects"),
                     safetyNote: "Unchecked by default, rebuilt by the next install or build",
                     iconName: "shippingbox",
                     items: items
                 )
-                reportCategory("Old Project Builds", items)
+                reportCategory("Project Builds", items)
                 return .projects(cat)
             }
 
@@ -293,7 +296,7 @@ final class CleanService: @unchecked Sendable {
     /// With `keepsUserData` data of removed apps goes to Trash in any case and stays there, like installers do.
     ///
     /// Browsers named in `quitting` are quit first and opened again as soon as their caches are gone. The caches of a browser
-    /// that is still open stay, and its name is returned.
+    /// that is still open stay, and so do builds that a program works with. The names of both are returned.
     func executeClean(
         categories: [CleanCategory],
         moveToTrash: Bool,
@@ -301,7 +304,7 @@ final class CleanService: @unchecked Sendable {
         quitting browsersToQuit: Set<String> = [],
         onProgress: @escaping @Sendable (String, Double) -> Void,
         passwordProvider: (@Sendable (Int) async -> String?)? = nil
-    ) async -> (freedBytes: Int64, removedCount: Int, removedPaths: Set<String>, openBrowsers: [String]) {
+    ) async -> (freedBytes: Int64, removedCount: Int, removedPaths: Set<String>, openBrowsers: [String], usedBuilds: [String]) {
         _ = passwordProvider
 
         let homePath = self.home
@@ -321,6 +324,7 @@ final class CleanService: @unchecked Sendable {
         var adminItems: [(item: CleanItem, isInstaller: Bool, isICloudInstaller: Bool, staysInTrash: Bool)] = []
         var trashAdminItems: [CleanItem] = []
         var toolItems: [CleanItem] = []
+        var usedBuilds: [String] = []
         var seenPaths = Set<String>()
 
         for category in categories {
@@ -347,16 +351,19 @@ final class CleanService: @unchecked Sendable {
                     let isICloudInstaller = isInstallerCategory && Self.isICloudDownloadsPath(norm, home: homePath)
                     guard Self.lstatExists(norm) else { continue }
                     // Checked before anything is removed: clearing caches inside such a folder changes its date too.
-                    guard Self.isStillUnused(item, foldersInUse: foldersInUse, home: homePath) else { continue }
+                    guard Self.isStillUnused(item, foldersInUse: foldersInUse, home: homePath) else {
+                        if item.project != nil { usedBuilds.append(item.name) }
+                        continue
+                    }
                     // The scan leaves out caches and temporary folders that a program works with, so they are asked about again.
                     if ["user_essentials", "temp_files"].contains(category.id), foldersInUse.contains(norm) { continue }
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,
-                        allowExplicitAICleanupSubpaths: false,
+                        allowExplicitAICleanupSubpaths: item.project != nil,
                         allowLocalICloudInstaller: isICloudInstaller,
-                        allowUnusedData: item.unchangedSince != nil,
-                        checkRunningOwner: !isInstallerCategory,
+                        allowUnusedData: item.unchangedSince != nil || item.project != nil,
+                        checkRunningOwner: !isInstallerCategory && item.project == nil,
                         checkLiveFiles: !isInstallerCategory
                     ) else {
                         continue
@@ -410,10 +417,10 @@ final class CleanService: @unchecked Sendable {
                     guard guardEngine.allowsPath(
                         norm,
                         snapshot: snapshot,
-                        allowExplicitAICleanupSubpaths: false,
+                        allowExplicitAICleanupSubpaths: item.project != nil,
                         allowLocalICloudInstaller: entry.isICloudInstaller,
-                        allowUnusedData: item.unchangedSince != nil,
-                        checkRunningOwner: !entry.isInstaller,
+                        allowUnusedData: item.unchangedSince != nil || item.project != nil,
+                        checkRunningOwner: !entry.isInstaller && item.project == nil,
                         checkLiveFiles: !entry.isInstaller
                     ) else {
                         continue
@@ -536,7 +543,7 @@ final class CleanService: @unchecked Sendable {
         }
 
         onProgress("Cleanup complete", 1.0)
-        return (totalFreed, totalRemoved, removedPaths, openBrowsers.map(\.name))
+        return (totalFreed, totalRemoved, removedPaths, openBrowsers.map(\.name), usedBuilds)
     }
 
     // MARK: - Open Browsers
@@ -619,8 +626,11 @@ final class CleanService: @unchecked Sendable {
     /// Hours can pass between the scan and the cleanup. An item offered because nobody uses it is skipped when that is no
     /// longer true, for a build when somebody is back at the project.
     private static func isStillUnused(_ item: CleanItem, foldersInUse: FoldersInUse, home: String) -> Bool {
-        guard let seen = item.unchangedSince else { return true }
         let path = normalizePath(item.path)
+        guard let seen = item.unchangedSince else {
+            // With any age a project may be in work, but its build does not go from under a program.
+            return item.project == nil || !foldersInUse.contains(path)
+        }
         if let project = item.project {
             return !foldersInUse.contains(project) && StaleProjectScanner.isQuiet(project, build: path, since: seen)
                 && InstalledSoftwareIndex.lastLaunch(anywhereIn: path, home: home).map { $0 <= seen } ?? true
@@ -3569,20 +3579,25 @@ final class CleanService: @unchecked Sendable {
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
     ) async -> [CleanItem] {
+        // Agents build projects in their own worktrees, the rest of their folders stays protected.
         let folders = scanner.buildFolders(in: home).filter {
-            guardEngine.allowsPath($0.path, snapshot: snapshot, allowUnusedData: true, checkRunningOwner: false)
+            guardEngine.allowsPath($0.path, snapshot: snapshot, allowExplicitAICleanupSubpaths: true, allowUnusedData: true, checkRunningOwner: false)
         }
         let sizes = await parallelSizes(paths: folders.map(\.path))
         return zip(folders, sizes).filter { $0.1 >= 10_000_000 }.map { folder, size in
             let days = DataAge.days(since: folder.lastActivity, now: scanner.now)
-            let isOnItsOwn = folder.repository == folder.path
+            let age = days == 1 ? "1 day" : "\(days) days"
+            let isAnyAge = scanner.staleDays == 0, isOnItsOwn = folder.repository == folder.path
+            let note = folder.isInUse ? "in use now"
+                : isAnyAge ? "changed \(days == 0 ? "less than a day" : age) ago"
+                : "\(isOnItsOwn ? "build" : "project") untouched \(age)"
             return CleanItem(
                 name: ((isOnItsOwn ? folder.path : (folder.path as NSString).deletingLastPathComponent) as NSString).lastPathComponent,
                 path: folder.path,
                 sizeBytes: size,
-                detail: "\(isOnItsOwn ? "build" : "project") untouched \(days) days · \(ShellRunner.displayPath(folder.path))",
+                detail: "\(note) · \(ShellRunner.displayPath(folder.path))",
                 requiresAdmin: needsAdminPrivilege(path: folder.path),
-                unchangedSince: scanner.now,
+                unchangedSince: isAnyAge ? nil : scanner.now,
                 project: folder.repository,
                 isSelected: false
             )

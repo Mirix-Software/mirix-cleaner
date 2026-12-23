@@ -19,6 +19,7 @@ enum CleanupChecks {
         await notesAboutContent()
         await projects()
         await projectIsUsedAgain()
+        await buildsOfAnyAge()
         await downloadsAreLeftAlone()
         await updatePackages()
         questionBeforeDeleting()
@@ -206,6 +207,48 @@ enum CleanupChecks {
         check("cleanup: build is removed, sources stay", !exists("\(home)/code/shop/node_modules") && exists("\(home)/code/shop/src/index.js"))
     }
 
+    /// Somebody works on the project, its build may go all the same. Only a program that works with the build keeps it.
+    private static func buildsOfAnyAge() async {
+        let mac = FixtureMac(home: home)
+        for (name, daysAgo) in [("shop", 0.5), ("blog", 1.5), ("game", 3)] {
+            mac.file("~/code/\(name)/Cargo.toml", daysAgo: 0)
+            mac.file("~/code/\(name)/target/debug/app", Data(count: 12_000_000), daysAgo: daysAgo)
+            for folder in ["target", "target/debug"] { mac.change("~/code/\(name)/\(folder)", daysAgo: daysAgo) }
+        }
+        // Left behind by a tool of the build, no program has it open.
+        for name in ["cache.db", "cache.db-wal"] { mac.file("~/code/shop/target/debug/\(name)", daysAgo: 0.5) }
+        mac.change("~/code/shop/target/debug", daysAgo: 0.5)
+        // Folders of an agent are protected, all the more while it is open, except for the builds inside.
+        mac.program("~/bin/t3code", try! Data(contentsOf: URL(fileURLWithPath: "/bin/sleep")))
+        let agent = try! Process.run(URL(fileURLWithPath: "\(home)/bin/t3code"), arguments: ["60"])
+        defer { agent.terminate() }
+        let worktree = "~/.t3/worktrees/shop/fix/target"
+        mac.file("\(worktree)/CACHEDIR.TAG", text: "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n")
+        mac.file("\(worktree)/debug/app", Data(count: 12_000_000))
+        let busy = await scan(mac)
+        check("cleanup: with an age limit projects in work are left out", !busy.contains { $0.items.contains { $0.path.contains("/code/") } })
+        let age = await MainActor.run { AppState().projectBuildsAgeDays }
+        check("cleanup: builds of any age are listed until the person chooses one", age == 0, "\(age)")
+
+        let opened = FileHandle(forReadingAtPath: "\(home)/code/game/target/debug/app")
+        var found = await scan(mac, buildDays: 0)
+        let rows = found.first { $0.id == "stale_projects" }?.items ?? []
+        let notes = Dictionary(uniqueKeysWithValues: rows.map { ($0.name, $0.detail.components(separatedBy: " · ")[0]) })
+        check("cleanup: builds of any age", notes["shop"] == "changed less than a day ago" && notes["blog"] == "changed 1 day ago"
+            && notes["game"] == "in use now" && notes.count == 4 && rows.allSatisfy { !$0.isSelected }, "\(notes)")
+
+        // Between the scan and the cleanup one program is closed, another one is started, and somebody edits a project.
+        try? opened?.close()
+        let started = FileHandle(forReadingAtPath: "\(home)/code/blog/target/debug/app")
+        mac.file("~/code/shop/src/main.rs", daysAgo: -1)
+        select(&found) { $0.path.hasSuffix("/target") }
+        let result = await CleanService().executeClean(categories: found, moveToTrash: true) { _, _ in }
+        try? started?.close()
+        let left = ["code/shop", "code/blog", "code/game", ".t3/worktrees/shop/fix"].filter { exists("\(home)/\($0)/target") }
+        check("cleanup: only a build in use stays", left == ["code/blog"] && result.usedBuilds == ["blog"], "\(left) \(result.usedBuilds)")
+        check("cleanup: sources of a project in work stay", exists("\(home)/code/shop/src/main.rs") && exists("\(home)/.t3/worktrees/shop/fix"))
+    }
+
     /// People keep their own files here, so only installers and unfinished downloads are offered.
     private static func downloadsAreLeftAlone() async {
         let mac = FixtureMac(home: home)
@@ -245,8 +288,8 @@ enum CleanupChecks {
     // MARK: - Helpers
 
     /// Only rows from the temporary home, so nothing real can get into a cleanup.
-    static func scan(_ mac: FixtureMac) async -> [CleanCategory] {
-        await CleanService().scanAllCategories(staleDays: 30, now: mac.now) { _, _, _ in }.map { category in
+    static func scan(_ mac: FixtureMac, buildDays: Int = 30) async -> [CleanCategory] {
+        await CleanService().scanAllCategories(staleDays: 30, buildDays: buildDays, now: mac.now) { _, _, _ in }.map { category in
             var category = category
             category.items.removeAll { $0.action != .removePath || !$0.path.hasPrefix(home + "/") }
             return category

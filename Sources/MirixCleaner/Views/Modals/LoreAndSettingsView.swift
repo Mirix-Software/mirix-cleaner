@@ -234,10 +234,19 @@ struct SettingsModalView: View {
             }
             rowDivider
 
-            settingRow(title: "Stale items age", subtitle: "Age threshold for AI sessions, worktrees, app leftovers, and project builds") {
+            settingRow(title: "Stale items age", subtitle: "Age threshold for AI sessions, worktrees, and app leftovers") {
                 styledCapsuleMenu(title: "\(state.aiAgeFilterDays) days") {
                     ForEach([7, 14, 30, 60, 90], id: \.self) { days in
                         Button("\(days) days") { state.aiAgeFilterDays = days }
+                    }
+                }
+            }
+            rowDivider
+
+            settingRow(title: "Project builds age", subtitle: "Age threshold for target, node_modules, .venv and similar") {
+                styledCapsuleMenu(title: buildsAge(state.projectBuildsAgeDays)) {
+                    ForEach([0, 1, 7, 14, 30, 60, 90], id: \.self) { days in
+                        Button(buildsAge(days)) { state.projectBuildsAgeDays = days }
                     }
                 }
             }
@@ -384,6 +393,10 @@ struct SettingsModalView: View {
             control()
         }
         .padding(.vertical, 12)
+    }
+
+    private func buildsAge(_ days: Int) -> String {
+        days == 0 ? "Any age" : days == 1 ? "1 day" : "\(days) days"
     }
 
     private func greenToggle(isOn: Binding<Bool>) -> some View {
