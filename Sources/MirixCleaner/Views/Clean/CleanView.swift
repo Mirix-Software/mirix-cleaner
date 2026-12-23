@@ -241,6 +241,7 @@ private struct CleanReviewView: View {
     @Bindable var state: AppState
     let needsFullDiskAccess: Bool
     @State private var confirmsUserData = false
+    @State private var archives: [CleanItem] = []
     @State private var openBrowsers: [OpenBrowser] = []
     /// Browsers that the person agreed to quit.
     @State private var quitting: Set<String> = []
@@ -299,14 +300,21 @@ private struct CleanReviewView: View {
                         CleanCategoryCard(
                             category: category,
                             palette: palette,
-                            onToggleCategory: { state.toggleCleanCategory(category.id) },
+                            onToggleCategory: { archives = state.toggleCleanCategory(category.id) },
                             onToggleExpand: { state.toggleCleanCategoryExpanded(category.id) },
-                            onToggleItem: { itemID in state.toggleCleanItem(categoryID: category.id, itemID: itemID) }
+                            onToggleItem: { itemID in archives = state.toggleCleanItem(categoryID: category.id, itemID: itemID) }
                         )
                     }
                 }
                 .padding(.horizontal, 36)
                 .padding(.bottom, 16)
+            }
+            .alert(archivesTitle, isPresented: Binding { !archives.isEmpty } set: { if !$0 { archives = [] } }, presenting: archives) { archives in
+                Button("Leave Unchecked", role: .cancel) {}
+                Button("Select Anyway") { state.selectCleanItems(archives) }
+            } message: { archives in
+                Text(archives.map { "\($0.name) has \($0.otherFiles.formatted()) other files." }.joined(separator: "\n")
+                    + "\n\nIt may be a backup. A cleanup moves the whole archive to Trash.")
             }
 
             // Sticky Footer
@@ -363,6 +371,10 @@ private struct CleanReviewView: View {
                 confirmsUserData = true
             }
         }
+    }
+
+    private var archivesTitle: String {
+        archives.count == 1 ? "This archive holds more than a program" : "These archives hold more than a program"
     }
 
     private var browsersTitle: String {

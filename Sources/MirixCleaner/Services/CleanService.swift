@@ -3804,7 +3804,7 @@ final class CleanService: @unchecked Sendable {
 
         let directExts: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip"]
         let brewPrefix = normalizePath("\(home)/Library/Caches/Homebrew") + "/"
-        var candidates: [(path: String, isICloud: Bool)] = []
+        var candidates: [(path: String, isICloud: Bool, otherFiles: Int)] = []
         var seen = Set<String>()
 
         for loc in locations {
@@ -3839,9 +3839,10 @@ final class CleanService: @unchecked Sendable {
                 name: (entry.path as NSString).lastPathComponent,
                 path: entry.path,
                 sizeBytes: size,
-                detail: ShellRunner.displayPath(entry.path),
+                detail: (entry.otherFiles > 0 ? "has \(entry.otherFiles.formatted()) other files · " : "") + ShellRunner.displayPath(entry.path),
                 requiresAdmin: needsAdminPrivilege(path: entry.path),
                 action: .removePath,
+                otherFiles: entry.otherFiles,
                 isSelected: false
             ))
         }
@@ -3856,7 +3857,7 @@ final class CleanService: @unchecked Sendable {
         brewPrefix: String,
         isICloud: Bool,
         seen: inout Set<String>,
-        into output: inout [(path: String, isICloud: Bool)]
+        into output: inout [(path: String, isICloud: Bool, otherFiles: Int)]
     ) {
         var dirSt = stat()
         guard lstat(dir, &dirSt) == 0,
@@ -3881,13 +3882,13 @@ final class CleanService: @unchecked Sendable {
             if directExts.contains(ext) {
                 let isValidInstallerType = mode == S_IFREG || (mode == S_IFDIR && (ext == "pkg" || ext == "mpkg"))
                 if isValidInstallerType && seen.insert(norm).inserted {
-                    output.append((norm, isICloud))
+                    output.append((norm, isICloud, 0))
                 }
                 continue
             }
             if mode == S_IFREG && ext == "zip" {
-                if isInstallerZip(atPath: norm), seen.insert(norm).inserted {
-                    output.append((norm, isICloud))
+                if let otherFiles = otherFilesInInstallerZip(atPath: norm), seen.insert(norm).inserted {
+                    output.append((norm, isICloud, otherFiles))
                 }
                 continue
             }
@@ -3911,20 +3912,21 @@ final class CleanService: @unchecked Sendable {
     }
 
     /// Pure Swift ZIP Central Directory reader (supports ZIP32 and ZIP64, zero subprocesses).
-    /// Reads the last <= 65,557 bytes for EOCD `0x06054b50` and checks up to 50 `0x02014b50` entries
-    /// matching `\.(app|pkg|dmg|xip)(/|$)` case-insensitively while skipping `__MACOSX/` stubs.
-    private static func isInstallerZip(atPath path: String) -> Bool {
+    /// Reads the last <= 65,557 bytes for EOCD `0x06054b50`. An archive with a program among its first 50 `0x02014b50`
+    /// entries is an installer. The whole list then shows how many files do not belong to the program: a backup of
+    /// somebody's folder may have a program in it too. Nil means that this is not an installer.
+    private static func otherFilesInInstallerZip(atPath path: String) -> Int? {
         // Pre-check with lstat before open() so dataless iCloud stubs never hydrate.
         var lst = stat()
         guard lstat(path, &lst) == 0,
               (lst.st_mode & S_IFMT) == S_IFREG,
               (lst.st_flags & sfDataless) == 0,
               lst.st_size >= 22 else {
-            return false
+            return nil
         }
 
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
 
         var st = stat()
@@ -3932,7 +3934,7 @@ final class CleanService: @unchecked Sendable {
               (st.st_mode & S_IFMT) == S_IFREG,
               (st.st_flags & sfDataless) == 0,
               st.st_size >= 22 else {
-            return false
+            return nil
         }
 
         let fileSize = UInt64(st.st_size)
@@ -3942,7 +3944,7 @@ final class CleanService: @unchecked Sendable {
         let tailRead = tail.withUnsafeMutableBytes { buf in
             pread(fd, buf.baseAddress, tailLen, tailOffset)
         }
-        guard tailRead >= 22 else { return false }
+        guard tailRead >= 22 else { return nil }
 
         // Locate EOCD record `0x06054b50` (little-endian: 50 4B 05 06).
         var eocdIndex: Int? = nil
@@ -3958,9 +3960,9 @@ final class CleanService: @unchecked Sendable {
             if i == 0 { break }
             i -= 1
         }
-        guard let eocd = eocdIndex else { return false }
+        guard let eocd = eocdIndex else { return nil }
 
-        var totalEntries = UInt64(readUInt16LE(tail, at: eocd + 10))
+        let totalEntries = UInt64(readUInt16LE(tail, at: eocd + 10))
         var cdSize = UInt64(readUInt32LE(tail, at: eocd + 12))
         var cdOffset = UInt64(readUInt32LE(tail, at: eocd + 16))
 
@@ -3975,7 +3977,6 @@ final class CleanService: @unchecked Sendable {
                         pread(fd, buf.baseAddress, 56, off_t(z64Offset))
                     }
                     if zRead == 56 && z64[0] == 0x50 && z64[1] == 0x4B && z64[2] == 0x06 && z64[3] == 0x06 {
-                        totalEntries = readUInt64LE(z64, at: 32)
                         cdSize = readUInt64LE(z64, at: 40)
                         cdOffset = readUInt64LE(z64, at: 48)
                     }
@@ -3983,51 +3984,61 @@ final class CleanService: @unchecked Sendable {
             }
         }
 
-        guard cdSize >= 46, cdOffset < fileSize else { return false }
-        let availableCD = fileSize - cdOffset
-        let readLen = Int(min(min(cdSize, availableCD), 256 * 1024))
-        guard readLen >= 46 else { return false }
+        // An archive with a longer list is not a download of one program, and one with a damaged list stays out as well.
+        guard cdSize >= 46, cdSize <= 64 * 1024 * 1024, cdOffset < fileSize, fileSize - cdOffset >= cdSize else { return nil }
+        let length = Int(cdSize)
+        var cdBuf = [UInt8](repeating: 0, count: min(length, 256 * 1024))
+        guard pread(fd, &cdBuf, cdBuf.count, off_t(cdOffset)) == cdBuf.count else { return nil }
 
-        var cdBuf = [UInt8](repeating: 0, count: readLen)
-        let cdRead = cdBuf.withUnsafeMutableBytes { buf in
-            pread(fd, buf.baseAddress, readLen, off_t(cdOffset))
-        }
-        guard cdRead >= 46 else { return false }
-
-        let maxEntries = Int(min(totalEntries == 0 ? 50 : totalEntries, 50))
         var cursor = 0
-        for _ in 0..<maxEntries {
-            guard cursor + 46 <= cdRead else { break }
-            guard cdBuf[cursor] == 0x50 && cdBuf[cursor + 1] == 0x4B && cdBuf[cursor + 2] == 0x01 && cdBuf[cursor + 3] == 0x02 else {
-                break
+        var entries = 0
+        var hasProgram = false
+        var otherFiles = 0
+        while cursor < length {
+            if entries == 50 {
+                guard hasProgram else { return nil }
+                if cdBuf.count < length {
+                    cdBuf = [UInt8](repeating: 0, count: length)
+                    guard pread(fd, &cdBuf, length, off_t(cdOffset)) == length else { return nil }
+                }
+            }
+            guard cursor + 46 <= cdBuf.count,
+                  cdBuf[cursor] == 0x50 && cdBuf[cursor + 1] == 0x4B && cdBuf[cursor + 2] == 0x01 && cdBuf[cursor + 3] == 0x02 else {
+                return nil
             }
             let nameLen = Int(readUInt16LE(cdBuf, at: cursor + 28))
             let extraLen = Int(readUInt16LE(cdBuf, at: cursor + 30))
             let commentLen = Int(readUInt16LE(cdBuf, at: cursor + 32))
             let nameStart = cursor + 46
-            guard nameStart <= cdRead, nameLen <= cdRead - nameStart else { break }
+            guard nameStart + nameLen <= cdBuf.count else { return nil }
 
-            let nameSlice = cdBuf[nameStart..<(nameStart + nameLen)]
-            let entryName = String(decoding: nameSlice, as: UTF8.self).lowercased()
-            if !entryName.hasPrefix("__macosx/") && matchesInstallerArchiveEntry(entryName) {
-                return true
+            switch installerEntryKind(String(decoding: cdBuf[nameStart..<(nameStart + nameLen)], as: UTF8.self).lowercased()) {
+            case .program: hasProgram = true
+            case .otherFile: otherFiles += 1
+            case .ignored: break
             }
-
-            let step = 46 + nameLen + extraLen + commentLen
-            guard step <= cdRead - cursor else { break }
-            cursor += step
+            cursor = nameStart + nameLen + extraLen + commentLen
+            entries += 1
         }
-        return false
+        return hasProgram && cursor == length ? otherFiles : nil
     }
 
-    private static func matchesInstallerArchiveEntry(_ lowerEntry: String) -> Bool {
-        let suffixes = [".app", ".pkg", ".dmg", ".xip"]
-        for suffix in suffixes {
-            if lowerEntry.hasSuffix(suffix) || lowerEntry.contains(suffix + "/") {
-                return true
-            }
+    private enum InstallerEntryKind { case program, otherFile, ignored }
+
+    private static func installerEntryKind(_ lowerEntry: String) -> InstallerEntryKind {
+        // Only a real bundle is a program, phones name folders "ru.example.app" too.
+        if lowerEntry.contains(".app/contents/") || lowerEntry.contains(".pkg/contents/")
+            || [".pkg", ".dmg", ".xip"].contains(where: lowerEntry.hasSuffix) {
+            return lowerEntry.hasPrefix("__macosx/") ? .ignored : .program
         }
-        return false
+        let name = lowerEntry.split(separator: "/").last ?? ""
+        if lowerEntry.hasSuffix("/") || lowerEntry.hasPrefix("__macosx/") || name.hasPrefix("._") || name == ".ds_store" || name == "icon\r" {
+            return .ignored
+        }
+        // Notes that developers put next to a program.
+        let words = String(name.filter(\.isLetter))
+        let isNote = ["readme", "license", "licence", "changelog", "releasenotes", "copying", "eula"].contains(where: words.hasPrefix)
+        return isNote ? .ignored : .otherFile
     }
 
     @inline(__always)

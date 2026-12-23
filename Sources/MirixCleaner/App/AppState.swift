@@ -712,19 +712,24 @@ final class AppState {
         cleanPhase = .found
     }
 
-    func toggleCleanCategory(_ categoryID: String) {
-        guard let idx = cleanCategories.firstIndex(where: { $0.id == categoryID }) else { return }
-        let nextState = !cleanCategories[idx].allSelected
-        cleanCategories[idx].isSelectedWhenEmpty = nextState
-        for i in cleanCategories[idx].items.indices {
-            cleanCategories[idx].items[i].isSelected = nextState
-        }
+    /// Returns archives that stay unchecked until the person agrees to them.
+    func toggleCleanCategory(_ categoryID: String) -> [CleanItem] {
+        guard let idx = cleanCategories.firstIndex(where: { $0.id == categoryID }) else { return [] }
+        return cleanCategories[idx].toggleAll()
     }
 
-    func toggleCleanItem(categoryID: String, itemID: UUID) {
-        guard let cIdx = cleanCategories.firstIndex(where: { $0.id == categoryID }),
-              let iIdx = cleanCategories[cIdx].items.firstIndex(where: { $0.id == itemID }) else { return }
-        cleanCategories[cIdx].items[iIdx].isSelected.toggle()
+    func toggleCleanItem(categoryID: String, itemID: UUID) -> [CleanItem] {
+        guard let idx = cleanCategories.firstIndex(where: { $0.id == categoryID }) else { return [] }
+        return cleanCategories[idx].toggle(itemID)
+    }
+
+    func selectCleanItems(_ items: [CleanItem]) {
+        let ids = Set(items.map(\.id))
+        for idx in cleanCategories.indices {
+            for i in cleanCategories[idx].items.indices where ids.contains(cleanCategories[idx].items[i].id) {
+                cleanCategories[idx].items[i].isSelected = true
+            }
+        }
     }
 
     func toggleCleanCategoryExpanded(_ categoryID: String) {

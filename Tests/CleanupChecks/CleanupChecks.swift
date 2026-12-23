@@ -22,6 +22,8 @@ enum CleanupChecks {
         await downloadsAreLeftAlone()
         await updatePackages()
         questionBeforeDeleting()
+        await archivesWithOtherFiles()
+        questionBeforeSelecting()
         await browserCaches()
         await openBrowsers()
         await openFirefox()
