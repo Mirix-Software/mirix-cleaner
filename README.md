@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/Mirix-Software/mirix-cleaner/releases/latest"><strong>Releases</strong></a> ·
+  <a href="https://mirix.tv/en/cleaner/">Website</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
