@@ -87,5 +87,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_BUNDLE"
+# macOS gives Full Disk Access and other permissions to the signature of an app, so all releases have the same one.
+# The release workflow passes the certificate, any other build has none.
+SIGN_OPTIONS=(--sign "${SIGN_IDENTITY:--}")
+if [[ -n "${SIGN_KEYCHAIN:-}" ]]; then SIGN_OPTIONS+=(--keychain "$SIGN_KEYCHAIN" --timestamp=none); fi
+codesign --force --deep "${SIGN_OPTIONS[@]}" "$APP_BUNDLE"
 echo "==> Done: $APP_BUNDLE"

@@ -17,12 +17,32 @@ permissions:
 jobs:
   release-macos:
     name: Build & Publish macOS Release (arm64)
-    # MAC_RUNNER is set while the owner's Mac takes the builds
-    runs-on: ${{ vars.MAC_RUNNER || 'macos-latest' }}
+    # Always a clean machine of GitHub: the signing certificate does not leave it
+    runs-on: macos-latest
     timeout-minutes: 20
+    environment: release
+    env:
+      # SHA-1 of the certificate. macOS keeps the permissions of the app while it stays the same
+      SIGN_IDENTITY: B976E4007784F8539983C140099BB3D71002EB58
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Import the signing certificate
+        env:
+          CERTIFICATE: ${{ secrets.SIGNING_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          base64 -d <<< "$CERTIFICATE" > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KEYCHAIN" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          echo "SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
       - name: Resolve release version
         id: meta
@@ -56,6 +76,8 @@ jobs:
           test -x "$APP/Contents/MacOS/MirixCleaner"
           test -x "$APP/Contents/MacOS/mirix-smc"
           codesign --verify --deep --strict "$APP"
+          # After an update to another signature everybody would have to give the permissions again
+          codesign --verify -R="identifier \"com.mirix.cleaner\" and certificate leaf = H\"$SIGN_IDENTITY\"" "$APP"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -75,7 +97,7 @@ jobs:
             ### Installation
             1. Download `Mirix-Cleaner-${{ steps.meta.outputs.version }}-arm64.dmg` (or `.zip`) below.
             2. Drag **Mirix Cleaner.app** into `/Applications`.
-            3. Because this release is ad-hoc signed (no paid Apple Developer notarization), remove the quarantine flag once if macOS blocks first launch:
+            3. This release is signed with the project's own certificate, without paid Apple notarization. If macOS blocks the first launch, remove the quarantine flag once:
                ```bash
                xattr -cr "/Applications/Mirix Cleaner.app"
                ```
