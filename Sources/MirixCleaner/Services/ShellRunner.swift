@@ -326,6 +326,12 @@ enum ShellRunner {
         }
     }
 
+    /// Removes what macOS remembers about the disk access of this app.
+    static func forgetFullDiskAccess() async {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return }
+        _ = await run(executable: "/usr/bin/tccutil", arguments: ["reset", "SystemPolicyAllFiles", bundleID], timeoutSeconds: 10)
+    }
+
     static func hasFullDiskAccess() -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let probePaths = [

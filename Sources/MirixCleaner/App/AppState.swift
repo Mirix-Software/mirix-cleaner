@@ -47,6 +47,7 @@ final class AppState {
     private static let showAICleanupMoonKey = "mirix.showAICleanupMoon"
     static let hideDockIconKey = "mirix.hideDockIcon"
     private static let newYearLookKey = "mirix.newYearLook"
+    private static let oldAccessForgottenKey = "mirix.oldAccessForgotten"
     private static let aiAgeFilterDaysKey = "mirix.aiAgeFilterDays"
     private static let projectBuildsAgeDaysKey = "mirix.projectBuildsAgeDays"
     private static let backgroundUpdateInitialDelaySeconds: UInt64 = 3
@@ -356,6 +357,8 @@ final class AppState {
         started = true
         isShutDown = false
 
+        forgetAccessOfOldSignature()
+
         // Refresh disk capacity immediately
         let cap = analyzeService.diskCapacity()
         analyzeDiskUsed = cap.used
@@ -400,6 +403,15 @@ final class AppState {
                 self.handleExternalNavigation(target)
             }
         }
+    }
+
+    /// Before 1.4.2 every version had a signature of its own. After an update the switch of Full Disk Access stayed on
+    /// in System Settings without any effect, and a new one could not be given until the old record was removed.
+    private func forgetAccessOfOldSignature() {
+        guard !UserDefaults.standard.bool(forKey: Self.oldAccessForgottenKey) else { return }
+        UserDefaults.standard.set(true, forKey: Self.oldAccessForgottenKey)
+        guard !hasFullDiskAccess else { return }
+        Task { await ShellRunner.forgetFullDiskAccess() }
     }
 
     private func handleExternalNavigation(_ target: String) {
