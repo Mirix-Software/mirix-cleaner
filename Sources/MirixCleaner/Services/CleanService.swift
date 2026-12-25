@@ -788,35 +788,92 @@ final class CleanService: @unchecked Sendable {
         moveToTrash: Bool,
         onProgress: @escaping @Sendable (String, Double) -> Void
     ) async -> (freedBytes: Int64, removedCount: Int) {
+        let entries = items.map { AICleanupEntry(name: $0.name, path: $0.path, sizeBytes: $0.sizeBytes, isSelected: true) }
+        return await cleanAIEntries(entries, moveToTrash: moveToTrash, onProgress: onProgress)
+    }
+
+    func cleanAIEntries(
+        _ entries: [AICleanupEntry],
+        moveToTrash: Bool,
+        now: Date = Date(),
+        onProgress: @escaping @Sendable (String, Double) -> Void
+    ) async -> (freedBytes: Int64, removedCount: Int) {
         let homePath = self.home
         let snapshot = await RunningAppSnapshot.capture()
+        let foldersInUse = await Self.foldersInUse(home: homePath)
         let guardEngine = SafeDeleteGuard(home: homePath)
 
         return await Task.detached(priority: .userInitiated) {
             var freed: Int64 = 0
             var removed = 0
-            let total = max(items.count, 1)
+            let total = max(entries.count, 1)
 
-            for (idx, item) in items.enumerated() {
-                onProgress(item.name, Double(idx) / Double(total))
-                let norm = Self.normalizePath(item.path)
-                guard Self.lstatExists(norm) else { continue }
-                let isTrashItem = Self.isInsideTrash(norm, home: homePath)
+            for (idx, entry) in entries.enumerated() {
+                onProgress(entry.name, Double(idx) / Double(total))
+                var entryRemovedAny = false
+                let paths = entry.allPaths
+                let useBatchedTrash = moveToTrash && paths.count > 10
+                let fm = FileManager.default
+                let batchDir = useBatchedTrash
+                    ? fm.temporaryDirectory.appendingPathComponent("mirix-ai-\(UUID().uuidString)", isDirectory: true)
+                    : nil
+                let createdBatch = batchDir.map { (try? fm.createDirectory(at: $0, withIntermediateDirectories: true)) != nil } ?? false
+                var movedIntoBatch = 0
 
-                guard guardEngine.allowsPath(
-                    norm,
-                    snapshot: snapshot,
-                    allowExplicitAICleanupSubpaths: true,
-                    allowLocalICloudInstaller: false,
-                    checkRunningOwner: true,
-                    checkLiveFiles: !isTrashItem
-                ) else {
-                    continue
+                for (pIdx, rawPath) in paths.enumerated() {
+                    let norm = Self.normalizePath(rawPath)
+                    guard Self.lstatExists(norm) else { continue }
+                    let isTrashItem = Self.isInsideTrash(norm, home: homePath)
+
+                    let brainConvDir = SafeDeleteGuard.antigravityBrainConversationDir(for: norm, home: homePath)
+                    if let brainConvDir {
+                        guard !foldersInUse.contains(brainConvDir),
+                              Self.isDirectoryStale(atPath: brainConvDir, olderThanSeconds: Self.daySeconds, now: now) else {
+                            continue
+                        }
+                    }
+
+                    guard guardEngine.allowsPath(
+                        norm,
+                        snapshot: snapshot,
+                        allowExplicitAICleanupSubpaths: true,
+                        allowLocalICloudInstaller: false,
+                        checkRunningOwner: brainConvDir == nil,
+                        checkLiveFiles: !isTrashItem
+                    ) else {
+                        continue
+                    }
+
+                    let actualSize = paths.count == 1
+                        ? entry.sizeBytes
+                        : FastDiskScanner.directorySizeSingleThread(atPath: norm)
+
+                    if createdBatch, let batchDir, !isTrashItem {
+                        let leaf = (norm as NSString).lastPathComponent
+                        let prefix = brainConvDir.map { String(($0 as NSString).lastPathComponent.prefix(8)) } ?? "\(pIdx)"
+                        let dest = batchDir.appendingPathComponent("\(prefix)-\(pIdx)-\(leaf)").path
+                        if rename(norm, dest) == 0 {
+                            freed += actualSize
+                            entryRemovedAny = true
+                            movedIntoBatch += 1
+                            continue
+                        }
+                    }
+
+                    _ = ShellRunner.removeItem(atPath: norm, moveToTrash: moveToTrash && !isTrashItem)
+                    if !Self.lstatExists(norm) {
+                        freed += actualSize
+                        entryRemovedAny = true
+                    }
                 }
-
-                _ = ShellRunner.removeItem(atPath: norm, moveToTrash: moveToTrash && !isTrashItem)
-                if !Self.lstatExists(norm) {
-                    freed += item.sizeBytes
+                if createdBatch, let batchDir {
+                    if movedIntoBatch > 0 {
+                        _ = ShellRunner.removeItem(atPath: batchDir.path, moveToTrash: true)
+                    } else {
+                        try? fm.removeItem(at: batchDir)
+                    }
+                }
+                if entryRemovedAny {
                     removed += 1
                 }
             }
@@ -824,11 +881,12 @@ final class CleanService: @unchecked Sendable {
         }.value
     }
 
-    func scanAICleanup(olderThanDays: Int) async -> (toolCount: Int, groups: [AICleanupGroup]) {
+    func scanAICleanup(olderThanDays: Int, now: Date = Date()) async -> (toolCount: Int, groups: [AICleanupGroup]) {
         let effectiveDays = max(1, olderThanDays)
         let unusedThresholdDays = max(effectiveDays, 30)
         let homePath = self.home
         let snapshot = await RunningAppSnapshot.capture()
+        let foldersInUse = await Self.foldersInUse(home: homePath)
         let guardEngine = SafeDeleteGuard(home: homePath)
 
         return await Task.detached(priority: .userInitiated) {
@@ -842,8 +900,6 @@ final class CleanService: @unchecked Sendable {
             var oldSessionEntries: [AICleanupEntry] = []
             var worktreeEntries: [AICleanupEntry] = []
             var unusedToolGroups: [AICleanupGroup] = []
-
-            let now = Date()
 
             var aiCacheTargets: [(tool: String, label: String, path: String, isSelected: Bool)] = []
             func appendElectronCaches(tool: String, appDirName: String, includeCachedData: Bool = true, includeDawn: Bool = true, includeSentry: Bool = false) {
@@ -1014,6 +1070,21 @@ final class CleanService: @unchecked Sendable {
                 }
             }
 
+            // Antigravity raw command logs (.system_generated/{steps,tasks}) and .tempmediaStorage
+            // in idle conversations (24h+), keeping chats, transcripts, and markdown artifacts intact.
+            let antigravityBrainEntries = Self.scanAntigravityBrainCaches(
+                home: homePath,
+                guardEngine: guardEngine,
+                snapshot: snapshot,
+                foldersInUse: foldersInUse,
+                now: now
+            )
+            if !antigravityBrainEntries.isEmpty {
+                detectedTools.insert("Antigravity")
+                cacheToolNames.insert("Antigravity")
+                cacheEntries.append(contentsOf: antigravityBrainEntries)
+            }
+
             let aiToolRoots: [(name: String, path: String, protectedRoot: Bool)] = [
                 ("Claude Code", "\(homePath)/.claude", true),
                 ("Codex", "\(homePath)/.codex", true),
@@ -1070,6 +1141,7 @@ final class CleanService: @unchecked Sendable {
 
             // Old AI sessions (unchecked by default, filtered by effectiveDays using real file timestamps).
             var titles = AISessionTitles()
+            var seenClaudeSessionDirs = Set<String>()
             for store in AISessionStore.all {
                 let sessions = store.sessions(in: homePath)
                 if !sessions.isEmpty { detectedTools.insert(store.tool) }
@@ -1082,16 +1154,83 @@ final class CleanService: @unchecked Sendable {
                         allowLocalICloudInstaller: false,
                         checkRunningOwner: true
                     ) else { continue }
-                    guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3), days >= effectiveDays else { continue }
-                    let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
+                    guard var days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3), days >= effectiveDays else { continue }
+                    var size = FastDiskScanner.directorySizeSingleThread(atPath: full)
+                    var extraPaths: [String] = []
+
+                    // Claude Code keeps subagents and tool-results in a sibling <session-uuid>/ directory.
+                    if store.tool == "Claude Code", full.hasSuffix(".jsonl") {
+                        let siblingDir = Self.normalizePath((full as NSString).deletingPathExtension)
+                        let siblingName = (siblingDir as NSString).lastPathComponent
+                        if UUID(uuidString: siblingName) != nil,
+                           Self.isDirectoryNoFollow(siblingDir) {
+                            seenClaudeSessionDirs.insert(siblingDir.lowercased())
+                            guard guardEngine.allowsPath(
+                                siblingDir,
+                                snapshot: snapshot,
+                                allowExplicitAICleanupSubpaths: true,
+                                allowLocalICloudInstaller: false,
+                                checkRunningOwner: true
+                            ) else { continue }
+                            guard let siblingDays = Self.latestModificationAgeDays(of: siblingDir, now: now, maxDepth: 4, failSafeOnMaxDepth: true) else {
+                                continue
+                            }
+                            days = min(days, siblingDays)
+                            guard days >= effectiveDays else { continue }
+                            size += FastDiskScanner.directorySizeSingleThread(atPath: siblingDir)
+                            extraPaths.append(siblingDir)
+                        }
+                    }
+
                     guard size > store.smallest else { continue }
                     oldSessionEntries.append(AICleanupEntry(
                         name: "\(store.label) · \(titles.title(of: full) ?? (full as NSString).lastPathComponent)",
                         path: full,
+                        extraPaths: extraPaths,
                         sizeBytes: size,
                         ageDays: days,
                         isSelected: false
                     ))
+                }
+            }
+
+            // Orphaned Claude session UUID directories left behind after their .jsonl was already deleted.
+            let claudeProjectsRoot = "\(homePath)/.claude/projects"
+            if Self.isDirectoryNoFollow(claudeProjectsRoot),
+               let projects = try? fm.contentsOfDirectory(atPath: claudeProjectsRoot) {
+                for project in projects where !project.hasPrefix(".") && project != "memory" {
+                    let projectPath = "\(claudeProjectsRoot)/\(project)"
+                    guard Self.isDirectoryNoFollow(projectPath),
+                          let entries = try? fm.contentsOfDirectory(atPath: projectPath) else { continue }
+                    for entry in entries where !entry.hasPrefix(".") && entry != "memory" {
+                        guard UUID(uuidString: entry) != nil else { continue }
+                        let dirPath = Self.normalizePath("\(projectPath)/\(entry)")
+                        guard !seenClaudeSessionDirs.contains(dirPath.lowercased()),
+                              Self.isDirectoryNoFollow(dirPath),
+                              !Self.lstatExists("\(dirPath).jsonl") else { continue }
+                        let hasSessionContent = Self.isDirectoryNoFollow("\(dirPath)/subagents")
+                            || Self.isDirectoryNoFollow("\(dirPath)/tool-results")
+                        guard hasSessionContent else { continue }
+                        guard guardEngine.allowsPath(
+                            dirPath,
+                            snapshot: snapshot,
+                            allowExplicitAICleanupSubpaths: true,
+                            allowLocalICloudInstaller: false,
+                            checkRunningOwner: true
+                        ) else { continue }
+                        guard let days = Self.latestModificationAgeDays(of: dirPath, now: now, maxDepth: 4, failSafeOnMaxDepth: true),
+                              days >= effectiveDays else { continue }
+                        let size = FastDiskScanner.directorySizeSingleThread(atPath: dirPath)
+                        guard size > 10_000 else { continue }
+                        detectedTools.insert("Claude Code")
+                        oldSessionEntries.append(AICleanupEntry(
+                            name: "Claude · orphan session (\(entry.prefix(8)))",
+                            path: dirPath,
+                            sizeBytes: size,
+                            ageDays: days,
+                            isSelected: false
+                        ))
+                    }
                 }
             }
 
@@ -1644,6 +1783,41 @@ final class CleanService: @unchecked Sendable {
             return (patterns, loadFailed)
         }
 
+        /// Matches only regenerable raw command logs and temp media inside an Antigravity brain UUID folder:
+        /// `<brainRoot>/<uuid>/.system_generated/{steps,tasks}` or `<brainRoot>/<uuid>/.tempmediaStorage`.
+        /// Never matches conversations, markdown artifacts, transcripts, or scratch.
+        static func antigravityBrainConversationDir(for rawPath: String, home: String) -> String? {
+            let norm = CleanService.normalizePath(rawPath)
+            let normHome = CleanService.normalizePath(home)
+            let lowerPath = norm.lowercased()
+            let lowerHome = normHome.lowercased()
+            let allowedSuffixes = [
+                "/.system_generated/steps",
+                "/.system_generated/tasks",
+                "/.tempmediastorage"
+            ]
+            guard let matchedSuffix = allowedSuffixes.first(where: { lowerPath.hasSuffix($0) }) else {
+                return nil
+            }
+            let convLower = String(lowerPath.dropLast(matchedSuffix.count))
+            let convOriginal = String(norm.dropLast(matchedSuffix.count))
+            let uuidPart = (convLower as NSString).lastPathComponent
+            guard UUID(uuidString: uuidPart) != nil else { return nil }
+            let brainLower = (convLower as NSString).deletingLastPathComponent
+
+            if brainLower == "\(lowerHome)/.gemini/antigravity/brain" {
+                return convOriginal
+            }
+            let t3Prefix = "\(lowerHome)/.t3/userdata/providers/antigravity/"
+            if brainLower.hasPrefix(t3Prefix) && brainLower.hasSuffix("/antigravity-acp/brain") {
+                let profile = String(brainLower.dropFirst(t3Prefix.count).dropLast("/antigravity-acp/brain".count))
+                if !profile.isEmpty && !profile.contains("/") && !profile.hasPrefix(".") {
+                    return convOriginal
+                }
+            }
+            return nil
+        }
+
         func isUserWhitelisted(_ rawPath: String) -> Bool {
             guard !userWhitelistPatterns.isEmpty else { return false }
             return Self.matchesAnyPattern(lowerPath: CleanService.normalizePath(rawPath).lowercased(), lowerPatterns: userWhitelistPatterns)
@@ -1772,10 +1946,14 @@ final class CleanService: @unchecked Sendable {
                 for root in aiAgentUserDataRoots where root.hasPrefix(lowerPath + "/") {
                     return false
                 }
-                // Unconditionally block non-rebuildable AI state/history/auth roots.
-                for root in unconditionallyBlockedAIRoots {
-                    if lowerPath == root || lowerPath.hasPrefix(root + "/") || root.hasPrefix(lowerPath + "/") {
-                        return false
+                // Unconditionally block non-rebuildable AI state/history/auth roots,
+                // except explicitly scoped Antigravity raw command logs & temp media inside brain/<uuid>/.
+                let isAllowedAntigravityBrainCache = Self.antigravityBrainConversationDir(for: path, home: home) != nil
+                if !isAllowedAntigravityBrainCache {
+                    for root in unconditionallyBlockedAIRoots {
+                        if lowerPath == root || lowerPath.hasPrefix(root + "/") || root.hasPrefix(lowerPath + "/") {
+                            return false
+                        }
                     }
                 }
                 // Unconditionally block ~/.codex/state_*.sqlite* and ~/.t3/userdata/statev2.sqlite* and conversation_summaries.db*.
@@ -1790,7 +1968,7 @@ final class CleanService: @unchecked Sendable {
                 }
 
                 // Inside aiAgentUserDataRoots, permit only strict safe cache subpaths, scoped session/worktree descendants,
-                // or regular *.jsonl transcripts directly inside ~/.claude/projects/<project>/ (never memory/ or settings).
+                // Antigravity raw command logs/temp media, or Claude transcripts & their sibling UUID session dirs (never memory/).
                 let touchesProtectedAIRoot = aiAgentUserDataRoots.contains {
                     lowerPath == $0 || lowerPath.hasPrefix($0 + "/")
                 }
@@ -1803,19 +1981,24 @@ final class CleanService: @unchecked Sendable {
                     }
                     let claudeProjectsPrefix = "\(lowerHome)/.claude/projects/"
                     let isAllowedClaudeTranscript: Bool = {
-                        guard mode == S_IFREG,
-                              lowerPath.hasPrefix(claudeProjectsPrefix),
-                              lowerName.hasSuffix(".jsonl") else {
-                            return false
-                        }
+                        guard lowerPath.hasPrefix(claudeProjectsPrefix) else { return false }
                         let tail = String(lowerPath.dropFirst(claudeProjectsPrefix.count))
                         let tailParts = tail.split(separator: "/")
-                        return tailParts.count == 2 && tailParts[0] != "memory"
+                        guard tailParts.count == 2, tailParts[0] != "memory", tailParts[1] != "memory" else {
+                            return false
+                        }
+                        if mode == S_IFREG && lowerName.hasSuffix(".jsonl") {
+                            return true
+                        }
+                        if mode == S_IFDIR && UUID(uuidString: lowerName) != nil {
+                            return true
+                        }
+                        return false
                     }()
                     let isAllowedGeminiPath = ["chats/session-*", "logs"].contains {
                         fnmatch("\(lowerHome)/.gemini/tmp/*/\($0)", lowerPath, FNM_PATHNAME) == 0
                     }
-                    if !isAllowedCache && !isAllowedSessionOrWorktree && !isAllowedClaudeTranscript && !isAllowedGeminiPath {
+                    if !isAllowedCache && !isAllowedSessionOrWorktree && !isAllowedClaudeTranscript && !isAllowedGeminiPath && !isAllowedAntigravityBrainCache {
                         return false
                     }
                 }
@@ -3119,6 +3302,111 @@ final class CleanService: @unchecked Sendable {
             }
         }
         return (freedBytes, removedCount)
+    }
+
+    private static func scanAntigravityBrainCaches(
+        home: String,
+        guardEngine: SafeDeleteGuard,
+        snapshot: RunningAppSnapshot,
+        foldersInUse: FoldersInUse,
+        now: Date
+    ) -> [AICleanupEntry] {
+        let fm = FileManager.default
+        var brainRoots: [String] = []
+        let standaloneBrain = "\(home)/.gemini/antigravity/brain"
+        if isDirectoryNoFollow(standaloneBrain) {
+            brainRoots.append(standaloneBrain)
+        }
+        let t3Antigravity = "\(home)/.t3/userdata/providers/antigravity"
+        if isDirectoryNoFollow(t3Antigravity),
+           let profiles = try? fm.contentsOfDirectory(atPath: t3Antigravity) {
+            for profile in profiles where !profile.hasPrefix(".") {
+                let candidate = "\(t3Antigravity)/\(profile)/antigravity-acp/brain"
+                if isDirectoryNoFollow(candidate) {
+                    brainRoots.append(candidate)
+                }
+            }
+        }
+
+        var logPaths: [String] = []
+        var logBytes: Int64 = 0
+        var logOldestDays = 0
+        var mediaPaths: [String] = []
+        var mediaBytes: Int64 = 0
+        var mediaOldestDays = 0
+
+        for brainRoot in brainRoots {
+            guard let convs = try? fm.contentsOfDirectory(atPath: brainRoot) else { continue }
+            for conv in convs where UUID(uuidString: conv) != nil {
+                let convDir = normalizePath("\(brainRoot)/\(conv)")
+                guard isDirectoryNoFollow(convDir),
+                      !foldersInUse.contains(convDir),
+                      isDirectoryStale(atPath: convDir, olderThanSeconds: daySeconds, now: now) else {
+                    continue
+                }
+                let convAge = ageInDays(of: convDir, now: now)
+                for rel in [".system_generated/steps", ".system_generated/tasks"] {
+                    let target = normalizePath("\(convDir)/\(rel)")
+                    guard isDirectoryNoFollow(target),
+                          guardEngine.allowsPath(
+                              target,
+                              snapshot: snapshot,
+                              allowExplicitAICleanupSubpaths: true,
+                              allowLocalICloudInstaller: false,
+                              checkRunningOwner: false,
+                              checkLiveFiles: true
+                          ) else {
+                        continue
+                    }
+                    let size = FastDiskScanner.directorySizeSingleThread(atPath: target)
+                    if size > 0 {
+                        logPaths.append(target)
+                        logBytes += size
+                        logOldestDays = max(logOldestDays, convAge)
+                    }
+                }
+                let mediaDir = normalizePath("\(convDir)/.tempmediaStorage")
+                if isDirectoryNoFollow(mediaDir),
+                   guardEngine.allowsPath(
+                       mediaDir,
+                       snapshot: snapshot,
+                       allowExplicitAICleanupSubpaths: true,
+                       allowLocalICloudInstaller: false,
+                       checkRunningOwner: false,
+                       checkLiveFiles: true
+                   ) {
+                    let size = FastDiskScanner.directorySizeSingleThread(atPath: mediaDir)
+                    if size > 0 {
+                        mediaPaths.append(mediaDir)
+                        mediaBytes += size
+                        mediaOldestDays = max(mediaOldestDays, convAge)
+                    }
+                }
+            }
+        }
+
+        var entries: [AICleanupEntry] = []
+        if let first = logPaths.first, logBytes > 1_000_000 {
+            entries.append(AICleanupEntry(
+                name: "Antigravity Command Output Logs",
+                path: first,
+                extraPaths: Array(logPaths.dropFirst()),
+                sizeBytes: logBytes,
+                ageDays: logOldestDays,
+                isSelected: false
+            ))
+        }
+        if let first = mediaPaths.first, mediaBytes > 1_000_000 {
+            entries.append(AICleanupEntry(
+                name: "Antigravity Temp Media",
+                path: first,
+                extraPaths: Array(mediaPaths.dropFirst()),
+                sizeBytes: mediaBytes,
+                ageDays: mediaOldestDays,
+                isSelected: false
+            ))
+        }
+        return entries
     }
 
     // MARK: - Category 4: Developer Tools & Package Caches

@@ -885,12 +885,12 @@ final class AppState {
 
     func cleanSelectedAI() async {
         guard !aiIsCleaning, !aiIsScanning else { return }
-        let targets: [(name: String, path: String, sizeBytes: Int64)] = aiGroups.flatMap { group in
-            group.entries.filter(\.isSelected).map { ($0.name, $0.path, $0.sizeBytes) }
+        let selectedEntries: [AICleanupEntry] = aiGroups.flatMap { group in
+            group.entries.filter(\.isSelected)
         }
-        guard !targets.isEmpty else { return }
+        guard !selectedEntries.isEmpty else { return }
         aiIsCleaning = true
-        let res = await cleanService.cleanPaths(targets, moveToTrash: moveCachesToTrash) { _, _ in }
+        let res = await cleanService.cleanAIEntries(selectedEntries, moveToTrash: moveCachesToTrash) { _, _ in }
         recordCleaned(bytes: res.freedBytes)
         aiIsCleaning = false
         aiCompletionBanner = "Cleaned \(ByteFormatter.format(res.freedBytes)) across \(res.removedCount) items"

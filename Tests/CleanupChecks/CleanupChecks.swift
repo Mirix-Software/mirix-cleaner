@@ -33,6 +33,8 @@ enum CleanupChecks {
         await systemCoreSimulatorCache()
         await containerTempFiles()
         await claudeTmpSubfolders()
+        await claudeSessionCompanionDirs()
+        await antigravityBrainCaches()
         await geminiFolder()
     }
 
@@ -372,6 +374,125 @@ enum CleanupChecks {
               names == ["Claude Session Temp · old-session", "Claude Temp · old-project"]
               && tmpItems.allSatisfy { !$0.isSelected },
               "\(names)")
+    }
+
+    private static func claudeSessionCompanionDirs() async {
+        let mac = FixtureMac(home: home)
+        let oldID = "11111111-2222-4333-8444-555555555555"
+        let activeSubID = "22222222-3333-4444-8555-666666666666"
+        let orphanID = "33333333-4444-4555-8666-777777777777"
+        let proj = "~/.claude/projects/-shop"
+
+        // Old session with large companion subagents/tool-results directory.
+        mac.file("\(proj)/\(oldID).jsonl", text: #"{"type":"custom-title","customTitle":"Old talk"}"# + "\n" + String(repeating: "a", count: 20_000), daysAgo: 45)
+        mac.file("\(proj)/\(oldID)/subagents/agent-1.jsonl", Data(count: 300_000), daysAgo: 45)
+        mac.change("\(proj)/\(oldID)/subagents", daysAgo: 45)
+        mac.change("\(proj)/\(oldID)", daysAgo: 45)
+
+        // Old .jsonl whose subagent was touched recently must NOT be offered.
+        mac.file("\(proj)/\(activeSubID).jsonl", text: #"{"type":"custom-title","customTitle":"Active subagent"}"# + "\n" + String(repeating: "b", count: 20_000), daysAgo: 45)
+        mac.file("\(proj)/\(activeSubID)/subagents/agent-2.jsonl", Data(count: 300_000), daysAgo: 2)
+        mac.change("\(proj)/\(activeSubID)/subagents", daysAgo: 2)
+        mac.change("\(proj)/\(activeSubID)", daysAgo: 2)
+
+        // Orphaned UUID folder whose .jsonl is already gone.
+        mac.file("\(proj)/\(orphanID)/tool-results/out.txt", Data(count: 250_000), daysAgo: 45)
+        mac.change("\(proj)/\(orphanID)/tool-results", daysAgo: 45)
+        mac.change("\(proj)/\(orphanID)", daysAgo: 45)
+
+        // Memory folder must never be touched.
+        mac.file("\(proj)/memory/MEMORY.md", Data(count: 50_000), daysAgo: 400)
+
+        let groups = await CleanService().scanAICleanup(olderThanDays: 30, now: mac.now).groups
+        let entries = groups.first { $0.id == "ai_old_sessions" }?.entries.filter { $0.path.hasPrefix(home) } ?? []
+        let byName = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })
+        let oldEntry = byName["Claude · Old talk"]
+        let orphanEntry = byName["Claude · orphan session (\(orphanID.prefix(8)))"]
+        check("agents: Claude session includes companion dir size and skips active subagent",
+              oldEntry != nil && (oldEntry?.sizeBytes ?? 0) >= 310_000
+              && oldEntry?.extraPaths == [mac.path("\(proj)/\(oldID)")]
+              && byName["Claude · Active subagent"] == nil
+              && orphanEntry != nil,
+              "\(entries.map { "\($0.name)=\($0.sizeBytes) extras=\($0.extraPaths.count)" })")
+
+        let res = await CleanService().cleanAIEntries(entries, moveToTrash: false, now: mac.now) { _, _ in }
+        check("agents: cleaning Claude session removes jsonl, companion dir, and orphan while keeping memory",
+              res.removedCount == 2
+              && !exists(mac.path("\(proj)/\(oldID).jsonl"))
+              && !exists(mac.path("\(proj)/\(oldID)"))
+              && !exists(mac.path("\(proj)/\(orphanID)"))
+              && exists(mac.path("\(proj)/\(activeSubID).jsonl"))
+              && exists(mac.path("\(proj)/memory/MEMORY.md")),
+              "\(res)")
+    }
+
+    private static func antigravityBrainCaches() async {
+        let mac = FixtureMac(home: home)
+        let oldConv = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        let freshConv = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+        let t3Brain = "~/.t3/userdata/providers/antigravity/profile1/antigravity-acp/brain"
+        let t3Convs = "~/.t3/userdata/providers/antigravity/profile1/antigravity-acp/conversations"
+
+        // Simulate running T3 Code: idle brain logs (24h+) must still be cleanable.
+        mac.program("~/bin/t3code", try! Data(contentsOf: URL(fileURLWithPath: "/bin/sleep")))
+        let t3Proc = try! Process.run(URL(fileURLWithPath: "\(home)/bin/t3code"), arguments: ["60"])
+        defer { t3Proc.terminate() }
+
+        // Old conversation (3 days idle)
+        mac.file("\(t3Brain)/\(oldConv)/.system_generated/steps/1/output.txt", Data(count: 700_000), daysAgo: 3)
+        mac.change("\(t3Brain)/\(oldConv)/.system_generated/steps/1", daysAgo: 3)
+        mac.change("\(t3Brain)/\(oldConv)/.system_generated/steps", daysAgo: 3)
+        mac.file("\(t3Brain)/\(oldConv)/.system_generated/tasks/task-1.log", Data(count: 700_000), daysAgo: 3)
+        mac.change("\(t3Brain)/\(oldConv)/.system_generated/tasks", daysAgo: 3)
+        mac.change("\(t3Brain)/\(oldConv)/.system_generated", daysAgo: 3)
+        mac.file("\(t3Brain)/\(oldConv)/.tempmediaStorage/clip.mp4", Data(count: 1_200_000), daysAgo: 3)
+        mac.change("\(t3Brain)/\(oldConv)/.tempmediaStorage", daysAgo: 3)
+        mac.file("\(t3Brain)/\(oldConv)/plan.md", text: "keep me", daysAgo: 3)
+        mac.change("\(t3Brain)/\(oldConv)", daysAgo: 3)
+
+        // Protected sibling files
+        mac.file("\(t3Convs)/\(oldConv).pb", Data(count: 200_000), daysAgo: 3)
+        mac.file("~/.t3/userdata/statev2.sqlite", Data(count: 200_000), daysAgo: 3)
+
+        // Fresh conversation (<24h idle) must be left alone
+        mac.file("\(t3Brain)/\(freshConv)/.system_generated/tasks/task-2.log", Data(count: 1_500_000), daysAgo: 0.2)
+        mac.change("\(t3Brain)/\(freshConv)/.system_generated/tasks", daysAgo: 0.2)
+        mac.change("\(t3Brain)/\(freshConv)/.system_generated", daysAgo: 0.2)
+        mac.change("\(t3Brain)/\(freshConv)", daysAgo: 0.2)
+
+        let groups = await CleanService().scanAICleanup(olderThanDays: 30, now: mac.now).groups
+        let cacheEntries = groups.first { $0.id == "ai_caches" }?.entries.filter { $0.name.hasPrefix("Antigravity ") } ?? []
+        let byName = Dictionary(uniqueKeysWithValues: cacheEntries.map { ($0.name, $0) })
+        check("agents: Antigravity brain logs and temp media are listed unchecked",
+              byName["Antigravity Command Output Logs"]?.isSelected == false
+              && (byName["Antigravity Command Output Logs"]?.sizeBytes ?? 0) >= 1_300_000
+              && !(byName["Antigravity Command Output Logs"]?.allPaths.contains { $0.contains(freshConv) } ?? false)
+              && byName["Antigravity Temp Media"]?.isSelected == false
+              && (byName["Antigravity Temp Media"]?.sizeBytes ?? 0) >= 1_100_000,
+              "\(cacheEntries.map { "\($0.name)=\($0.sizeBytes) paths=\($0.allPaths)" })")
+
+        // Protected paths must be rejected even if passed directly (using mac.now so age checks don't mask the guard).
+        let forbidden = [
+            AICleanupEntry(name: "conv", path: mac.path("\(t3Convs)/\(oldConv).pb"), sizeBytes: 1, isSelected: true),
+            AICleanupEntry(name: "db", path: mac.path("~/.t3/userdata/statev2.sqlite"), sizeBytes: 1, isSelected: true),
+            AICleanupEntry(name: "plan", path: mac.path("\(t3Brain)/\(oldConv)/plan.md"), sizeBytes: 1, isSelected: true),
+            AICleanupEntry(name: "whole", path: mac.path("\(t3Brain)/\(oldConv)"), sizeBytes: 1, isSelected: true)
+        ]
+        let blocked = await CleanService().cleanAIEntries(forbidden, moveToTrash: false, now: mac.now) { _, _ in }
+        check("agents: Antigravity chats, plans, and state db cannot be removed", blocked.removedCount == 0, "\(blocked)")
+
+        // Cleaning listed entries removes only old steps/tasks/.tempmediaStorage, preserving plan.md and freshConv.
+        let cleaned = await CleanService().cleanAIEntries(cacheEntries, moveToTrash: false, now: mac.now) { _, _ in }
+        check("agents: Antigravity brain cleanup removes logs/media and keeps artifacts and fresh conv",
+              cleaned.removedCount == 2
+              && !exists(mac.path("\(t3Brain)/\(oldConv)/.system_generated/steps"))
+              && !exists(mac.path("\(t3Brain)/\(oldConv)/.system_generated/tasks"))
+              && !exists(mac.path("\(t3Brain)/\(oldConv)/.tempmediaStorage"))
+              && exists(mac.path("\(t3Brain)/\(oldConv)/plan.md"))
+              && exists(mac.path("\(t3Convs)/\(oldConv).pb"))
+              && exists(mac.path("~/.t3/userdata/statev2.sqlite"))
+              && exists(mac.path("\(t3Brain)/\(freshConv)/.system_generated/tasks/task-2.log")),
+              "\(cleaned)")
     }
 
     private static func questionBeforeDeleting() {
