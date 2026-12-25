@@ -1190,8 +1190,8 @@ final class AppState {
     }
 
     func upgradeAppUpdate(_ id: String) async {
-        guard let idx = appUpdates.firstIndex(where: { $0.id == id }),
-              !appUpdates[idx].isUpdating,
+        guard !appUpdates.contains(where: \.isUpdating),
+              let idx = appUpdates.firstIndex(where: { $0.id == id }),
               !appUpdates[idx].isUpdated else { return }
         let item = appUpdates[idx]
         appUpdates[idx].isUpdating = true
@@ -2267,6 +2267,7 @@ final class AppState {
         if isEmptyingTrash { return true }
         if aiIsCleaning { return true }
         if isRemovingApps { return true }
+        if appUpdates.contains(where: \.isUpdating) { return true }
         if case .running = optimizePhase { return true }
         return false
     }

@@ -2444,34 +2444,32 @@ final class AppsService: @unchecked Sendable {
         }
     }
 
-    private struct CaskMetadataInfo: Sendable {
+    struct CaskMetadataInfo: Sendable, Equatable {
         let displayName: String?
         let fullToken: String?
         let appPath: String?
     }
 
-    private static func fetchCaskMetadata(brew: String, tokens: [String]) async -> [String: CaskMetadataInfo] {
-        let safeTokens = tokens.filter { !$0.isEmpty && !$0.hasPrefix("-") }
-        guard !safeTokens.isEmpty else { return [:] }
-        let res = await ShellRunner.run(
-            executable: brew,
-            arguments: ["info", "--cask", "--json=v2", "--"] + safeTokens,
-            environment: ["HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1"],
-            timeoutSeconds: 20
-        )
-        guard res.exitCode == 0,
-              let data = extractJSONObject(from: res.stdout),
+    static func parseCaskMetadataJSON(
+        _ stdout: String,
+        wantedTokens: Set<String>,
+        pathExists: (String) -> Bool = AppsService.pathExists
+    ) -> [String: CaskMetadataInfo] {
+        guard let data = extractJSONObject(from: stdout),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let casks = root["casks"] as? [[String: Any]] else {
             return [:]
         }
-
+        let wanted = Set(wantedTokens.map { $0.lowercased() })
         var map: [String: CaskMetadataInfo] = [:]
         for cask in casks {
             guard let token = cask["token"] as? String else { continue }
+            let key = token.lowercased()
+            let fullToken = cask["full_token"] as? String
+            let fullKey = fullToken?.lowercased()
+            guard wanted.contains(key) || (fullKey.map { wanted.contains($0) } ?? false) else { continue }
             let names = cask["name"] as? [String]
             let displayName = names?.first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
-            let fullToken = cask["full_token"] as? String
             var appPath: String?
             if let artifacts = cask["artifacts"] as? [[String: Any]] {
                 for art in artifacts {
@@ -2488,9 +2486,26 @@ final class AppsService: @unchecked Sendable {
                     }
                 }
             }
-            map[token.lowercased()] = CaskMetadataInfo(displayName: displayName, fullToken: fullToken, appPath: appPath)
+            let info = CaskMetadataInfo(displayName: displayName, fullToken: fullToken, appPath: appPath)
+            map[key] = info
+            if let fullKey, fullKey != key {
+                map[fullKey] = info
+            }
         }
         return map
+    }
+
+    private static func fetchCaskMetadata(brew: String, tokens: [String]) async -> [String: CaskMetadataInfo] {
+        let safeTokens = tokens.filter { !$0.isEmpty && !$0.hasPrefix("-") }
+        guard !safeTokens.isEmpty else { return [:] }
+        let res = await ShellRunner.run(
+            executable: brew,
+            arguments: ["info", "--cask", "--json=v2", "--installed"],
+            environment: ["HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1"],
+            timeoutSeconds: 20
+        )
+        guard res.exitCode == 0 else { return [:] }
+        return parseCaskMetadataJSON(res.stdout, wantedTokens: Set(safeTokens))
     }
 
     static func classifyCaskUpgradeOutcome(
@@ -2526,7 +2541,7 @@ final class AppsService: @unchecked Sendable {
         if lower.contains("it seems there is already an app at") {
             return .failed("An existing copy of the app is already in /Applications. Reinstall or update it from the app itself.")
         }
-        if lower.contains("timed out") {
+        if exitCode == -1 && cleanErr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "timed out" {
             return .failed("Update timed out after 5 minutes.")
         }
         if lower.contains("operation not permitted") || lower.contains("permission denied") {
@@ -2594,6 +2609,40 @@ final class AppsService: @unchecked Sendable {
         }
     }
 
+    static func writeAskpassHelper(
+        in tempDir: URL,
+        appLabel: String,
+        osascriptPath: String = "/usr/bin/osascript"
+    ) throws -> (askpassURL: URL, cancelFlagURL: URL) {
+        let fm = FileManager.default
+        let askpassURL = tempDir.appendingPathComponent("askpass.sh")
+        let labelURL = tempDir.appendingPathComponent("label.txt")
+        let cancelFlagURL = tempDir.appendingPathComponent("cancelled")
+        let escapedOsascript = osascriptPath.replacingOccurrences(of: "'", with: "'\\''")
+        let askpassScript = """
+        #!/bin/sh
+        dir=$(/usr/bin/dirname "$0")
+        app=$(/bin/cat "$dir/label.txt" 2>/dev/null)
+        errfile="$dir/osascript.err"
+        pw=$('\(escapedOsascript)' -e 'on run argv' -e 'text returned of (display dialog ("Mirix Cleaner needs your administrator password to update " & item 1 of argv & " via Homebrew.") default answer "" with hidden answer with title "Administrator Password" buttons {"Cancel", "OK"} default button "OK")' -e 'end run' -- "$app" 2>"$errfile")
+        rc=$?
+        if [ $rc -ne 0 ]; then
+            if /usr/bin/grep -qiE -- '(-128|user cancel)' "$errfile" 2>/dev/null; then
+                : > "$dir/cancelled" 2>/dev/null
+            else
+                /bin/cat "$errfile" >&2 2>/dev/null
+            fi
+            exit 1
+        fi
+        printf '%s\\n' "$pw"
+        """
+        try appLabel.write(to: labelURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: labelURL.path)
+        try askpassScript.write(to: askpassURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: askpassURL.path)
+        return (askpassURL, cancelFlagURL)
+    }
+
     func upgradeCask(token: String, displayName: String? = nil) async -> CaskUpgradeResult {
         guard let brew = ShellRunner.brewPath else {
             return .failed("Homebrew was not found on this Mac.")
@@ -2610,40 +2659,27 @@ final class AppsService: @unchecked Sendable {
         }
         defer { try? fm.removeItem(at: tempDir) }
 
-        let askpassURL = tempDir.appendingPathComponent("askpass.sh")
-        let cancelFlagURL = tempDir.appendingPathComponent("cancelled")
-        let askpassScript = """
-        #!/bin/sh
-        pw=$(/usr/bin/osascript -e 'on run argv' -e 'text returned of (display dialog ("Mirix Cleaner needs your administrator password to update " & item 1 of argv & " via Homebrew.") default answer "" with hidden answer with title "Administrator Password" buttons {"Cancel", "OK"} default button "OK")' -e 'end run' -- "$MIRIX_ASKPASS_APP" 2>/dev/null)
-        rc=$?
-        if [ $rc -ne 0 ]; then
-            : > "$MIRIX_ASKPASS_CANCEL" 2>/dev/null
-            exit 1
-        fi
-        printf '%s\\n' "$pw"
-        """
+        let trimmedName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appLabel = (trimmedName?.isEmpty == false ? trimmedName! : token)
+        let helper: (askpassURL: URL, cancelFlagURL: URL)
         do {
-            try askpassScript.write(to: askpassURL, atomically: true, encoding: .utf8)
-            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: askpassURL.path)
+            helper = try Self.writeAskpassHelper(in: tempDir, appLabel: appLabel)
         } catch {
             return .failed("Could not prepare administrator password helper.")
         }
 
-        let appLabel = (displayName?.isEmpty == false ? displayName! : token)
         let res = await ShellRunner.run(
             executable: brew,
             arguments: ["upgrade", "--cask", "--", token],
             environment: [
                 "HOMEBREW_NO_AUTO_UPDATE": "1",
                 "HOMEBREW_NO_ENV_HINTS": "1",
-                "SUDO_ASKPASS": askpassURL.path,
-                "MIRIX_ASKPASS_APP": appLabel,
-                "MIRIX_ASKPASS_CANCEL": cancelFlagURL.path
+                "SUDO_ASKPASS": helper.askpassURL.path
             ],
             timeoutSeconds: 300
         )
 
-        let wasCancelled = fm.fileExists(atPath: cancelFlagURL.path)
+        let wasCancelled = fm.fileExists(atPath: helper.cancelFlagURL.path)
         return Self.classifyCaskUpgradeOutcome(
             exitCode: res.exitCode,
             stdout: res.stdout,

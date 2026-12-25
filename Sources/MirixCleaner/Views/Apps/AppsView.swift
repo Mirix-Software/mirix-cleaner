@@ -395,6 +395,8 @@ struct AppsView: View {
                 .transition(.phaseSwap)
                 Spacer(minLength: 36)
             } else {
+                let anyUpdating = state.appUpdates.contains(where: \.isUpdating)
+                let pendingCount = state.appUpdates.filter { !$0.isUpdated }.count
                 HStack(spacing: 8) {
                     Text("Updates Available")
                         .font(.system(size: 12.5, weight: .semibold))
@@ -404,8 +406,6 @@ struct AppsView: View {
                         .monospacedDigit()
                         .foregroundStyle(Color.white.opacity(0.50))
                     Spacer()
-                    let anyUpdating = state.appUpdates.contains(where: \.isUpdating)
-                    let pendingCount = state.appUpdates.filter { !$0.isUpdated }.count
                     Button(anyUpdating ? "Updating..." : "Update All") {
                         Task {
                             let ids = state.appUpdates.filter { !$0.isUpdated && !$0.isUpdating }.map(\.id)
@@ -418,7 +418,7 @@ struct AppsView: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(palette.linkColor.opacity(anyUpdating || pendingCount == 0 ? 0.45 : 1))
                     .disabled(anyUpdating || pendingCount == 0)
-                    .handCursor()
+                    .handCursor(!(anyUpdating || pendingCount == 0))
                 }
                 .padding(.horizontal, 42)
                 .padding(.bottom, 10)
@@ -492,11 +492,12 @@ struct AppsView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(palette.linkColor)
+                                    .foregroundStyle(palette.linkColor.opacity(anyUpdating ? 0.45 : 1))
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 7)
                                     .background(Capsule().fill(Color.white.opacity(0.075)))
-                                    .handCursor()
+                                    .disabled(anyUpdating)
+                                    .handCursor(!anyUpdating)
                                     .transition(.phaseSwap)
                                 }
                             }
