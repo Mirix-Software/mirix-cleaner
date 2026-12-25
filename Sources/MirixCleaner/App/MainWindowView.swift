@@ -138,7 +138,7 @@ struct MainWindowView: View {
                 Button {
                     state.showingQuickToolsMenu.toggle()
                 } label: {
-                    MirixEmblemView(size: 28)
+                    MonochromeEmblemView(size: 28)
                         .padding(.leading, 4)
                         .padding(.trailing, 6)
                 }

@@ -106,6 +106,25 @@ struct MirixEmblemView: View {
     }
 }
 
+/// The emblem of the navigation bar. It is black and white like the pill of the selected tab next to it.
+struct MonochromeEmblemView: View {
+    var size: CGFloat = 28
+
+    var body: some View {
+        Canvas { context, canvas in
+            context.fill(Path(ellipseIn: CGRect(origin: .zero, size: canvas)), with: .color(.white))
+            context.withCGContext { ctx in
+                // The face sits in the circle like in the colored emblem
+                let scale = canvas.width * 0.56 / MonochromeFace.side
+                ctx.translateBy(x: canvas.width * 0.22, y: canvas.height * 0.225)
+                ctx.scaleBy(x: scale, y: scale)
+                MonochromeFace.draw(in: ctx, color: CGColor(srgbRed: 0.082, green: 0.086, blue: 0.102, alpha: 1))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 struct PrimaryPillButton: View {
     let title: String
     var minWidth: CGFloat = 216
