@@ -3,6 +3,7 @@ import SwiftUI
 struct OptimizeView: View {
     @Bindable var state: AppState
     private var palette: PlanetPalette { AppTheme.palette(for: .optimize) }
+    @Environment(\.newYearLook) private var newYearLook
 
     var body: some View {
         ZStack {
@@ -36,16 +37,25 @@ struct OptimizeView: View {
                 size: 236,
                 isScanning: isRunning
             )
+            .hangsAsOrnament()
             .padding(.bottom, 34)
 
             centerContent
                 .id(state.optimizePhase.stage)
                 .transition(.phaseSwap)
+                .sheltersFromSnow()
                 .frame(minHeight: 132)
 
             Spacer(minLength: 48)
         }
         .padding(.horizontal, 40)
+        .frame(maxWidth: .infinity)
+        .background {
+            if newYearLook {
+                SnowDrift()
+                    .transition(.opacity)
+            }
+        }
         .animation(.easeInOut(duration: 0.25), value: state.optimizePhase.stage)
     }
 
@@ -60,7 +70,7 @@ struct OptimizeView: View {
                     .multilineTextAlignment(.center)
                     .lineSpacing(5)
 
-                PrimaryPillButton(title: "Optimize") {
+                PrimaryPillButton(title: "Optimize", wearsSnow: true) {
                     Task { await state.runOptimize() }
                 }
             }
@@ -100,7 +110,7 @@ struct OptimizeView: View {
                     .handCursor()
                 }
 
-                PrimaryPillButton(title: "Run again") {
+                PrimaryPillButton(title: "Run again", wearsSnow: true) {
                     Task { await state.runOptimize() }
                 }
                 .padding(.top, 8)

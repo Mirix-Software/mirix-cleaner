@@ -34,6 +34,9 @@ Requires macOS 14.0 or newer on Apple Silicon.
 ### Clean
 ![Clean](docs/screenshots/clean.png)
 
+### Clean, from December 15 to January 14
+![Clean with snow, ornaments and a tree of stars](docs/screenshots/new-year.png)
+
 ### Apps
 ![Apps](docs/screenshots/apps.png)
 
@@ -53,12 +56,12 @@ Requires macOS 14.0 or newer on Apple Silicon.
 
 Download `Mirix-Cleaner-<version>-arm64.dmg` or `.zip` from [Releases](https://github.com/Mirix-Software/mirix-cleaner/releases/latest) and drag **Mirix Cleaner.app** into `/Applications`.
 
-Grant **Full Disk Access** in System Settings so Clean and Analyze can scan all system caches and folders.
+Grant **Full Disk Access** in System Settings so Clean and Analyze can scan all system caches and folders. Updates keep it.
 
 <details>
 <summary>macOS says "Mirix Cleaner" cannot be opened</summary>
 
-Releases are ad-hoc signed without a paid Apple Developer certificate, so macOS Gatekeeper quarantines downloads from a browser. Clear the quarantine flag once:
+Releases are signed with the project's own certificate instead of a paid Apple Developer one, so macOS Gatekeeper quarantines downloads from a browser. Clear the quarantine flag once:
 
 ```bash
 xattr -cr "/Applications/Mirix Cleaner.app"

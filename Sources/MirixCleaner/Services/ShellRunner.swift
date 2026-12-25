@@ -326,6 +326,16 @@ enum ShellRunner {
         }
     }
 
+    /// Removes what macOS remembers about the disk access of this app. The app stays on the list in System Settings, turned off.
+    static func forgetFullDiskAccess() async {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return }
+        _ = await run(executable: "/usr/bin/tccutil", arguments: ["reset", "SystemPolicyAllFiles", bundleID], timeoutSeconds: 10)
+        // macOS puts an app on the list when it is refused a protected folder. The answer is remembered for a running
+        // process, so a new one asks on behalf of the app.
+        let trash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash").path
+        _ = await run(executable: "/bin/ls", arguments: [trash], timeoutSeconds: 10)
+    }
+
     static func hasFullDiskAccess() -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let probePaths = [

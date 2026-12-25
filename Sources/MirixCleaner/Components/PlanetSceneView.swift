@@ -195,8 +195,10 @@ private final class InteractivePlanetSCNView: SCNView {
     }
 
     weak var dragNode: SCNNode?
+    weak var ornament: Ornament?
 
     private var isDragging = false
+    private var dragStart: CGFloat = 0
     private var isHoveringPlanet = false
     private var lastPoint: NSPoint = .zero
     private var lastTime: TimeInterval = 0
@@ -429,6 +431,7 @@ private final class InteractivePlanetSCNView: SCNView {
         lastTime = event.timestamp
         velocityYaw = 0
         velocityPitch = 0
+        dragStart = event.locationInWindow.x
         motionController.beginDrag()
         updateRenderCadence()
         NSCursor.closedHand.set()
@@ -453,6 +456,7 @@ private final class InteractivePlanetSCNView: SCNView {
         let instPitch = max(-12.0, min(12.0, dPitch / dt))
         velocityYaw = velocityYaw * 0.40 + instYaw * 0.60
         velocityPitch = velocityPitch * 0.40 + instPitch * 0.60
+        ornament?.pull(by: event.locationInWindow.x - dragStart)
 
         lastPoint = pt
         lastTime = event.timestamp
@@ -461,6 +465,7 @@ private final class InteractivePlanetSCNView: SCNView {
     override func mouseUp(with event: NSEvent) {
         guard isDragging else { return }
         isDragging = false
+        ornament?.release()
 
         if interactiveDrag && isTopmostTarget(at: event.locationInWindow) && isInsidePlanet(convert(event.locationInWindow, from: nil)) {
             isHoveringPlanet = true
@@ -493,6 +498,7 @@ private final class InteractivePlanetSCNView: SCNView {
 
     func cancelInteraction(updateCadence: Bool = true) {
         let ownedCursor = isDragging || isHoveringPlanet
+        if isDragging { ornament?.release() }
         isDragging = false
         isHoveringPlanet = false
         velocityYaw = 0
@@ -569,6 +575,7 @@ struct PlanetSceneView: NSViewRepresentable {
     func updateNSView(_ nsView: SCNView, context: Context) {
         guard let interactiveView = nsView as? InteractivePlanetSCNView else { return }
         interactiveView.interactiveDrag = interactiveDrag
+        interactiveView.ornament = context.environment.ornament
         let isCompact = resolvedIsCompact(for: planet, bounds: interactiveView.bounds.size)
         if context.coordinator.currentPlanet != planet || context.coordinator.isCompact != isCompact {
             interactiveView.cancelInteraction()

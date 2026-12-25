@@ -69,6 +69,7 @@ struct AnalyzeView: View {
                     size: 112,
                     isScanning: state.analyzeIsLoading
                 )
+                .hangsAsOrnament(from: .windowEdge)
                 if state.analyzeIsLoading && state.analyzeEntries.isEmpty {
                     Text("Scanning disk...")
                         .font(.system(size: 12.5, weight: .medium))

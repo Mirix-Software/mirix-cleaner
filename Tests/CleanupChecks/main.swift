@@ -20,6 +20,7 @@ ProjectChecks.run()
 SessionChecks.run()
 Task {
     await WindowChecks.run()
+    await NewYearChecks.run()
     await CleanupChecks.run()
     print("\(passed) passed, \(failures.count) failed")
     exit(failures.isEmpty ? 0 : 1)

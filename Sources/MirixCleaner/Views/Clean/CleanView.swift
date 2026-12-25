@@ -5,6 +5,7 @@ struct CleanView: View {
     @Bindable var state: AppState
     @State private var moonHover = false
     @State private var needsFullDiskAccess = false
+    @Environment(\.newYearLook) private var newYearLook
 
     private var palette: PlanetPalette { AppTheme.palette(for: .clean) }
 
@@ -39,6 +40,11 @@ struct CleanView: View {
 
     private var heroView: some View {
         ZStack {
+            if newYearLook {
+                newYearScenery
+                    .transition(.opacity)
+            }
+
             // Floating Moon button in top-right (always labeled below Moon, matching Mole 1-to-1)
             if state.showAICleanupMoon {
                 VStack {
@@ -57,10 +63,12 @@ struct CleanView: View {
                                         .frame(width: 40, height: 40)
                                         .allowsHitTesting(false)
                                 }
+                                .hangsAsOrnament(from: .windowEdge, isTouched: moonHover)
                                 .scaleEffect(moonHover ? 1.09 : 1.0)
                                 Text("AI Tool Cleanup & Care")
                                     .font(.system(size: 11.5, weight: .regular))
                                     .foregroundStyle(Color.white.opacity(moonHover ? 0.92 : 0.72))
+                                    .sheltersFromSnow()
                             }
                             .padding(6)
                             .contentShape(Rectangle())
@@ -88,16 +96,19 @@ struct CleanView: View {
                     size: 236,
                     isScanning: isBusy
                 )
+                .hangsAsOrnament()
                 .padding(.bottom, 34)
 
                 statusSection
                     .id(state.cleanPhase.stage)
                     .transition(.phaseSwap)
+                    .sheltersFromSnow()
                     .frame(minHeight: 132)
 
                 if needsFullDiskAccess {
                     FullDiskAccessBanner()
                         .frame(maxWidth: 520)
+                        .sheltersFromSnow()
                         .padding(.top, 18)
                 }
 
@@ -106,6 +117,22 @@ struct CleanView: View {
             .padding(.horizontal, 40)
             .animation(.easeInOut(duration: 0.25), value: state.cleanPhase.stage)
         }
+    }
+
+    private var newYearScenery: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let scale = min(1.32, size.height / 801 * 1.32, size.width / 1101 * 1.32)
+            StarTree(progress: cleaningProgress, scale: scale)
+                .position(x: size.width * 0.212, y: size.height * 0.446)
+            SnowDrift()
+        }
+    }
+
+    /// The tree lights up with the cleanup and stays lit after it.
+    private var cleaningProgress: Double {
+        if case .cleaning(_, let progress) = state.cleanPhase { return progress }
+        return 1
     }
 
     /// What the last cleanup left and why.
@@ -140,7 +167,7 @@ struct CleanView: View {
                     .multilineTextAlignment(.center)
                     .lineSpacing(5)
 
-                PrimaryPillButton(title: "Scan your Mac") {
+                PrimaryPillButton(title: "Scan your Mac", wearsSnow: true) {
                     Task { await state.startCleanScan() }
                 }
             }
@@ -186,7 +213,7 @@ struct CleanView: View {
                     .handCursor()
                 }
 
-                PrimaryPillButton(title: "Review results") {
+                PrimaryPillButton(title: "Review results", wearsSnow: true) {
                     withAnimation(.easeInOut(duration: 0.24)) {
                         state.cleanPhase = .reviewing
                     }
@@ -237,7 +264,7 @@ struct CleanView: View {
                 }
 
                 if !state.cleanCategories.isEmpty {
-                    PrimaryPillButton(title: "Review remaining") {
+                    PrimaryPillButton(title: "Review remaining", wearsSnow: true) {
                         state.cleanPhase = .reviewing
                     }
                     .padding(.top, 10)

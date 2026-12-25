@@ -140,6 +140,7 @@ enum WindowChecks {
         var body: some View {
             ZStack {
                 Color.black.movesInactiveWindow()
+                SnowfallView(scene: NewYearScene(), pace: .paused).allowsHitTesting(false)
                 Text("Some text").position(x: 100, y: 100)
                 Button { calls.append("button") } label: { Color.white.frame(width: 16, height: 16) }
                     .buttonStyle(.plain)

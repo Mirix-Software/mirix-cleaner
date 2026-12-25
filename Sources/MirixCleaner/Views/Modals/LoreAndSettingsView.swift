@@ -203,6 +203,13 @@ struct SettingsModalView: View {
             }
             rowDivider
 
+            if state.isNewYearSeason {
+                settingRow(title: "New Year look", subtitle: "Snow, ornaments and a tree of stars until January 14") {
+                    greenToggle(isOn: $state.newYearLook)
+                }
+                rowDivider
+            }
+
             settingRow(title: "Full Disk Access", subtitle: state.hasFullDiskAccess
                        ? "Granted for deep cache, container and disk scans"
                        : "Grant access in macOS Privacy settings for deep scans") {

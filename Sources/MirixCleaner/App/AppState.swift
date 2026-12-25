@@ -46,6 +46,8 @@ final class AppState {
     private static let moveCachesToTrashKey = "mirix.moveCachesToTrash"
     private static let showAICleanupMoonKey = "mirix.showAICleanupMoon"
     static let hideDockIconKey = "mirix.hideDockIcon"
+    private static let newYearLookKey = "mirix.newYearLook"
+    private static let oldAccessForgottenKey = "mirix.oldAccessForgotten"
     private static let aiAgeFilterDaysKey = "mirix.aiAgeFilterDays"
     private static let projectBuildsAgeDaysKey = "mirix.projectBuildsAgeDays"
     private static let backgroundUpdateInitialDelaySeconds: UInt64 = 3
@@ -86,6 +88,13 @@ final class AppState {
             UserDefaults.standard.set(hideDockIcon, forKey: Self.hideDockIconKey)
         }
     }
+    var newYearLook: Bool = (UserDefaults.standard.object(forKey: AppState.newYearLookKey) as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(newYearLook, forKey: Self.newYearLookKey)
+        }
+    }
+    private(set) var isNewYearSeason = NewYearSeason.contains(.now)
+    var showsNewYearLook: Bool { isNewYearSeason && newYearLook }
     var statusIntervalSeconds: Int = 2
     var hasFullDiskAccess: Bool = ShellRunner.hasFullDiskAccess()
     var openAtLogin: Bool = (SMAppService.mainApp.status == .enabled)
@@ -348,6 +357,8 @@ final class AppState {
         started = true
         isShutDown = false
 
+        forgetAccessOfOldSignature()
+
         // Refresh disk capacity immediately
         let cap = analyzeService.diskCapacity()
         analyzeDiskUsed = cap.used
@@ -392,6 +403,15 @@ final class AppState {
                 self.handleExternalNavigation(target)
             }
         }
+    }
+
+    /// Before 1.4.2 every version had a signature of its own. After an update the switch of Full Disk Access stayed on
+    /// in System Settings without any effect, and a new one could not be given until the old record was removed.
+    private func forgetAccessOfOldSignature() {
+        guard !UserDefaults.standard.bool(forKey: Self.oldAccessForgottenKey) else { return }
+        UserDefaults.standard.set(true, forKey: Self.oldAccessForgottenKey)
+        guard !hasFullDiskAccess else { return }
+        Task { await ShellRunner.forgetFullDiskAccess() }
     }
 
     private func handleExternalNavigation(_ target: String) {
@@ -627,6 +647,12 @@ final class AppState {
 
     func toggleHideDockIcon() {
         hideDockIcon.toggle()
+    }
+
+    /// The app stays in the menu bar for weeks, so the season may begin and end while it runs.
+    func refreshNewYearSeason() {
+        let isSeason = NewYearSeason.contains(.now)
+        if isNewYearSeason != isSeason { isNewYearSeason = isSeason }
     }
 
     func refreshNetProcessesOnce() async {
