@@ -79,7 +79,7 @@ Notes for agents:
 
 ## Releases & Git Conventions
 
-- Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds `Mirix Cleaner.app` on Apple Silicon (`macos-latest`), packages `.dmg` + `.zip` + `SHA256SUMS.txt`, and publishes a GitHub Release automatically.
+- Tagging `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds `Mirix Cleaner.app` for Apple Silicon (on `macos-26-intel`), packages `.dmg` + `.zip` + `SHA256SUMS.txt`, and publishes a GitHub Release automatically.
 - Releases are signed with the certificate from the `release` environment, always on a clean machine of GitHub. macOS gives Full Disk Access to this signature, so another certificate would take the permission away from everybody who updates. The workflow stops when the signature is not the expected one.
 - Follow **Conventional Commits** (`<type>(<optional-scope>): <description>`, e.g. `feat(menubar): ...`, `fix(status): ...`, `ci: ...`) for all commit messages and PR titles, and use `<type>/<short-kebab-description>` for branch names (e.g. `feat/menubar-bottom-popovers`, `fix/xpc-process-grouping`). Enable local hooks once with `git config core.hooksPath .githooks`; CI enforces both rules via `.github/workflows/conventions.yml` and `Scripts/check-git-conventions.sh`.
 - Protected branches (`Protect main`) and version tags (`Protect version tags` for `refs/tags/v*`) are enforced via GitHub Rulesets.

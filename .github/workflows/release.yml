@@ -17,8 +17,9 @@ permissions:
 jobs:
   release-macos:
     name: Build & Publish macOS Release (arm64)
-    # Always a clean machine of GitHub: the signing certificate does not leave it
-    runs-on: macos-latest
+    # Always a clean machine of GitHub: the signing certificate does not leave it. The app is built for Apple Silicon
+    # here too, and the Intel machines have the same tools without a queue
+    runs-on: macos-26-intel
     timeout-minutes: 20
     environment: release
     env:
@@ -41,6 +42,8 @@ jobs:
           base64 -d <<< "$CERTIFICATE" > "$RUNNER_TEMP/signing.p12"
           security import "$RUNNER_TEMP/signing.p12" -k "$KEYCHAIN" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           rm "$RUNNER_TEMP/signing.p12"
+          # codesign finds the certificate only in a keychain from this list
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
           echo "SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
