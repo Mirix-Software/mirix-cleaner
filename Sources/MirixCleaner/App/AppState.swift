@@ -664,7 +664,7 @@ final class AppState {
                 let cpu: Double = self.needsLiveTelemetry
                     ? (self.statusSnapshot?.cpu?.usage ?? self.backgroundCPUUsage ?? 10.0)
                     : (self.backgroundCPUUsage ?? self.statusSnapshot?.cpu?.usage ?? 10.0)
-                // Calm smooth glide at idle (~3.5 fps), brisk energetic glide under load (~7 fps)
+                // Calm twinkle at idle (~3.5 fps), brisk one under load (~7 fps)
                 let frameStride = cpu > 35.0 ? 1 : 2
                 if tick % frameStride == 0 {
                     self.menuBarFrameIndex = (self.menuBarFrameIndex + 1) % MenuBarIconFrames.frameCount

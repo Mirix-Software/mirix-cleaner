@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 
 /// Pre-renders crisp Retina (`36x36px` -> `18x18pt`) monochrome template animation frames
-/// for the macOS menu bar icon: a minimalist gliding comet with a gently twinkling four-point star.
+/// for the macOS menu bar icon: the Mirix Cleaner face, whose right eye is a gently twinkling spark.
 enum MenuBarIconFrames {
     static let frameCount = 16
 
@@ -33,61 +33,58 @@ enum MenuBarIconFrames {
                 ctx.translateBy(x: rect.width, y: 0)
                 ctx.scaleBy(x: -1, y: 1)
             }
-
-            // Gentle floating bob + subtle breathing scale on the four-point star
-            let bobY = CGFloat(sin(phase)) * 0.95
-            let bobX = CGFloat(cos(phase)) * 0.45
-            let starScale = CGFloat(1.0 + 0.12 * sin(phase * 2.0))
+            // The face is drawn from the top left corner of its 14x14pt box
+            ctx.translateBy(x: 2, y: rect.height - 2)
+            ctx.scaleBy(x: 1, y: -1)
 
             ctx.setFillColor(NSColor.black.cgColor)
 
-            // 1. Curved sweeping comet tail (bottom-left sweeping up-right)
-            let tail = CGMutablePath()
-            let sx: CGFloat = 2.2 + bobX * 0.4
-            let sy: CGFloat = 2.4 + bobY * 0.4
-            let tipX: CGFloat = 10.6 + bobX
-            let tipY: CGFloat = 12.2 + bobY
-
-            tail.move(to: CGPoint(x: sx, y: sy))
-            tail.addQuadCurve(
-                to: CGPoint(x: tipX, y: tipY + 1.1),
-                control: CGPoint(x: 3.4 + bobX * 0.5, y: 11.4 + bobY * 0.7)
-            )
-            tail.addLine(to: CGPoint(x: tipX - 2.2, y: tipY - 0.9))
-            tail.addLine(to: CGPoint(x: tipX + 0.3, y: tipY - 2.3))
-            tail.addQuadCurve(
-                to: CGPoint(x: sx, y: sy),
-                control: CGPoint(x: 6.2 + bobX * 0.5, y: 8.6 + bobY * 0.5)
-            )
-            tail.closeSubpath()
-            ctx.addPath(tail)
+            // 1. Left eye: the letter I of the studio name
+            ctx.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 3, height: 7), cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
             ctx.fillPath()
 
-            // 2. Crisp four-point star head with subtle pulse
-            let cx: CGFloat = 12.4 + bobX
-            let cy: CGFloat = 11.4 + bobY
-            let outerR: CGFloat = 4.5 * starScale
-            let innerR: CGFloat = 1.45 * starScale
+            // 2. Crooked grin shared by all Mirix apps. It and the left eye stay still, only the spark moves
+            let grin = CGMutablePath()
+            grin.move(to: CGPoint(x: 0.83, y: 9.83))
+            grin.addLine(to: CGPoint(x: 13.17, y: 9.83))
+            grin.addCurve(to: CGPoint(x: 5.27, y: 13.17), control1: CGPoint(x: 12.43, y: 11.03), control2: CGPoint(x: 9.19, y: 13.17))
+            grin.addCurve(to: CGPoint(x: 0.83, y: 9.83), control1: CGPoint(x: 1.98, y: 13.17), control2: CGPoint(x: 1.2, y: 11.67))
+            grin.closeSubpath()
+            ctx.addPath(grin)
+            ctx.setStrokeColor(NSColor.black.cgColor)
+            ctx.setLineWidth(1.66)
+            ctx.setLineJoin(.round)
+            ctx.drawPath(using: .fillStroke)
 
-            let star = CGMutablePath()
-            for i in 0..<8 {
-                let angle = CGFloat(i) * (.pi / 4.0) - (.pi / 2.0)
-                let r = (i % 2 == 0) ? outerR : innerR
-                let px = cx + cos(angle) * r
-                let py = cy + sin(angle) * r
-                if i == 0 {
-                    star.move(to: CGPoint(x: px, y: py))
-                } else {
-                    star.addLine(to: CGPoint(x: px, y: py))
-                }
-            }
-            star.closeSubpath()
-            ctx.addPath(star)
+            // 3. Right eye: a four-point spark with a subtle twinkle
+            let twinkle = CGFloat(0.88 + 0.12 * cos(phase * 2.0))
+            ctx.translateBy(x: 9.5, y: 3)
+            ctx.scaleBy(x: twinkle, y: twinkle)
+            ctx.addPath(spark(reach: 4.45, tip: 0.79, waist: 1.62, notch: 0.52))
             ctx.fillPath()
 
             return true
         }
         img.isTemplate = true
         return img
+    }
+
+    /// Four straight rays with round ends around the origin. `notch` softens the corners between the rays.
+    private static func spark(reach: CGFloat, tip: CGFloat, waist: CGFloat, notch: CGFloat) -> CGPath {
+        let path = CGMutablePath()
+        // Angle between the ray axis and its side: the side touches the round end and passes through the waist corner
+        let dx = reach - tip - waist
+        let lean = atan2(waist, dx) - asin(tip / hypot(waist, dx))
+        for ray in 0..<4 {
+            let turn = CGAffineTransform(rotationAngle: CGFloat(ray) * .pi / 2)
+            let start = -(CGFloat.pi / 2 - lean), end = CGFloat.pi / 2 - lean
+            let from = CGPoint(x: reach - tip + tip * cos(start), y: tip * sin(start))
+            if ray == 0 { path.move(to: from, transform: turn) } else { path.addLine(to: from, transform: turn) }
+            path.addArc(center: CGPoint(x: reach - tip, y: 0), radius: tip, startAngle: start, endAngle: end, clockwise: false, transform: turn)
+            path.addLine(to: CGPoint(x: waist + notch * cos(lean), y: waist - notch * sin(lean)), transform: turn)
+            path.addQuadCurve(to: CGPoint(x: waist - notch * sin(lean), y: waist + notch * cos(lean)), control: CGPoint(x: waist, y: waist), transform: turn)
+        }
+        path.closeSubpath()
+        return path
     }
 }
