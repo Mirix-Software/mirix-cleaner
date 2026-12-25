@@ -2403,14 +2403,23 @@ final class AppsService: @unchecked Sendable {
 
     // MARK: - Homebrew Updates & Startup Items
 
-    func checkHomebrewUpdates() async -> [AppUpdateItem] {
-        guard let brew = ShellRunner.brewPath else { return [] }
-        let res = await ShellRunner.run(
-            executable: brew,
-            arguments: ["outdated", "--cask", "--json=v2"],
-            timeoutSeconds: 30
-        )
-        guard res.exitCode == 0, let data = res.stdout.data(using: .utf8) else { return [] }
+    private static func extractJSONObject(from raw: String) -> Data? {
+        guard let start = raw.firstIndex(of: "{"),
+              let end = raw.lastIndex(of: "}"),
+              start <= end else {
+            return nil
+        }
+        return String(raw[start...end]).data(using: .utf8)
+    }
+
+    struct OutdatedCaskEntry: Sendable, Equatable {
+        let token: String
+        let currentVersion: String
+        let latestVersion: String
+    }
+
+    static func parseHomebrewOutdatedJSON(_ raw: String) -> [OutdatedCaskEntry] {
+        guard let data = extractJSONObject(from: raw) else { return [] }
 
         struct BrewOutdatedJSON: Decodable {
             struct CaskItem: Decodable {
@@ -2426,29 +2435,221 @@ final class AppsService: @unchecked Sendable {
             return []
         }
 
-        return casks.map { cask in
-            let niceName = cask.name
-                .replacingOccurrences(of: "-", with: " ")
-                .capitalized
-            return AppUpdateItem(
-                id: cask.name,
-                name: niceName,
-                token: cask.name,
-                currentVersion: cask.installed_versions.first ?? "installed",
-                latestVersion: cask.current_version,
-                appPath: nil
+        return casks.map {
+            OutdatedCaskEntry(
+                token: $0.name,
+                currentVersion: $0.installed_versions.first ?? "installed",
+                latestVersion: $0.current_version
             )
         }
     }
 
-    func upgradeCask(token: String) async -> Bool {
-        guard let brew = ShellRunner.brewPath else { return false }
+    private struct CaskMetadataInfo: Sendable {
+        let displayName: String?
+        let fullToken: String?
+        let appPath: String?
+    }
+
+    private static func fetchCaskMetadata(brew: String, tokens: [String]) async -> [String: CaskMetadataInfo] {
+        let safeTokens = tokens.filter { !$0.isEmpty && !$0.hasPrefix("-") }
+        guard !safeTokens.isEmpty else { return [:] }
         let res = await ShellRunner.run(
             executable: brew,
-            arguments: ["upgrade", "--cask", token],
-            timeoutSeconds: 180
+            arguments: ["info", "--cask", "--json=v2", "--"] + safeTokens,
+            environment: ["HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1"],
+            timeoutSeconds: 20
         )
-        return res.exitCode == 0
+        guard res.exitCode == 0,
+              let data = extractJSONObject(from: res.stdout),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let casks = root["casks"] as? [[String: Any]] else {
+            return [:]
+        }
+
+        var map: [String: CaskMetadataInfo] = [:]
+        for cask in casks {
+            guard let token = cask["token"] as? String else { continue }
+            let names = cask["name"] as? [String]
+            let displayName = names?.first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+            let fullToken = cask["full_token"] as? String
+            var appPath: String?
+            if let artifacts = cask["artifacts"] as? [[String: Any]] {
+                for art in artifacts {
+                    if let target = art["target"] as? String, target.hasSuffix(".app"), pathExists(target) {
+                        appPath = target
+                        break
+                    }
+                    if let apps = art["app"] as? [Any], let first = apps.first as? String, first.hasSuffix(".app") {
+                        let candidate = "/Applications/\(first)"
+                        if pathExists(candidate) {
+                            appPath = candidate
+                            break
+                        }
+                    }
+                }
+            }
+            map[token.lowercased()] = CaskMetadataInfo(displayName: displayName, fullToken: fullToken, appPath: appPath)
+        }
+        return map
+    }
+
+    static func classifyCaskUpgradeOutcome(
+        exitCode: Int32,
+        stdout: String,
+        stderr: String,
+        cancelled: Bool
+    ) -> CaskUpgradeResult {
+        if cancelled {
+            return .cancelled
+        }
+        let cleanOut = ShellRunner.stripANSI(stdout)
+        let cleanErr = ShellRunner.stripANSI(stderr)
+        let combined = [cleanErr, cleanOut].joined(separator: "\n")
+        let lower = combined.lowercased()
+
+        if exitCode == 0 {
+            if lower.contains("not upgrading") {
+                if lower.contains("already installed") || lower.contains("latest version") {
+                    return .alreadyUpToDate
+                }
+                return .failed(summarizeBrewFailure(stdout: cleanOut, stderr: cleanErr, exitCode: exitCode))
+            }
+            return .updated
+        }
+
+        if lower.contains("incorrect password") || lower.contains("sorry, try again") || lower.contains("no password was provided") {
+            return .failed("Administrator authentication failed.")
+        }
+        if lower.contains("a terminal is required to read the password") {
+            return .failed("Administrator password prompt was unavailable.")
+        }
+        if lower.contains("it seems there is already an app at") {
+            return .failed("An existing copy of the app is already in /Applications. Reinstall or update it from the app itself.")
+        }
+        if lower.contains("timed out") {
+            return .failed("Update timed out after 5 minutes.")
+        }
+        if lower.contains("operation not permitted") || lower.contains("permission denied") {
+            return .failed("Permission denied while replacing the app. Close the app and try again.")
+        }
+        return .failed(summarizeBrewFailure(stdout: cleanOut, stderr: cleanErr, exitCode: exitCode))
+    }
+
+    private static func summarizeBrewFailure(stdout: String, stderr: String, exitCode: Int32) -> String {
+        let lines = (stderr + "\n" + stdout)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        if let errLine = lines.first(where: { $0.hasPrefix("Error:") }) {
+            let trimmed = String(errLine.dropFirst("Error:".count)).trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty {
+                return trimmed.count > 160 ? String(trimmed.prefix(157)) + "..." : trimmed
+            }
+        }
+        if let warnLine = lines.first(where: { $0.hasPrefix("Warning: Not upgrading") }) {
+            let trimmed = String(warnLine.dropFirst("Warning:".count)).trimmingCharacters(in: .whitespaces)
+            return trimmed.count > 160 ? String(trimmed.prefix(157)) + "..." : trimmed
+        }
+        if let meaningful = lines.last(where: { !$0.hasPrefix("Warning:") && !$0.hasPrefix("Report this issue") && !$0.hasPrefix("http") && !$0.hasPrefix("/") }) {
+            return meaningful.count > 160 ? String(meaningful.prefix(157)) + "..." : meaningful
+        }
+        return "Homebrew exited with status \(exitCode)."
+    }
+
+    func checkHomebrewUpdates() async -> [AppUpdateItem] {
+        guard let brew = ShellRunner.brewPath else { return [] }
+        let res = await ShellRunner.run(
+            executable: brew,
+            arguments: ["outdated", "--cask", "--json=v2"],
+            environment: ["HOMEBREW_NO_ENV_HINTS": "1"],
+            timeoutSeconds: 30
+        )
+        guard res.exitCode == 0 else { return [] }
+        let entries = Self.parseHomebrewOutdatedJSON(res.stdout)
+        guard !entries.isEmpty else { return [] }
+
+        let caskMap = await Self.runOffCooperativePool { Self.buildHomebrewCaskMap() }
+        var appPathByToken: [String: String] = [:]
+        for (appPath, token) in caskMap.byAppPath {
+            appPathByToken[token.lowercased()] = appPath
+        }
+        let metadata = await Self.fetchCaskMetadata(brew: brew, tokens: entries.map(\.token))
+
+        return entries.map { entry in
+            let meta = metadata[entry.token.lowercased()]
+            let fallbackName = entry.token
+                .replacingOccurrences(of: "-", with: " ")
+                .capitalized
+            let resolvedAppPath = appPathByToken[entry.token.lowercased()] ?? meta?.appPath
+            return AppUpdateItem(
+                id: entry.token,
+                name: meta?.displayName ?? fallbackName,
+                token: entry.token,
+                upgradeToken: meta?.fullToken ?? entry.token,
+                currentVersion: entry.currentVersion,
+                latestVersion: entry.latestVersion,
+                appPath: resolvedAppPath
+            )
+        }
+    }
+
+    func upgradeCask(token: String, displayName: String? = nil) async -> CaskUpgradeResult {
+        guard let brew = ShellRunner.brewPath else {
+            return .failed("Homebrew was not found on this Mac.")
+        }
+        guard !token.isEmpty && !token.hasPrefix("-") else {
+            return .failed("Invalid Homebrew cask token.")
+        }
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("mirix-askpass-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            return .failed("Could not prepare update helper.")
+        }
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let askpassURL = tempDir.appendingPathComponent("askpass.sh")
+        let cancelFlagURL = tempDir.appendingPathComponent("cancelled")
+        let askpassScript = """
+        #!/bin/sh
+        pw=$(/usr/bin/osascript -e 'on run argv' -e 'text returned of (display dialog ("Mirix Cleaner needs your administrator password to update " & item 1 of argv & " via Homebrew.") default answer "" with hidden answer with title "Administrator Password" buttons {"Cancel", "OK"} default button "OK")' -e 'end run' -- "$MIRIX_ASKPASS_APP" 2>/dev/null)
+        rc=$?
+        if [ $rc -ne 0 ]; then
+            : > "$MIRIX_ASKPASS_CANCEL" 2>/dev/null
+            exit 1
+        fi
+        printf '%s\\n' "$pw"
+        """
+        do {
+            try askpassScript.write(to: askpassURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: askpassURL.path)
+        } catch {
+            return .failed("Could not prepare administrator password helper.")
+        }
+
+        let appLabel = (displayName?.isEmpty == false ? displayName! : token)
+        let res = await ShellRunner.run(
+            executable: brew,
+            arguments: ["upgrade", "--cask", "--", token],
+            environment: [
+                "HOMEBREW_NO_AUTO_UPDATE": "1",
+                "HOMEBREW_NO_ENV_HINTS": "1",
+                "SUDO_ASKPASS": askpassURL.path,
+                "MIRIX_ASKPASS_APP": appLabel,
+                "MIRIX_ASKPASS_CANCEL": cancelFlagURL.path
+            ],
+            timeoutSeconds: 300
+        )
+
+        let wasCancelled = fm.fileExists(atPath: cancelFlagURL.path)
+        return Self.classifyCaskUpgradeOutcome(
+            exitCode: res.exitCode,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            cancelled: wasCancelled
+        )
     }
 
     func scanStartupItems() async -> [StartupItem] {

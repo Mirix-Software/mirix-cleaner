@@ -135,7 +135,7 @@ struct AppsView: View {
             let refreshDisabled: Bool = {
                 switch state.appsSubTab {
                 case .uninstall: return state.isRemovingApps || state.isLoadingApps
-                case .updates: return state.isLoadingUpdates || state.isLoadingApps
+                case .updates: return state.isLoadingUpdates || state.isLoadingApps || state.appUpdates.contains(where: \.isUpdating)
                 case .startup: return state.isLoadingStartup || !state.togglingStartupIDs.isEmpty
                 }
             }()
@@ -404,16 +404,20 @@ struct AppsView: View {
                         .monospacedDigit()
                         .foregroundStyle(Color.white.opacity(0.50))
                     Spacer()
-                    Button("Update All") {
+                    let anyUpdating = state.appUpdates.contains(where: \.isUpdating)
+                    let pendingCount = state.appUpdates.filter { !$0.isUpdated }.count
+                    Button(anyUpdating ? "Updating..." : "Update All") {
                         Task {
-                            for u in state.appUpdates where !u.isUpdated && !u.isUpdating {
-                                await state.upgradeAppUpdate(u.id)
+                            let ids = state.appUpdates.filter { !$0.isUpdated && !$0.isUpdating }.map(\.id)
+                            for id in ids {
+                                await state.upgradeAppUpdate(id)
                             }
                         }
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(palette.linkColor)
+                    .foregroundStyle(palette.linkColor.opacity(anyUpdating || pendingCount == 0 ? 0.45 : 1))
+                    .disabled(anyUpdating || pendingCount == 0)
                     .handCursor()
                 }
                 .padding(.horizontal, 42)
@@ -458,6 +462,13 @@ struct AppsView: View {
                                     }
                                     .font(.system(size: 12))
                                     .monospacedDigit()
+
+                                    if let err = item.errorMessage {
+                                        Text(err)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(Color(hex: 0xE06C75))
+                                            .lineLimit(2)
+                                    }
                                 }
 
                                 Spacer()
@@ -468,10 +479,15 @@ struct AppsView: View {
                                         .foregroundStyle(AppTheme.emerald)
                                         .transition(.phaseSwap)
                                 } else if item.isUpdating {
-                                    ProgressView().controlSize(.small).tint(.white)
-                                        .transition(.phaseSwap)
+                                    HStack(spacing: 7) {
+                                        ProgressView().controlSize(.small).tint(.white)
+                                        Text("Updating...")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(Color.white.opacity(0.68))
+                                    }
+                                    .transition(.phaseSwap)
                                 } else {
-                                    Button("Update") {
+                                    Button(item.errorMessage != nil ? "Retry" : "Update") {
                                         Task { await state.upgradeAppUpdate(item.id) }
                                     }
                                     .buttonStyle(.plain)
