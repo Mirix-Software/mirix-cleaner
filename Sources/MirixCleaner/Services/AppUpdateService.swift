@@ -496,9 +496,15 @@ final class AppUpdateService: @unchecked Sendable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    func launchSwapScriptAndRelaunch(newAppURL: URL, stagingDir: URL) throws {
-        let targetApp = Bundle.main.bundleURL
-        let pid = ProcessInfo.processInfo.processIdentifier
+    func launchSwapScriptAndRelaunch(
+        newAppURL: URL,
+        stagingDir: URL,
+        targetAppURL: URL? = nil,
+        waitForPID: Int32? = nil,
+        relaunch: Bool = true
+    ) throws {
+        let targetApp = targetAppURL ?? Bundle.main.bundleURL
+        let pid = waitForPID ?? ProcessInfo.processInfo.processIdentifier
         let parentDir = targetApp.deletingLastPathComponent()
         let backupURL = parentDir.appendingPathComponent(".MirixCleaner.backup-\(pid)")
         let fallbackBackupURL = stagingDir.appendingPathComponent(".MirixCleaner.backup-\(pid)")
@@ -514,14 +520,21 @@ final class AppUpdateService: @unchecked Sendable {
         STAGING="$4"
         BACKUP="$5"
         FALLBACK_BACKUP="$6"
+        SHOULD_RELAUNCH="$7"
+
+        relaunch_if_needed() {
+            if [ "$SHOULD_RELAUNCH" = "1" ]; then
+                /usr/bin/open -n "$TARGET"
+            fi
+        }
 
         i=0
-        while kill -0 "$PID" 2>/dev/null && [ $i -lt 50 ]; do
+        while [ "$PID" -gt 0 ] && kill -0 "$PID" 2>/dev/null && [ $i -lt 100 ]; do
             sleep 0.2
             i=$((i + 1))
         done
 
-        if kill -0 "$PID" 2>/dev/null; then
+        if [ "$PID" -gt 0 ] && kill -0 "$PID" 2>/dev/null; then
             rm -rf -- "$STAGING"
             exit 1
         fi
@@ -531,7 +544,7 @@ final class AppUpdateService: @unchecked Sendable {
         if ! mv -- "$TARGET" "$BACKUP" 2>/dev/null; then
             ACTIVE_BACKUP="$FALLBACK_BACKUP"
             if ! mv -- "$TARGET" "$FALLBACK_BACKUP"; then
-                /usr/bin/open -n "$TARGET"
+                relaunch_if_needed
                 rm -rf -- "$STAGING"
                 exit 1
             fi
@@ -540,27 +553,33 @@ final class AppUpdateService: @unchecked Sendable {
         if mv -- "$NEW_APP" "$TARGET"; then
             rm -rf -- "$ACTIVE_BACKUP"
             /usr/bin/xattr -cr "$TARGET" 2>/dev/null || true
-            /usr/bin/open -n "$TARGET"
+            relaunch_if_needed
             rm -rf -- "$STAGING"
         else
             if mv -- "$ACTIVE_BACKUP" "$TARGET" 2>/dev/null; then
-                /usr/bin/open -n "$TARGET"
+                relaunch_if_needed
                 rm -rf -- "$STAGING"
             fi
         fi
         """
 
+        // Spawn via double-fork (`nohup ... &`) and reap the immediate launcher shell so the
+        // swapper reparents to launchd and survives NSApp.terminate(nil) cleanly.
+        let launcher = """
+        /usr/bin/nohup /bin/sh -c "$1" mirix-updater "$2" "$3" "$4" "$5" "$6" "$7" "$8" </dev/null >/dev/null 2>&1 &
+        """
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = [
-            "-c", script, "mirix-updater",
-            "\(pid)", targetApp.path, newAppURL.path, stagingDir.path,
-            backupURL.path, fallbackBackupURL.path
+            "-c", launcher, "mirix-updater-launcher",
+            script, "\(pid)", targetApp.path, newAppURL.path, stagingDir.path,
+            backupURL.path, fallbackBackupURL.path, relaunch ? "1" : "0"
         ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
+        proc.waitUntilExit()
     }
 
     private func isRealAppDirectory(_ url: URL) -> Bool {

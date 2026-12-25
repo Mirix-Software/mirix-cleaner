@@ -25,6 +25,7 @@ enum CleanPhase: Equatable, Sendable {
 
 enum CleanItemAction: Sendable, Hashable {
     case removePath
+    case removeStaleChildren(olderThanSeconds: TimeInterval)
     case simctlDeleteUnavailable
     case brewCleanup
     case dockerPrune
@@ -190,14 +191,20 @@ struct AICleanupEntry: Identifiable, Hashable, Sendable {
     let id: UUID
     let name: String
     let path: String
+    let extraPaths: [String]
     let sizeBytes: Int64
     let ageDays: Int
     var isSelected: Bool
+
+    var allPaths: [String] {
+        extraPaths.isEmpty ? [path] : [path] + extraPaths
+    }
 
     init(
         id: UUID = UUID(),
         name: String,
         path: String,
+        extraPaths: [String] = [],
         sizeBytes: Int64,
         ageDays: Int = 0,
         isSelected: Bool = true
@@ -205,6 +212,7 @@ struct AICleanupEntry: Identifiable, Hashable, Sendable {
         self.id = id
         self.name = name
         self.path = path
+        self.extraPaths = extraPaths
         self.sizeBytes = sizeBytes
         self.ageDays = ageDays
         self.isSelected = isSelected

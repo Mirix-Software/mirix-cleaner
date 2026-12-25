@@ -191,15 +191,48 @@ struct InstalledApp: Identifiable, Sendable {
     }
 }
 
+enum CaskUpgradeResult: Sendable, Equatable {
+    case updated
+    case alreadyUpToDate
+    case cancelled
+    case failed(String)
+}
+
 struct AppUpdateItem: Identifiable, Sendable {
     let id: String
     let name: String
     let token: String
+    let upgradeToken: String
     let currentVersion: String
     let latestVersion: String
     let appPath: String?
     var isUpdating: Bool = false
     var isUpdated: Bool = false
+    var errorMessage: String? = nil
+
+    init(
+        id: String,
+        name: String,
+        token: String,
+        upgradeToken: String? = nil,
+        currentVersion: String,
+        latestVersion: String,
+        appPath: String?,
+        isUpdating: Bool = false,
+        isUpdated: Bool = false,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.token = token
+        self.upgradeToken = upgradeToken ?? token
+        self.currentVersion = currentVersion
+        self.latestVersion = latestVersion
+        self.appPath = appPath
+        self.isUpdating = isUpdating
+        self.isUpdated = isUpdated
+        self.errorMessage = errorMessage
+    }
 }
 
 struct StartupItem: Identifiable, Sendable {

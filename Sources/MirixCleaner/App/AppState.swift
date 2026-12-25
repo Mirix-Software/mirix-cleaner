@@ -885,12 +885,12 @@ final class AppState {
 
     func cleanSelectedAI() async {
         guard !aiIsCleaning, !aiIsScanning else { return }
-        let targets: [(name: String, path: String, sizeBytes: Int64)] = aiGroups.flatMap { group in
-            group.entries.filter(\.isSelected).map { ($0.name, $0.path, $0.sizeBytes) }
+        let selectedEntries: [AICleanupEntry] = aiGroups.flatMap { group in
+            group.entries.filter(\.isSelected)
         }
-        guard !targets.isEmpty else { return }
+        guard !selectedEntries.isEmpty else { return }
         aiIsCleaning = true
-        let res = await cleanService.cleanPaths(targets, moveToTrash: moveCachesToTrash) { _, _ in }
+        let res = await cleanService.cleanAIEntries(selectedEntries, moveToTrash: moveCachesToTrash) { _, _ in }
         recordCleaned(bytes: res.freedBytes)
         aiIsCleaning = false
         aiCompletionBanner = "Cleaned \(ByteFormatter.format(res.freedBytes)) across \(res.removedCount) items"
@@ -1181,18 +1181,55 @@ final class AppState {
     }
 
     func refreshUpdates() async {
+        guard !appUpdates.contains(where: \.isUpdating) else { return }
         isLoadingUpdates = true
-        appUpdates = await appsService.checkHomebrewUpdates()
+        let latest = await appsService.checkHomebrewUpdates()
         isLoadingUpdates = false
+        guard !appUpdates.contains(where: \.isUpdating) else { return }
+        appUpdates = latest
     }
 
     func upgradeAppUpdate(_ id: String) async {
-        guard let idx = appUpdates.firstIndex(where: { $0.id == id }) else { return }
+        guard !appUpdates.contains(where: \.isUpdating),
+              let idx = appUpdates.firstIndex(where: { $0.id == id }),
+              !appUpdates[idx].isUpdated else { return }
+        let item = appUpdates[idx]
         appUpdates[idx].isUpdating = true
-        let ok = await appsService.upgradeCask(token: appUpdates[idx].token)
+        appUpdates[idx].errorMessage = nil
+
+        let outcome = await appsService.upgradeCask(token: item.upgradeToken, displayName: item.name)
         if let i = appUpdates.firstIndex(where: { $0.id == id }) {
             appUpdates[i].isUpdating = false
-            appUpdates[i].isUpdated = ok
+            switch outcome {
+            case .updated:
+                appUpdates[i].isUpdated = true
+                appUpdates[i].errorMessage = nil
+                appsNotice = AppNotice(
+                    message: "Updated \(item.name) to \(item.latestVersion)",
+                    severity: .success
+                )
+            case .alreadyUpToDate:
+                appUpdates[i].isUpdated = true
+                appUpdates[i].errorMessage = nil
+                appsNotice = AppNotice(
+                    message: "\(item.name) is already up to date",
+                    severity: .success
+                )
+            case .cancelled:
+                appUpdates[i].isUpdated = false
+                appUpdates[i].errorMessage = nil
+                appsNotice = AppNotice(
+                    message: "Update for \(item.name) was cancelled",
+                    severity: .warning
+                )
+            case .failed(let message):
+                appUpdates[i].isUpdated = false
+                appUpdates[i].errorMessage = message
+                appsNotice = AppNotice(
+                    message: "Could not update \(item.name): \(message)",
+                    severity: .error
+                )
+            }
         }
     }
 
@@ -2230,6 +2267,7 @@ final class AppState {
         if isEmptyingTrash { return true }
         if aiIsCleaning { return true }
         if isRemovingApps { return true }
+        if appUpdates.contains(where: \.isUpdating) { return true }
         if case .running = optimizePhase { return true }
         return false
     }

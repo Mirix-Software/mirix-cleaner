@@ -248,7 +248,11 @@ struct AICleanupView: View {
                                 .foregroundStyle(Color.white.opacity(0.85))
                                 .frame(width: group.section == .sessions ? 340 : 185, alignment: .leading)
                                 .lineLimit(1)
-                            Text(ShellRunner.displayPath(entry.path))
+                            Text(
+                                entry.extraPaths.isEmpty
+                                    ? ShellRunner.displayPath(entry.path)
+                                    : "\(ShellRunner.displayPath(entry.path)) (+\(entry.extraPaths.count) more)"
+                            )
                                 .font(AppTheme.monoFont(size: 11))
                                 .foregroundStyle(Color.white.opacity(0.42))
                                 .lineLimit(1)

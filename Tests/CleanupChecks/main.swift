@@ -14,6 +14,7 @@ func check(_ name: String, _ isRight: Bool, _ note: @autoclosure () -> String = 
 }
 
 ReleaseNotesChecks.run()
+UpdateChecks.run()
 LeftoverChecks.run()
 ProjectChecks.run()
 SessionChecks.run()

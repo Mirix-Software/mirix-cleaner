@@ -27,6 +27,8 @@ final class CleanService: @unchecked Sendable {
         staleDays: Int = 30,
         buildDays: Int = 0,
         now: Date = Date(),
+        systemTmpPath: String = "/private/tmp",
+        systemCoreSimulatorCachesPath: String = "/Library/Developer/CoreSimulator/Caches",
         onProgress: @escaping @Sendable (String, Int64, Int) -> Void
     ) async -> [CleanCategory] {
         let effectiveStaleDays = max(1, staleDays)
@@ -90,7 +92,14 @@ final class CleanService: @unchecked Sendable {
             }
 
             group.addTask(priority: .userInitiated) {
-                let items = await Self.scanTempFiles(home: homePath, foldersInUse: foldersInUse, guardEngine: guardEngine, snapshot: snapshot)
+                let items = await Self.scanTempFiles(
+                    home: homePath,
+                    sysTmp: systemTmpPath,
+                    now: now,
+                    foldersInUse: foldersInUse,
+                    guardEngine: guardEngine,
+                    snapshot: snapshot
+                )
                 let cat = items.isEmpty ? nil : CleanCategory(
                     id: "temp_files",
                     title: "Temporary Files (/tmp)",
@@ -132,7 +141,7 @@ final class CleanService: @unchecked Sendable {
             }
 
             group.addTask(priority: .userInitiated) {
-                let result = await Self.scanBrowsers(home: homePath, guardEngine: guardEngine, snapshot: snapshot)
+                let result = await Self.scanBrowsers(home: homePath, now: now, guardEngine: guardEngine, snapshot: snapshot)
                 let cat = result.items.isEmpty ? nil : CleanCategory(
                     id: "browsers",
                     title: "Browsers",
@@ -146,7 +155,12 @@ final class CleanService: @unchecked Sendable {
             }
 
             group.addTask(priority: .userInitiated) {
-                let result = await Self.scanDeveloperTools(home: homePath, guardEngine: guardEngine, snapshot: snapshot)
+                let result = await Self.scanDeveloperTools(
+                    home: homePath,
+                    systemCoreSimulatorCachesPath: systemCoreSimulatorCachesPath,
+                    guardEngine: guardEngine,
+                    snapshot: snapshot
+                )
                 let cat = result.items.isEmpty ? nil : CleanCategory(
                     id: "developer_tools",
                     title: "Developer Tools",
@@ -160,7 +174,13 @@ final class CleanService: @unchecked Sendable {
             }
 
             group.addTask(priority: .userInitiated) {
-                let result = await Self.scanAppAndSandboxCaches(home: homePath, guardEngine: guardEngine, snapshot: snapshot)
+                let result = await Self.scanAppAndSandboxCaches(
+                    home: homePath,
+                    now: now,
+                    foldersInUse: foldersInUse,
+                    guardEngine: guardEngine,
+                    snapshot: snapshot
+                )
                 let cat = result.items.isEmpty ? nil : CleanCategory(
                     id: "app_caches",
                     title: "App & Sandbox Caches",
@@ -302,6 +322,7 @@ final class CleanService: @unchecked Sendable {
         moveToTrash: Bool,
         keepsUserData: Bool = false,
         quitting browsersToQuit: Set<String> = [],
+        now: Date = Date(),
         onProgress: @escaping @Sendable (String, Double) -> Void,
         passwordProvider: (@Sendable (Int) async -> String?)? = nil
     ) async -> (freedBytes: Int64, removedCount: Int, removedPaths: Set<String>, openBrowsers: [String], usedBuilds: [String]) {
@@ -375,6 +396,21 @@ final class CleanService: @unchecked Sendable {
                         nonTrashUserItems.append((item, isInstallerCategory, isICloudInstaller, staysInTrash))
                     }
 
+                case .removeStaleChildren:
+                    let norm = Self.normalizePath(item.path)
+                    guard seenPaths.insert(norm).inserted else { continue }
+                    guard Self.isDirectoryNoFollow(norm),
+                          !foldersInUse.contains(norm),
+                          guardEngine.allowsPath(
+                              norm,
+                              snapshot: snapshot,
+                              checkRunningOwner: true,
+                              checkLiveFiles: false
+                          ) else {
+                        continue
+                    }
+                    nonTrashUserItems.append((item, false, false, false))
+
                 case .simctlDeleteUnavailable, .brewCleanup, .dockerPrune, .goCleanCache, .goCleanModCache, .tmutilDelete:
                     toolItems.append(item)
                 }
@@ -413,6 +449,33 @@ final class CleanService: @unchecked Sendable {
                     let progress = Double(workDone + index) / Double(totalWork)
                     onProgress(item.name, progress)
 
+                    let shouldTrash = entry.staysInTrash || keepsInTrash
+                    if case .removeStaleChildren(let olderThan) = item.action {
+                        guard Self.isDirectoryNoFollow(norm),
+                              !foldersInUse.contains(norm),
+                              guardEngine.allowsPath(
+                                  norm,
+                                  snapshot: snapshot,
+                                  checkRunningOwner: true,
+                                  checkLiveFiles: false
+                              ) else {
+                            continue
+                        }
+                        let cleaned = Self.removeStaleContainerTmpChildren(
+                            in: norm,
+                            olderThanSeconds: olderThan,
+                            now: now,
+                            foldersInUse: foldersInUse,
+                            guardEngine: guardEngine,
+                            moveToTrash: shouldTrash
+                        )
+                        if cleaned.removedCount > 0 {
+                            freed += cleaned.freedBytes
+                            removed.append(item.path)
+                        }
+                        continue
+                    }
+
                     guard Self.lstatExists(norm) else { continue }
                     guard guardEngine.allowsPath(
                         norm,
@@ -426,7 +489,6 @@ final class CleanService: @unchecked Sendable {
                         continue
                     }
 
-                    let shouldTrash = entry.staysInTrash || keepsInTrash
                     let outcome = ShellRunner.removeItemReturningTrashedPath(atPath: norm, moveToTrash: shouldTrash)
                     if !Self.lstatExists(norm) {
                         freed += item.sizeBytes
@@ -726,35 +788,90 @@ final class CleanService: @unchecked Sendable {
         moveToTrash: Bool,
         onProgress: @escaping @Sendable (String, Double) -> Void
     ) async -> (freedBytes: Int64, removedCount: Int) {
+        let entries = items.map { AICleanupEntry(name: $0.name, path: $0.path, sizeBytes: $0.sizeBytes, isSelected: true) }
+        return await cleanAIEntries(entries, moveToTrash: moveToTrash, onProgress: onProgress)
+    }
+
+    func cleanAIEntries(
+        _ entries: [AICleanupEntry],
+        moveToTrash: Bool,
+        now: Date = Date(),
+        onProgress: @escaping @Sendable (String, Double) -> Void
+    ) async -> (freedBytes: Int64, removedCount: Int) {
         let homePath = self.home
         let snapshot = await RunningAppSnapshot.capture()
+        let foldersInUse = await Self.foldersInUse(home: homePath)
         let guardEngine = SafeDeleteGuard(home: homePath)
 
         return await Task.detached(priority: .userInitiated) {
             var freed: Int64 = 0
             var removed = 0
-            let total = max(items.count, 1)
+            let total = max(entries.count, 1)
 
-            for (idx, item) in items.enumerated() {
-                onProgress(item.name, Double(idx) / Double(total))
-                let norm = Self.normalizePath(item.path)
-                guard Self.lstatExists(norm) else { continue }
-                let isTrashItem = Self.isInsideTrash(norm, home: homePath)
+            for (idx, entry) in entries.enumerated() {
+                onProgress(entry.name, Double(idx) / Double(total))
+                var entryRemovedAny = false
+                let paths = entry.allPaths
+                let useBatchedTrash = moveToTrash && paths.count > 10
+                let fm = FileManager.default
+                let batchDir = useBatchedTrash
+                    ? fm.temporaryDirectory.appendingPathComponent("mirix-ai-\(UUID().uuidString)", isDirectory: true)
+                    : nil
+                let createdBatch = batchDir.map { (try? fm.createDirectory(at: $0, withIntermediateDirectories: true)) != nil } ?? false
+                var staged: [(src: String, dst: String, size: Int64)] = []
 
-                guard guardEngine.allowsPath(
-                    norm,
-                    snapshot: snapshot,
-                    allowExplicitAICleanupSubpaths: true,
-                    allowLocalICloudInstaller: false,
-                    checkRunningOwner: true,
-                    checkLiveFiles: !isTrashItem
-                ) else {
-                    continue
+                for (pIdx, rawPath) in paths.enumerated() {
+                    let norm = Self.normalizePath(rawPath)
+                    guard Self.lstatExists(norm) else { continue }
+                    let isTrashItem = Self.isInsideTrash(norm, home: homePath)
+
+                    let brainConvDir = SafeDeleteGuard.antigravityBrainConversationDir(for: norm, home: homePath)
+                    if let brainConvDir {
+                        guard !foldersInUse.contains(brainConvDir),
+                              Self.isDirectoryStale(atPath: brainConvDir, olderThanSeconds: Self.daySeconds, now: now) else {
+                            continue
+                        }
+                    }
+
+                    guard guardEngine.allowsPath(
+                        norm,
+                        snapshot: snapshot,
+                        allowExplicitAICleanupSubpaths: true,
+                        allowLocalICloudInstaller: false,
+                        checkRunningOwner: brainConvDir == nil,
+                        checkLiveFiles: !isTrashItem
+                    ) else {
+                        continue
+                    }
+
+                    let actualSize = paths.count == 1
+                        ? entry.sizeBytes
+                        : FastDiskScanner.directorySizeSingleThread(atPath: norm)
+
+                    if createdBatch, let batchDir, !isTrashItem {
+                        let leaf = (norm as NSString).lastPathComponent
+                        let prefix = brainConvDir.map { String(($0 as NSString).lastPathComponent.prefix(8)) } ?? "\(pIdx)"
+                        let dest = batchDir.appendingPathComponent("\(prefix)-\(pIdx)-\(leaf)").path
+                        if rename(norm, dest) == 0 {
+                            staged.append((norm, dest, actualSize))
+                            continue
+                        }
+                    }
+
+                    _ = ShellRunner.removeItem(atPath: norm, moveToTrash: moveToTrash && !isTrashItem)
+                    if !Self.lstatExists(norm) {
+                        freed += actualSize
+                        entryRemovedAny = true
+                    }
                 }
-
-                _ = ShellRunner.removeItem(atPath: norm, moveToTrash: moveToTrash && !isTrashItem)
-                if !Self.lstatExists(norm) {
-                    freed += item.sizeBytes
+                if createdBatch, let batchDir {
+                    let batchResult = Self.trashStagedBatch(staged, batchDir: batchDir)
+                    if batchResult.removedCount > 0 {
+                        freed += batchResult.freedBytes
+                        entryRemovedAny = true
+                    }
+                }
+                if entryRemovedAny {
                     removed += 1
                 }
             }
@@ -762,11 +879,12 @@ final class CleanService: @unchecked Sendable {
         }.value
     }
 
-    func scanAICleanup(olderThanDays: Int) async -> (toolCount: Int, groups: [AICleanupGroup]) {
+    func scanAICleanup(olderThanDays: Int, now: Date = Date()) async -> (toolCount: Int, groups: [AICleanupGroup]) {
         let effectiveDays = max(1, olderThanDays)
         let unusedThresholdDays = max(effectiveDays, 30)
         let homePath = self.home
         let snapshot = await RunningAppSnapshot.capture()
+        let foldersInUse = await Self.foldersInUse(home: homePath)
         let guardEngine = SafeDeleteGuard(home: homePath)
 
         return await Task.detached(priority: .userInitiated) {
@@ -780,8 +898,6 @@ final class CleanService: @unchecked Sendable {
             var oldSessionEntries: [AICleanupEntry] = []
             var worktreeEntries: [AICleanupEntry] = []
             var unusedToolGroups: [AICleanupGroup] = []
-
-            let now = Date()
 
             var aiCacheTargets: [(tool: String, label: String, path: String, isSelected: Bool)] = []
             func appendElectronCaches(tool: String, appDirName: String, includeCachedData: Bool = true, includeDawn: Bool = true, includeSentry: Bool = false) {
@@ -952,6 +1068,21 @@ final class CleanService: @unchecked Sendable {
                 }
             }
 
+            // Antigravity raw command logs (.system_generated/{steps,tasks}) and .tempmediaStorage
+            // in idle conversations (24h+), keeping chats, transcripts, and markdown artifacts intact.
+            let antigravityBrainEntries = Self.scanAntigravityBrainCaches(
+                home: homePath,
+                guardEngine: guardEngine,
+                snapshot: snapshot,
+                foldersInUse: foldersInUse,
+                now: now
+            )
+            if !antigravityBrainEntries.isEmpty {
+                detectedTools.insert("Antigravity")
+                cacheToolNames.insert("Antigravity")
+                cacheEntries.append(contentsOf: antigravityBrainEntries)
+            }
+
             let aiToolRoots: [(name: String, path: String, protectedRoot: Bool)] = [
                 ("Claude Code", "\(homePath)/.claude", true),
                 ("Codex", "\(homePath)/.codex", true),
@@ -1008,6 +1139,7 @@ final class CleanService: @unchecked Sendable {
 
             // Old AI sessions (unchecked by default, filtered by effectiveDays using real file timestamps).
             var titles = AISessionTitles()
+            var seenClaudeSessionDirs = Set<String>()
             for store in AISessionStore.all {
                 let sessions = store.sessions(in: homePath)
                 if !sessions.isEmpty { detectedTools.insert(store.tool) }
@@ -1020,16 +1152,83 @@ final class CleanService: @unchecked Sendable {
                         allowLocalICloudInstaller: false,
                         checkRunningOwner: true
                     ) else { continue }
-                    guard let days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3), days >= effectiveDays else { continue }
-                    let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
+                    guard var days = Self.latestModificationAgeDays(of: full, now: now, maxDepth: 3), days >= effectiveDays else { continue }
+                    var size = FastDiskScanner.directorySizeSingleThread(atPath: full)
+                    var extraPaths: [String] = []
+
+                    // Claude Code keeps subagents and tool-results in a sibling <session-uuid>/ directory.
+                    if store.tool == "Claude Code", full.hasSuffix(".jsonl") {
+                        let siblingDir = Self.normalizePath((full as NSString).deletingPathExtension)
+                        let siblingName = (siblingDir as NSString).lastPathComponent
+                        if UUID(uuidString: siblingName) != nil,
+                           Self.isDirectoryNoFollow(siblingDir) {
+                            seenClaudeSessionDirs.insert(siblingDir.lowercased())
+                            guard guardEngine.allowsPath(
+                                siblingDir,
+                                snapshot: snapshot,
+                                allowExplicitAICleanupSubpaths: true,
+                                allowLocalICloudInstaller: false,
+                                checkRunningOwner: true
+                            ) else { continue }
+                            guard let siblingDays = Self.latestModificationAgeDays(of: siblingDir, now: now, maxDepth: 4, failSafeOnMaxDepth: true) else {
+                                continue
+                            }
+                            days = min(days, siblingDays)
+                            guard days >= effectiveDays else { continue }
+                            size += FastDiskScanner.directorySizeSingleThread(atPath: siblingDir)
+                            extraPaths.append(siblingDir)
+                        }
+                    }
+
                     guard size > store.smallest else { continue }
                     oldSessionEntries.append(AICleanupEntry(
                         name: "\(store.label) · \(titles.title(of: full) ?? (full as NSString).lastPathComponent)",
                         path: full,
+                        extraPaths: extraPaths,
                         sizeBytes: size,
                         ageDays: days,
                         isSelected: false
                     ))
+                }
+            }
+
+            // Orphaned Claude session UUID directories left behind after their .jsonl was already deleted.
+            let claudeProjectsRoot = "\(homePath)/.claude/projects"
+            if Self.isDirectoryNoFollow(claudeProjectsRoot),
+               let projects = try? fm.contentsOfDirectory(atPath: claudeProjectsRoot) {
+                for project in projects where !project.hasPrefix(".") && project != "memory" {
+                    let projectPath = "\(claudeProjectsRoot)/\(project)"
+                    guard Self.isDirectoryNoFollow(projectPath),
+                          let entries = try? fm.contentsOfDirectory(atPath: projectPath) else { continue }
+                    for entry in entries where !entry.hasPrefix(".") && entry != "memory" {
+                        guard UUID(uuidString: entry) != nil else { continue }
+                        let dirPath = Self.normalizePath("\(projectPath)/\(entry)")
+                        guard !seenClaudeSessionDirs.contains(dirPath.lowercased()),
+                              Self.isDirectoryNoFollow(dirPath),
+                              !Self.lstatExists("\(dirPath).jsonl") else { continue }
+                        let hasSessionContent = Self.isDirectoryNoFollow("\(dirPath)/subagents")
+                            || Self.isDirectoryNoFollow("\(dirPath)/tool-results")
+                        guard hasSessionContent else { continue }
+                        guard guardEngine.allowsPath(
+                            dirPath,
+                            snapshot: snapshot,
+                            allowExplicitAICleanupSubpaths: true,
+                            allowLocalICloudInstaller: false,
+                            checkRunningOwner: true
+                        ) else { continue }
+                        guard let days = Self.latestModificationAgeDays(of: dirPath, now: now, maxDepth: 4, failSafeOnMaxDepth: true),
+                              days >= effectiveDays else { continue }
+                        let size = FastDiskScanner.directorySizeSingleThread(atPath: dirPath)
+                        guard size > 10_000 else { continue }
+                        detectedTools.insert("Claude Code")
+                        oldSessionEntries.append(AICleanupEntry(
+                            name: "Claude · orphan session (\(entry.prefix(8)))",
+                            path: dirPath,
+                            sizeBytes: size,
+                            ageDays: days,
+                            isSelected: false
+                        ))
+                    }
                 }
             }
 
@@ -1582,6 +1781,46 @@ final class CleanService: @unchecked Sendable {
             return (patterns, loadFailed)
         }
 
+        /// Matches only regenerable raw command logs and temp media inside an Antigravity brain UUID folder:
+        /// `<brainRoot>/<uuid>/.system_generated/{steps,tasks}` or `<brainRoot>/<uuid>/.tempmediaStorage`.
+        /// Never matches conversations, markdown artifacts, transcripts, or scratch.
+        static func antigravityBrainConversationDir(for rawPath: String, home: String) -> String? {
+            let norm = CleanService.normalizePath(rawPath)
+            let normHome = CleanService.normalizePath(home)
+            let lowerPath = norm.lowercased()
+            let lowerHome = normHome.lowercased()
+            let allowedSuffixes = [
+                "/.system_generated/steps",
+                "/.system_generated/tasks",
+                "/.tempmediastorage"
+            ]
+            guard let matchedSuffix = allowedSuffixes.first(where: { lowerPath.hasSuffix($0) }) else {
+                return nil
+            }
+            let convLower = String(lowerPath.dropLast(matchedSuffix.count))
+            let convOriginal = String(norm.dropLast(matchedSuffix.count))
+            let uuidPart = (convLower as NSString).lastPathComponent
+            guard UUID(uuidString: uuidPart) != nil else { return nil }
+            let brainLower = (convLower as NSString).deletingLastPathComponent
+
+            if brainLower == "\(lowerHome)/.gemini/antigravity/brain" {
+                return convOriginal
+            }
+            let t3Prefix = "\(lowerHome)/.t3/userdata/providers/antigravity/"
+            if brainLower.hasPrefix(t3Prefix) && brainLower.hasSuffix("/antigravity-acp/brain") {
+                let profile = String(brainLower.dropFirst(t3Prefix.count).dropLast("/antigravity-acp/brain".count))
+                if !profile.isEmpty && !profile.contains("/") && !profile.hasPrefix(".") {
+                    return convOriginal
+                }
+            }
+            return nil
+        }
+
+        func isUserWhitelisted(_ rawPath: String) -> Bool {
+            guard !userWhitelistPatterns.isEmpty else { return false }
+            return Self.matchesAnyPattern(lowerPath: CleanService.normalizePath(rawPath).lowercased(), lowerPatterns: userWhitelistPatterns)
+        }
+
         func allowsPath(
             _ rawPath: String,
             snapshot: RunningAppSnapshot,
@@ -1705,10 +1944,14 @@ final class CleanService: @unchecked Sendable {
                 for root in aiAgentUserDataRoots where root.hasPrefix(lowerPath + "/") {
                     return false
                 }
-                // Unconditionally block non-rebuildable AI state/history/auth roots.
-                for root in unconditionallyBlockedAIRoots {
-                    if lowerPath == root || lowerPath.hasPrefix(root + "/") || root.hasPrefix(lowerPath + "/") {
-                        return false
+                // Unconditionally block non-rebuildable AI state/history/auth roots,
+                // except explicitly scoped Antigravity raw command logs & temp media inside brain/<uuid>/.
+                let isAllowedAntigravityBrainCache = Self.antigravityBrainConversationDir(for: path, home: home) != nil
+                if !isAllowedAntigravityBrainCache {
+                    for root in unconditionallyBlockedAIRoots {
+                        if lowerPath == root || lowerPath.hasPrefix(root + "/") || root.hasPrefix(lowerPath + "/") {
+                            return false
+                        }
                     }
                 }
                 // Unconditionally block ~/.codex/state_*.sqlite* and ~/.t3/userdata/statev2.sqlite* and conversation_summaries.db*.
@@ -1723,7 +1966,7 @@ final class CleanService: @unchecked Sendable {
                 }
 
                 // Inside aiAgentUserDataRoots, permit only strict safe cache subpaths, scoped session/worktree descendants,
-                // or regular *.jsonl transcripts directly inside ~/.claude/projects/<project>/ (never memory/ or settings).
+                // Antigravity raw command logs/temp media, or Claude transcripts & their sibling UUID session dirs (never memory/).
                 let touchesProtectedAIRoot = aiAgentUserDataRoots.contains {
                     lowerPath == $0 || lowerPath.hasPrefix($0 + "/")
                 }
@@ -1736,19 +1979,24 @@ final class CleanService: @unchecked Sendable {
                     }
                     let claudeProjectsPrefix = "\(lowerHome)/.claude/projects/"
                     let isAllowedClaudeTranscript: Bool = {
-                        guard mode == S_IFREG,
-                              lowerPath.hasPrefix(claudeProjectsPrefix),
-                              lowerName.hasSuffix(".jsonl") else {
-                            return false
-                        }
+                        guard lowerPath.hasPrefix(claudeProjectsPrefix) else { return false }
                         let tail = String(lowerPath.dropFirst(claudeProjectsPrefix.count))
                         let tailParts = tail.split(separator: "/")
-                        return tailParts.count == 2 && tailParts[0] != "memory"
+                        guard tailParts.count == 2, tailParts[0] != "memory", tailParts[1] != "memory" else {
+                            return false
+                        }
+                        if mode == S_IFREG && lowerName.hasSuffix(".jsonl") {
+                            return true
+                        }
+                        if mode == S_IFDIR && UUID(uuidString: lowerName) != nil {
+                            return true
+                        }
+                        return false
                     }()
                     let isAllowedGeminiPath = ["chats/session-*", "logs"].contains {
                         fnmatch("\(lowerHome)/.gemini/tmp/*/\($0)", lowerPath, FNM_PATHNAME) == 0
                     }
-                    if !isAllowedCache && !isAllowedSessionOrWorktree && !isAllowedClaudeTranscript && !isAllowedGeminiPath {
+                    if !isAllowedCache && !isAllowedSessionOrWorktree && !isAllowedClaudeTranscript && !isAllowedGeminiPath && !isAllowedAntigravityBrainCache {
                         return false
                     }
                 }
@@ -1821,12 +2069,19 @@ final class CleanService: @unchecked Sendable {
                 }
             }
 
-            // Password managers.
-            for token in Self.passwordManagerTokens {
-                if lowerName.contains(token)
-                    || lowerComponents.contains(where: { $0.contains(token) })
-                    || (lowerContainerID?.contains(token) == true) {
-                    return false
+            // Password managers (never block downloaded installer archives inside Homebrew's download cache).
+            let brewDownloadsPrefix = "\(lowerHome)/library/caches/homebrew/downloads/"
+            let isHomebrewDownloadArchive = mode == S_IFREG
+                && lowerPath.hasPrefix(brewDownloadsPrefix)
+                && !lowerPath.dropFirst(brewDownloadsPrefix.count).contains("/")
+                && !lowerName.hasSuffix(".incomplete")
+            if !isHomebrewDownloadArchive {
+                for token in Self.passwordManagerTokens {
+                    if lowerName.contains(token)
+                        || lowerComponents.contains(where: { $0.contains(token) })
+                        || (lowerContainerID?.contains(token) == true) {
+                        return false
+                    }
                 }
             }
 
@@ -1985,18 +2240,19 @@ final class CleanService: @unchecked Sendable {
 
     private static func scanTempFiles(
         home: String,
+        sysTmp: String = "/private/tmp",
+        now: Date = Date(),
         foldersInUse: FoldersInUse,
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
     ) async -> [CleanItem] {
         let fm = FileManager.default
-        let now = Date()
         let tenMinutes: TimeInterval = 600
         let sixtyMinutes: TimeInterval = 3600
+        let claudeTmpDirName = "claude-\(geteuid())"
         var pending: [(name: String, path: String, detail: String, requiresAdmin: Bool, minBytes: Int64)] = []
 
         // 1. /private/tmp direct children
-        let sysTmp = "/private/tmp"
         if isDirectoryNoFollow(sysTmp), let entries = try? fm.contentsOfDirectory(atPath: sysTmp) {
             for entry in entries {
                 if entry.hasPrefix(".") || entry.hasPrefix("com.apple.launchd.") || entry == "powerlog" {
@@ -2012,7 +2268,38 @@ final class CleanService: @unchecked Sendable {
                 let minAge = st.st_uid != geteuid() ? daySeconds : tenMinutes
                 let age = ageSeconds(of: full, now: now)
                 if mode == S_IFDIR {
-                    guard !foldersInUse.contains(full), isDirectoryStale(atPath: full, olderThanSeconds: minAge, now: now) else { continue }
+                    let wholeDirStale = !foldersInUse.contains(full) && isDirectoryStale(atPath: full, olderThanSeconds: minAge, now: now)
+                    if !wholeDirStale {
+                        // Claude Code stores per-project/session scratch dirs under /private/tmp/claude-<uid>/.
+                        // While one session is active, inspect older inactive project/session subfolders inside.
+                        if entry == claudeTmpDirName, st.st_uid == geteuid(),
+                           let projects = try? fm.contentsOfDirectory(atPath: full) {
+                            for project in projects where !project.hasPrefix(".") {
+                                let projPath = normalizePath("\(full)/\(project)")
+                                guard isDirectoryNoFollow(projPath) else { continue }
+                                if !foldersInUse.contains(projPath),
+                                   isDirectoryStale(atPath: projPath, olderThanSeconds: sixtyMinutes, now: now),
+                                   guardEngine.allowsPath(projPath, snapshot: snapshot, checkRunningOwner: false, checkLiveFiles: true) {
+                                    let projAge = ageSeconds(of: projPath, now: now)
+                                    pending.append(("Claude Temp · \(project)", projPath, "\(projPath) · \(formatAge(seconds: projAge))", false, 100_000))
+                                    continue
+                                }
+                                guard let sessions = try? fm.contentsOfDirectory(atPath: projPath) else { continue }
+                                for session in sessions where !session.hasPrefix(".") {
+                                    let sessPath = normalizePath("\(projPath)/\(session)")
+                                    guard isDirectoryNoFollow(sessPath),
+                                          !foldersInUse.contains(sessPath),
+                                          isDirectoryStale(atPath: sessPath, olderThanSeconds: sixtyMinutes, now: now),
+                                          guardEngine.allowsPath(sessPath, snapshot: snapshot, checkRunningOwner: false, checkLiveFiles: true) else {
+                                        continue
+                                    }
+                                    let sessAge = ageSeconds(of: sessPath, now: now)
+                                    pending.append(("Claude Session Temp · \(session)", sessPath, "\(sessPath) · \(formatAge(seconds: sessAge))", false, 100_000))
+                                }
+                            }
+                        }
+                        continue
+                    }
                 } else {
                     guard age >= minAge else { continue }
                 }
@@ -2085,7 +2372,8 @@ final class CleanService: @unchecked Sendable {
 
         func owns(_ path: String) -> Bool {
             let lowerPath = path.lowercased()
-            return (cacheRoots + supportRoots).contains { root in
+            let sparkleRoots = claimCacheParents.map { "\($0)/org.sparkle-project.Sparkle" }
+            return (cacheRoots + supportRoots + sparkleRoots).contains { root in
                 let lowerRoot = root.lowercased()
                 return lowerPath == lowerRoot || lowerPath.hasPrefix(lowerRoot + "/")
             }
@@ -2265,6 +2553,11 @@ final class CleanService: @unchecked Sendable {
                     continue
                 }
                 let cache = "\(home)/Library/Caches\(path.dropFirst(support.count))"
+                let parentCache = (cache as NSString).deletingLastPathComponent
+                let leafName = (cache as NSString).lastPathComponent
+                let claimParents = (["Chromium", "User Data"].contains(leafName) && parentCache != "\(home)/Library/Caches")
+                    ? [cache, parentCache]
+                    : [cache]
                 specs.append(BrowserSpec(
                     name: browserName(folder: path.dropFirst(support.count)),
                     bundleIDs: [],
@@ -2272,7 +2565,7 @@ final class CleanService: @unchecked Sendable {
                     cacheRoots: [cache],
                     supportRoots: [path],
                     isFirefoxFamily: isFirefox,
-                    claimCacheParents: [cache]
+                    claimCacheParents: claimParents
                 ))
             }
         }
@@ -2282,7 +2575,7 @@ final class CleanService: @unchecked Sendable {
     /// "Google/Chrome Beta" is Chrome Beta, "com.operasoftware.OperaGX" is OperaGX.
     private static func browserName(folder: Substring) -> String {
         let parts = folder.split(separator: "/").map(String.init)
-        let name = parts.last { !["User Data", "browser-data", "host"].contains($0) } ?? ""
+        let name = parts.last { !["User Data", "browser-data", "host", "Chromium"].contains($0) } ?? parts.last ?? ""
         let words = name.split(separator: ".")
         return words.count > 2 ? String(words[words.count - 1]) : name
     }
@@ -2422,7 +2715,8 @@ final class CleanService: @unchecked Sendable {
         }
         if lowerPath.hasPrefix("\(lowerHome)/library/developer/xcode/deriveddata")
             || lowerPath.hasPrefix("\(lowerHome)/library/caches/com.apple.dt.xcode")
-            || lowerPath.hasPrefix("\(lowerHome)/library/developer/coresimulator/caches") {
+            || lowerPath.hasPrefix("\(lowerHome)/library/developer/coresimulator/caches")
+            || lowerPath.hasPrefix("/library/developer/coresimulator/caches") {
             return snapshot.isAnyRunning(bundleIDs: ["com.apple.dt.Xcode"], names: ["Xcode", "xcodebuild", "Simulator"])
         }
         if lowerPath.hasPrefix("\(lowerHome)/.docker/buildx/cache") {
@@ -2456,6 +2750,7 @@ final class CleanService: @unchecked Sendable {
 
     private static func scanBrowsers(
         home: String,
+        now: Date = Date(),
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
     ) async -> (items: [CleanItem], claimedPrefixes: Set<String>) {
@@ -2471,6 +2766,15 @@ final class CleanService: @unchecked Sendable {
             "GraphiteDawnCache",
             "ShaderCache",
             "Crashpad/completed"
+        ]
+        let firefoxCacheLeaves = [
+            "cache2",
+            "startupCache",
+            "thumbnails",
+            "OfflineCache",
+            "safebrowsing",
+            "jumpListCache",
+            "shader-cache"
         ]
 
         var claimed = Set<String>()
@@ -2492,12 +2796,47 @@ final class CleanService: @unchecked Sendable {
                 if let children = try? fm.contentsOfDirectory(atPath: cRoot), !children.isEmpty {
                     for child in children where !child.hasPrefix(".") {
                         let full = "\(cRoot)/\(child)"
+                        // Firefox-family profiles store remote-settings SQLite sidecars (.sql-wal/.sql-shm)
+                        // beside cache2/startupCache, so target regenerable per-profile cache subfolders instead
+                        // of rejecting the whole Profiles directory.
+                        if spec.isFirefoxFamily, child == "Profiles", isDirectoryNoFollow(full) {
+                            if let profiles = try? fm.contentsOfDirectory(atPath: full) {
+                                for prof in profiles where !prof.hasPrefix(".") {
+                                    let profDir = "\(full)/\(prof)"
+                                    guard isDirectoryNoFollow(profDir) else { continue }
+                                    let profParts = prof.split(separator: ".", maxSplits: 1)
+                                    let profLabel = profParts.count == 2 ? String(profParts[1]) : prof
+                                    for leaf in firefoxCacheLeaves {
+                                        let leafPath = "\(profDir)/\(leaf)"
+                                        guard lstatExists(leafPath), !isSymlink(leafPath),
+                                              guardEngine.allowsPath(leafPath, snapshot: snapshot, checkRunningOwner: false) else {
+                                            continue
+                                        }
+                                        pending.append(("\(spec.name) (\(profLabel)) \(leaf)", leafPath, note + ShellRunner.displayPath(leafPath)))
+                                    }
+                                }
+                            }
+                            continue
+                        }
                         guard guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else {
                             continue
                         }
                         pending.append(("\(spec.name) · \(child)", full, note + ShellRunner.displayPath(full)))
                     }
                 }
+            }
+
+            // 1b. Sparkle update caches placed in claimed parent cache folders (e.g. Caches/<bundleID>/org.sparkle-project.Sparkle
+            // when cacheRoots points deeper into a Chromium/User Data subfolder). Wait 1h so active downloads are untouched.
+            let lowerCacheRoots = Set(spec.cacheRoots.map { normalizePath($0).lowercased() })
+            for parent in spec.claimCacheParents where !lowerCacheRoots.contains(normalizePath(parent).lowercased()) {
+                let sparkle = "\(parent)/org.sparkle-project.Sparkle"
+                guard isDirectoryNoFollow(sparkle),
+                      isDirectoryStale(atPath: sparkle, olderThanSeconds: 3600, now: now),
+                      guardEngine.allowsPath(sparkle, snapshot: snapshot, checkRunningOwner: false) else {
+                    continue
+                }
+                pending.append(("\(spec.name) · Sparkle Update Cache", sparkle, note + ShellRunner.displayPath(sparkle)))
             }
 
             // 2. Profile / support regenerable caches
@@ -2564,7 +2903,6 @@ final class CleanService: @unchecked Sendable {
         // 3. Incomplete downloads older than 24 hours in ~/Downloads.
         let downloadsDir = "\(home)/Downloads"
         let incompleteExts: Set<String> = ["download", "crdownload", "part"]
-        let now = Date()
         if !isSymlink(downloadsDir), let entries = try? fm.contentsOfDirectory(atPath: downloadsDir) {
             for entry in entries where !entry.hasPrefix(".") {
                 let ext = (entry as NSString).pathExtension.lowercased()
@@ -2605,6 +2943,8 @@ final class CleanService: @unchecked Sendable {
 
     private static func scanAppAndSandboxCaches(
         home: String,
+        now: Date = Date(),
+        foldersInUse: FoldersInUse,
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
     ) async -> (items: [CleanItem], claimedPrefixes: Set<String>) {
@@ -2738,25 +3078,55 @@ final class CleanService: @unchecked Sendable {
             }
         }
 
-        // 5. App sandbox container caches: ~/Library/Containers/*/Data/Library/Caches/* (>= 1 MB).
+        // 5. App sandbox container caches & stale temp files:
+        //    ~/Library/Containers/*/Data/Library/Caches/* (>= 1 MB) and ~/Library/Containers/*/Data/tmp/* (24h+, >= 1 MB).
         let containersDir = "\(home)/Library/Containers"
         var sandboxPending: [(name: String, path: String, detail: String)] = []
+        var sandboxTmpItems: [CleanItem] = []
         if !isSymlink(containersDir), let containers = try? fm.contentsOfDirectory(atPath: containersDir) {
             for container in containers where !container.hasPrefix(".") {
-                let lower = container.lowercased()
-                if lower == "com.apple.mail" || lower == "com.apple.finder" || lower == "com.apple.safari" || lower == "com.apple.notes" {
+                let containerRoot = "\(containersDir)/\(container)"
+                let metaID = containerMetadataIdentifier(forPath: containerRoot, home: home)?.lowercased()
+                let effectiveID = metaID ?? container.lowercased()
+                if effectiveID == "com.apple.mail" || effectiveID == "com.apple.finder" || effectiveID == "com.apple.safari" || effectiveID == "com.apple.notes" {
                     continue
                 }
-                if snapshot.isOwnerLikelyRunning(forIdentifier: container) {
+                if snapshot.isOwnerLikelyRunning(forIdentifier: container)
+                    || (metaID.map { snapshot.isOwnerLikelyRunning(forIdentifier: $0) } ?? false) {
                     continue
                 }
-                let containerCaches = "\(containersDir)/\(container)/Data/Library/Caches"
-                guard isDirectoryNoFollow(containerCaches),
-                      let entries = try? fm.contentsOfDirectory(atPath: containerCaches) else { continue }
-                for entry in entries where !entry.hasPrefix(".") {
-                    let full = "\(containerCaches)/\(entry)"
-                    guard guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else { continue }
-                    sandboxPending.append(("\(container) · \(entry)", full, ShellRunner.displayPath(full)))
+                let containerCaches = "\(containerRoot)/Data/Library/Caches"
+                if isDirectoryNoFollow(containerCaches),
+                   let entries = try? fm.contentsOfDirectory(atPath: containerCaches) {
+                    for entry in entries where !entry.hasPrefix(".") {
+                        let full = "\(containerCaches)/\(entry)"
+                        guard guardEngine.allowsPath(full, snapshot: snapshot, checkRunningOwner: false) else { continue }
+                        sandboxPending.append(("\(container) · \(entry)", full, ShellRunner.displayPath(full)))
+                    }
+                }
+                let containerTmp = normalizePath("\(containerRoot)/Data/tmp")
+                if isDirectoryNoFollow(containerTmp),
+                   !foldersInUse.contains(containerTmp),
+                   guardEngine.allowsPath(containerTmp, snapshot: snapshot, checkRunningOwner: true, checkLiveFiles: false) {
+                    let summary = staleContainerTmpSummary(
+                        in: containerTmp,
+                        olderThanSeconds: daySeconds,
+                        now: now,
+                        foldersInUse: foldersInUse,
+                        guardEngine: guardEngine
+                    )
+                    if summary.bytes >= 1_000_000, summary.count > 0 {
+                        let labelID = metaID ?? container
+                        sandboxTmpItems.append(CleanItem(
+                            name: "\(labelID) · Temp Files",
+                            path: containerTmp,
+                            sizeBytes: summary.bytes,
+                            detail: "\(summary.count) stale items (24h+) · \(ShellRunner.displayPath(containerTmp))",
+                            requiresAdmin: false,
+                            action: .removeStaleChildren(olderThanSeconds: daySeconds),
+                            isSelected: true
+                        ))
+                    }
                 }
             }
         }
@@ -2790,13 +3160,297 @@ final class CleanService: @unchecked Sendable {
                 isSelected: true
             ))
         }
+        items.append(contentsOf: sandboxTmpItems)
         return (items.sorted { $0.sizeBytes > $1.sizeBytes }, claimed)
+    }
+
+    private static func staleContainerTmpSummary(
+        in dirPath: String,
+        olderThanSeconds: TimeInterval,
+        now: Date,
+        foldersInUse: FoldersInUse,
+        guardEngine: SafeDeleteGuard
+    ) -> (bytes: Int64, count: Int) {
+        guard let dir = opendir(dirPath) else { return (0, 0) }
+        defer { closedir(dir) }
+        var totalBytes: Int64 = 0
+        var count = 0
+
+        while let entryPtr = readdir(dir) {
+            let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr -> String in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name.hasPrefix(".") || name == "TemporaryItems" { continue }
+            let full = "\(dirPath)/\(name)"
+            if guardEngine.isUserWhitelisted(full) { continue }
+            var st = stat()
+            guard lstat(full, &st) == 0 else { continue }
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFLNK || mode == S_IFSOCK || (st.st_flags & sfDataless) != 0 { continue }
+
+            if mode == S_IFDIR {
+                guard !foldersInUse.contains(full),
+                      isDirectoryStale(atPath: full, olderThanSeconds: olderThanSeconds, now: now),
+                      !containsLiveSocketOrActiveSQLite(atPath: full, maxDepth: 2) else {
+                    continue
+                }
+                totalBytes += FastDiskScanner.directorySizeSingleThread(atPath: full)
+                count += 1
+            } else if mode == S_IFREG {
+                let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+                guard (now.timeIntervalSince1970 - mtime) >= olderThanSeconds else { continue }
+                let lower = name.lowercased()
+                if lower.hasSuffix("-wal") || lower.hasSuffix("-shm") || lower.hasSuffix("-journal") { continue }
+                guard !fileHasActiveSQLiteSidecar(atPath: full) else { continue }
+                let blockBytes = Int64(st.st_blocks) * 512
+                totalBytes += blockBytes > 0 ? blockBytes : Int64(st.st_size)
+                count += 1
+            }
+        }
+        return (totalBytes, count)
+    }
+
+    private static func removeStaleContainerTmpChildren(
+        in dirPath: String,
+        olderThanSeconds: TimeInterval,
+        now: Date,
+        foldersInUse: FoldersInUse,
+        guardEngine: SafeDeleteGuard,
+        moveToTrash: Bool
+    ) -> (freedBytes: Int64, removedCount: Int) {
+        guard let dir = opendir(dirPath) else { return (0, 0) }
+        var candidates: [(path: String, name: String, size: Int64)] = []
+
+        while let entryPtr = readdir(dir) {
+            let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr -> String in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name.hasPrefix(".") || name == "TemporaryItems" { continue }
+            let full = "\(dirPath)/\(name)"
+            if guardEngine.isUserWhitelisted(full) { continue }
+            var st = stat()
+            guard lstat(full, &st) == 0 else { continue }
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFLNK || mode == S_IFSOCK || (st.st_flags & sfDataless) != 0 { continue }
+
+            if mode == S_IFDIR {
+                guard !foldersInUse.contains(full),
+                      isDirectoryStale(atPath: full, olderThanSeconds: olderThanSeconds, now: now),
+                      !containsLiveSocketOrActiveSQLite(atPath: full, maxDepth: 2) else {
+                    continue
+                }
+                let size = FastDiskScanner.directorySizeSingleThread(atPath: full)
+                candidates.append((full, name, size))
+            } else if mode == S_IFREG {
+                let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+                guard (now.timeIntervalSince1970 - mtime) >= olderThanSeconds else { continue }
+                let lower = name.lowercased()
+                if lower.hasSuffix("-wal") || lower.hasSuffix("-shm") || lower.hasSuffix("-journal") { continue }
+                guard !fileHasActiveSQLiteSidecar(atPath: full) else { continue }
+                let blockBytes = Int64(st.st_blocks) * 512
+                candidates.append((full, name, blockBytes > 0 ? blockBytes : Int64(st.st_size)))
+            }
+        }
+        closedir(dir)
+        guard !candidates.isEmpty else { return (0, 0) }
+
+        var freedBytes: Int64 = 0
+        var removedCount = 0
+
+        if moveToTrash {
+            let fm = FileManager.default
+            let containerName = ((dirPath as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+            let label = (containerName as NSString).lastPathComponent
+            let batchDir = fm.temporaryDirectory.appendingPathComponent("\(label)-tmp-\(UUID().uuidString)", isDirectory: true)
+            let createdBatch = (try? fm.createDirectory(at: batchDir, withIntermediateDirectories: true)) != nil
+            var staged: [(src: String, dst: String, size: Int64)] = []
+
+            for item in candidates {
+                if createdBatch {
+                    let dest = batchDir.appendingPathComponent(item.name).path
+                    if rename(item.path, dest) == 0 {
+                        staged.append((item.path, dest, item.size))
+                        continue
+                    }
+                }
+                _ = ShellRunner.removeItem(atPath: item.path, moveToTrash: true)
+                if !lstatExists(item.path) {
+                    freedBytes += item.size
+                    removedCount += 1
+                }
+            }
+            if createdBatch {
+                let batchResult = trashStagedBatch(staged, batchDir: batchDir)
+                freedBytes += batchResult.freedBytes
+                removedCount += batchResult.removedCount
+            }
+        } else {
+            for item in candidates {
+                _ = ShellRunner.removeItem(atPath: item.path, moveToTrash: false)
+                if !lstatExists(item.path) {
+                    freedBytes += item.size
+                    removedCount += 1
+                }
+            }
+        }
+        return (freedBytes, removedCount)
+    }
+
+    static func isPathOwnedByRunningProcess(path: String, home: String, runningProcessNames: Set<String>) -> Bool {
+        let lowerNames = Set(runningProcessNames.map { $0.lowercased() })
+        let snapshot = RunningAppSnapshot(
+            bundleIDs: [],
+            localizedNames: lowerNames,
+            executableNames: lowerNames,
+            processNames: lowerNames
+        )
+        let listed = browserSpecs(home: home)
+        return isPathOwnerRunning(
+            path: path,
+            home: home,
+            browsers: listed + unlistedBrowserSpecs(home: home, listed: listed),
+            snapshot: snapshot
+        )
+    }
+
+    static func trashStagedBatch(
+        _ staged: [(src: String, dst: String, size: Int64)],
+        batchDir: URL,
+        trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    ) -> (freedBytes: Int64, removedCount: Int) {
+        let fm = FileManager.default
+        guard !staged.isEmpty else {
+            try? fm.removeItem(at: batchDir)
+            return (0, 0)
+        }
+        do {
+            try trash(batchDir)
+            return (staged.reduce(0) { $0 + $1.size }, staged.count)
+        } catch {
+            for item in staged {
+                _ = rename(item.dst, item.src)
+            }
+            if ((try? fm.contentsOfDirectory(atPath: batchDir.path))?.isEmpty ?? false) {
+                try? fm.removeItem(at: batchDir)
+            }
+            return (0, 0)
+        }
+    }
+
+    private static func scanAntigravityBrainCaches(
+        home: String,
+        guardEngine: SafeDeleteGuard,
+        snapshot: RunningAppSnapshot,
+        foldersInUse: FoldersInUse,
+        now: Date
+    ) -> [AICleanupEntry] {
+        let fm = FileManager.default
+        var brainRoots: [String] = []
+        let standaloneBrain = "\(home)/.gemini/antigravity/brain"
+        if isDirectoryNoFollow(standaloneBrain) {
+            brainRoots.append(standaloneBrain)
+        }
+        let t3Antigravity = "\(home)/.t3/userdata/providers/antigravity"
+        if isDirectoryNoFollow(t3Antigravity),
+           let profiles = try? fm.contentsOfDirectory(atPath: t3Antigravity) {
+            for profile in profiles where !profile.hasPrefix(".") {
+                let candidate = "\(t3Antigravity)/\(profile)/antigravity-acp/brain"
+                if isDirectoryNoFollow(candidate) {
+                    brainRoots.append(candidate)
+                }
+            }
+        }
+
+        var logPaths: [String] = []
+        var logBytes: Int64 = 0
+        var logOldestDays = 0
+        var mediaPaths: [String] = []
+        var mediaBytes: Int64 = 0
+        var mediaOldestDays = 0
+
+        for brainRoot in brainRoots {
+            guard let convs = try? fm.contentsOfDirectory(atPath: brainRoot) else { continue }
+            for conv in convs where UUID(uuidString: conv) != nil {
+                let convDir = normalizePath("\(brainRoot)/\(conv)")
+                guard isDirectoryNoFollow(convDir),
+                      !foldersInUse.contains(convDir),
+                      isDirectoryStale(atPath: convDir, olderThanSeconds: daySeconds, now: now) else {
+                    continue
+                }
+                let convAge = ageInDays(of: convDir, now: now)
+                for rel in [".system_generated/steps", ".system_generated/tasks"] {
+                    let target = normalizePath("\(convDir)/\(rel)")
+                    guard isDirectoryNoFollow(target),
+                          guardEngine.allowsPath(
+                              target,
+                              snapshot: snapshot,
+                              allowExplicitAICleanupSubpaths: true,
+                              allowLocalICloudInstaller: false,
+                              checkRunningOwner: false,
+                              checkLiveFiles: true
+                          ) else {
+                        continue
+                    }
+                    let size = FastDiskScanner.directorySizeSingleThread(atPath: target)
+                    if size > 0 {
+                        logPaths.append(target)
+                        logBytes += size
+                        logOldestDays = max(logOldestDays, convAge)
+                    }
+                }
+                let mediaDir = normalizePath("\(convDir)/.tempmediaStorage")
+                if isDirectoryNoFollow(mediaDir),
+                   guardEngine.allowsPath(
+                       mediaDir,
+                       snapshot: snapshot,
+                       allowExplicitAICleanupSubpaths: true,
+                       allowLocalICloudInstaller: false,
+                       checkRunningOwner: false,
+                       checkLiveFiles: true
+                   ) {
+                    let size = FastDiskScanner.directorySizeSingleThread(atPath: mediaDir)
+                    if size > 0 {
+                        mediaPaths.append(mediaDir)
+                        mediaBytes += size
+                        mediaOldestDays = max(mediaOldestDays, convAge)
+                    }
+                }
+            }
+        }
+
+        var entries: [AICleanupEntry] = []
+        if let first = logPaths.first, logBytes > 1_000_000 {
+            entries.append(AICleanupEntry(
+                name: "Antigravity Command Output Logs",
+                path: first,
+                extraPaths: Array(logPaths.dropFirst()),
+                sizeBytes: logBytes,
+                ageDays: logOldestDays,
+                isSelected: false
+            ))
+        }
+        if let first = mediaPaths.first, mediaBytes > 1_000_000 {
+            entries.append(AICleanupEntry(
+                name: "Antigravity Temp Media",
+                path: first,
+                extraPaths: Array(mediaPaths.dropFirst()),
+                sizeBytes: mediaBytes,
+                ageDays: mediaOldestDays,
+                isSelected: false
+            ))
+        }
+        return entries
     }
 
     // MARK: - Category 4: Developer Tools & Package Caches
 
     private static func scanDeveloperTools(
         home: String,
+        systemCoreSimulatorCachesPath: String = "/Library/Developer/CoreSimulator/Caches",
         guardEngine: SafeDeleteGuard,
         snapshot: RunningAppSnapshot
     ) async -> (items: [CleanItem], claimedPrefixes: Set<String>) {
@@ -2890,6 +3544,16 @@ final class CleanService: @unchecked Sendable {
            let simCaches = try? fm.contentsOfDirectory(atPath: "\(home)/Library/Developer/CoreSimulator/Caches") {
             for entry in simCaches where !entry.hasPrefix(".") {
                 addTarget(name: "CoreSimulator Cache · \(entry)", path: "\(home)/Library/Developer/CoreSimulator/Caches/\(entry)")
+            }
+        }
+        let sfRestricted: UInt32 = 0x00080000
+        if !xcodeBusy, isDirectoryNoFollow(systemCoreSimulatorCachesPath),
+           let sysSimCaches = try? fm.contentsOfDirectory(atPath: systemCoreSimulatorCachesPath) {
+            for entry in sysSimCaches where !entry.hasPrefix(".") {
+                let full = normalizePath("\(systemCoreSimulatorCachesPath)/\(entry)")
+                var st = stat()
+                guard lstat(full, &st) == 0, (st.st_flags & sfRestricted) == 0 else { continue }
+                addTarget(name: "System CoreSimulator Cache · \(entry)", path: full)
             }
         }
         if isDirectoryNoFollow("\(home)/Library/Logs/CoreSimulator"),
@@ -4103,7 +4767,7 @@ final class CleanService: @unchecked Sendable {
 
     private static func executeToolAction(_ action: CleanItemAction) async -> Bool {
         switch action {
-        case .removePath:
+        case .removePath, .removeStaleChildren:
             return false
         case .simctlDeleteUnavailable:
             let res = await ShellRunner.run(executable: "/usr/bin/xcrun", arguments: ["simctl", "delete", "unavailable"], timeoutSeconds: 60)
