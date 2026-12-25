@@ -25,6 +25,7 @@ enum CleanPhase: Equatable, Sendable {
 
 enum CleanItemAction: Sendable, Hashable {
     case removePath
+    case removeStaleChildren(olderThanSeconds: TimeInterval)
     case simctlDeleteUnavailable
     case brewCleanup
     case dockerPrune

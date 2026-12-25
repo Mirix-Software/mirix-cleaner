@@ -26,8 +26,13 @@ enum CleanupChecks {
         await archivesWithOtherFiles()
         questionBeforeSelecting()
         await browserCaches()
+        await browserSparkleCaches()
         await openBrowsers()
         await openFirefox()
+        await homebrewPasswordManagerArchive()
+        await systemCoreSimulatorCache()
+        await containerTempFiles()
+        await claudeTmpSubfolders()
         await geminiFolder()
     }
 
@@ -269,6 +274,106 @@ enum CleanupChecks {
         check("cleanup: packages of installed updates", names == ["Downloaded Update · old"], "\(names)")
     }
 
+    private static func homebrewPasswordManagerArchive() async {
+        let mac = FixtureMac(home: home)
+        mac.file("~/Library/Caches/Homebrew/downloads/abc--Bitwarden-2026.11.2.dmg", Data(count: 250_000), daysAgo: 5)
+        mac.file("~/Library/Caches/Homebrew/downloads/def--1Password.dmg.incomplete", Data(count: 250_000), daysAgo: 5)
+        mac.file("~/Library/Application Support/Bitwarden/data.json", Data(count: 250_000), daysAgo: 400)
+        mac.file("~/Library/Caches/com.bitwarden.desktop/cache.bin", Data(count: 250_000), daysAgo: 400)
+        var found = await scan(mac)
+        let devItems = found.first { $0.id == "developer_tools" }?.items ?? []
+        let allPaths = found.flatMap(\.items).map(\.path)
+        check("cleanup: Homebrew download with password manager name is listed",
+              devItems.contains { $0.path.hasSuffix("/abc--Bitwarden-2026.11.2.dmg") }
+              && !allPaths.contains { $0.hasSuffix(".incomplete") }
+              && !allPaths.contains { $0.contains("/Application Support/Bitwarden") }
+              && !allPaths.contains { $0.contains("/com.bitwarden.desktop") },
+              "\(allPaths)")
+        select(&found) { $0.path.hasSuffix("/abc--Bitwarden-2026.11.2.dmg") }
+        _ = await clean(found, now: mac.now)
+        check("cleanup: Homebrew download archive removed, vault untouched",
+              !exists("\(home)/Library/Caches/Homebrew/downloads/abc--Bitwarden-2026.11.2.dmg")
+              && exists("\(home)/Library/Application Support/Bitwarden/data.json"))
+    }
+
+    private static func systemCoreSimulatorCache() async {
+        let mac = FixtureMac(home: home)
+        let fakeSysSim = "\(home)/fake-system-coresimulator-caches"
+        mac.file("~/fake-system-coresimulator-caches/dyld/runtime.map", Data(count: 300_000), daysAgo: 10)
+        let found = await CleanService().scanAllCategories(
+            staleDays: 30,
+            buildDays: 30,
+            now: mac.now,
+            systemCoreSimulatorCachesPath: fakeSysSim
+        ) { _, _, _ in }
+        let devItems = found.first { $0.id == "developer_tools" }?.items.filter { $0.path.hasPrefix(fakeSysSim) } ?? []
+        check("cleanup: system CoreSimulator cache is listed",
+              devItems.map(\.name) == ["System CoreSimulator Cache · dyld"], "\(devItems.map(\.name))")
+    }
+
+    private static func containerTempFiles() async {
+        for useTrash in [false, true] {
+            let mac = FixtureMac(home: home)
+            let base = "~/Library/Containers/com.zorblax.chat/Data/tmp"
+            mac.file("\(base)/old_image.png", Data(count: 1_400_000), daysAgo: 5)
+            mac.file("\(base)/old_dir/blob", Data(count: 600_000), daysAgo: 5)
+            mac.change("\(base)/old_dir", daysAgo: 5)
+            mac.file("\(base)/fresh.png", Data(count: 500_000), daysAgo: 0.2)
+            mac.file("\(base)/TemporaryItems/keep.dat", Data(count: 500_000), daysAgo: 10)
+            mac.file("\(base)/active.sqlite", Data(count: 100_000), daysAgo: 10)
+            mac.file("\(base)/active.sqlite-wal", Data(count: 100_000), daysAgo: 10)
+            // Protected containers must never appear.
+            mac.file("~/Library/Containers/com.apple.mail/Data/tmp/old.dat", Data(count: 2_000_000), daysAgo: 10)
+            mac.file("~/Library/Containers/com.bitwarden.desktop/Data/tmp/old.dat", Data(count: 2_000_000), daysAgo: 10)
+            var found = await scan(mac)
+            let tmpItems = found.first { $0.id == "app_caches" }?.items.filter { $0.path.hasSuffix("/Data/tmp") } ?? []
+            check("cleanup: container Data/tmp stale items listed (trash=\(useTrash))",
+                  tmpItems.map(\.name) == ["com.zorblax.chat · Temp Files"] && (tmpItems.first?.sizeBytes ?? 0) >= 1_900_000,
+                  "\(tmpItems.map { "\($0.name)=\($0.sizeBytes)" })")
+            select(&found) { $0.path.hasSuffix("/com.zorblax.chat/Data/tmp") }
+            let result = await CleanService().executeClean(categories: found, moveToTrash: useTrash, now: mac.now) { _, _ in }
+            check("cleanup: container Data/tmp removes only stale children (trash=\(useTrash))",
+                  result.freedBytes >= 1_900_000
+                  && exists("\(home)/Library/Containers/com.zorblax.chat/Data/tmp")
+                  && !exists("\(home)/Library/Containers/com.zorblax.chat/Data/tmp/old_image.png")
+                  && !exists("\(home)/Library/Containers/com.zorblax.chat/Data/tmp/old_dir")
+                  && exists("\(home)/Library/Containers/com.zorblax.chat/Data/tmp/fresh.png")
+                  && exists("\(home)/Library/Containers/com.zorblax.chat/Data/tmp/TemporaryItems/keep.dat")
+                  && exists("\(home)/Library/Containers/com.zorblax.chat/Data/tmp/active.sqlite")
+                  && exists("\(home)/Library/Containers/com.apple.mail/Data/tmp/old.dat")
+                  && exists("\(home)/Library/Containers/com.bitwarden.desktop/Data/tmp/old.dat"),
+                  "\(result)")
+        }
+    }
+
+    private static func claudeTmpSubfolders() async {
+        let mac = FixtureMac(home: home)
+        let fakeTmp = "\(home)/fake-sys-tmp"
+        let claudeRoot = "~/fake-sys-tmp/claude-\(geteuid())"
+        mac.file("\(claudeRoot)/old-project/s1/out.log", Data(count: 250_000), daysAgo: 3)
+        mac.change("\(claudeRoot)/old-project/s1", daysAgo: 3)
+        mac.change("\(claudeRoot)/old-project", daysAgo: 3)
+        mac.file("\(claudeRoot)/active-project/old-session/out.log", Data(count: 250_000), daysAgo: 2)
+        mac.change("\(claudeRoot)/active-project/old-session", daysAgo: 2)
+        mac.file("\(claudeRoot)/active-project/live-session/out.log", Data(count: 250_000), daysAgo: 0)
+        mac.change("\(claudeRoot)/active-project/live-session", daysAgo: 0)
+        mac.change("\(claudeRoot)/active-project", daysAgo: 0)
+        mac.change(claudeRoot, daysAgo: 0)
+
+        let found = await CleanService().scanAllCategories(
+            staleDays: 30,
+            buildDays: 30,
+            now: mac.now,
+            systemTmpPath: fakeTmp
+        ) { _, _, _ in }
+        let tmpItems = found.first { $0.id == "temp_files" }?.items.filter { $0.path.hasPrefix(fakeTmp) } ?? []
+        let names = tmpItems.map(\.name).sorted()
+        check("cleanup: stale Claude /tmp projects and sessions are listed while active stays",
+              names == ["Claude Session Temp · old-session", "Claude Temp · old-project"]
+              && tmpItems.allSatisfy { !$0.isSelected },
+              "\(names)")
+    }
+
     private static func questionBeforeDeleting() {
         func row(_ id: String, selected: Bool) -> CleanCategory {
             CleanCategory(id: id, title: id, subtitle: "", safetyNote: "", iconName: "", items: [
@@ -291,7 +396,14 @@ enum CleanupChecks {
     static func scan(_ mac: FixtureMac, buildDays: Int = 30) async -> [CleanCategory] {
         await CleanService().scanAllCategories(staleDays: 30, buildDays: buildDays, now: mac.now) { _, _, _ in }.map { category in
             var category = category
-            category.items.removeAll { $0.action != .removePath || !$0.path.hasPrefix(home + "/") }
+            category.items.removeAll { item in
+                let isSupportedAction: Bool
+                switch item.action {
+                case .removePath, .removeStaleChildren: isSupportedAction = true
+                default: isSupportedAction = false
+                }
+                return !isSupportedAction || !item.path.hasPrefix(home + "/")
+            }
             return category
         }
     }
@@ -304,8 +416,8 @@ enum CleanupChecks {
         }
     }
 
-    private static func clean(_ categories: [CleanCategory], keepsUserData: Bool = false) async -> (freedBytes: Int64, removedCount: Int) {
-        let result = await CleanService().executeClean(categories: categories, moveToTrash: true, keepsUserData: keepsUserData) { _, _ in }
+    private static func clean(_ categories: [CleanCategory], keepsUserData: Bool = false, now: Date = Date()) async -> (freedBytes: Int64, removedCount: Int) {
+        let result = await CleanService().executeClean(categories: categories, moveToTrash: true, keepsUserData: keepsUserData, now: now) { _, _ in }
         return (result.freedBytes, result.removedCount)
     }
 
