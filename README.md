@@ -34,6 +34,9 @@ Requires macOS 14.0 or newer on Apple Silicon.
 ### Clean
 ![Clean](docs/screenshots/clean.png)
 
+### Clean, from December 15 to January 14
+![Clean with snow, ornaments and a tree of stars](docs/screenshots/new-year.png)
+
 ### Apps
 ![Apps](docs/screenshots/apps.png)
 
