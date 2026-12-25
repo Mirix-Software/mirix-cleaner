@@ -818,7 +818,7 @@ final class CleanService: @unchecked Sendable {
                     ? fm.temporaryDirectory.appendingPathComponent("mirix-ai-\(UUID().uuidString)", isDirectory: true)
                     : nil
                 let createdBatch = batchDir.map { (try? fm.createDirectory(at: $0, withIntermediateDirectories: true)) != nil } ?? false
-                var movedIntoBatch = 0
+                var staged: [(src: String, dst: String, size: Int64)] = []
 
                 for (pIdx, rawPath) in paths.enumerated() {
                     let norm = Self.normalizePath(rawPath)
@@ -853,9 +853,7 @@ final class CleanService: @unchecked Sendable {
                         let prefix = brainConvDir.map { String(($0 as NSString).lastPathComponent.prefix(8)) } ?? "\(pIdx)"
                         let dest = batchDir.appendingPathComponent("\(prefix)-\(pIdx)-\(leaf)").path
                         if rename(norm, dest) == 0 {
-                            freed += actualSize
-                            entryRemovedAny = true
-                            movedIntoBatch += 1
+                            staged.append((norm, dest, actualSize))
                             continue
                         }
                     }
@@ -867,10 +865,10 @@ final class CleanService: @unchecked Sendable {
                     }
                 }
                 if createdBatch, let batchDir {
-                    if movedIntoBatch > 0 {
-                        _ = ShellRunner.removeItem(atPath: batchDir.path, moveToTrash: true)
-                    } else {
-                        try? fm.removeItem(at: batchDir)
+                    let batchResult = Self.trashStagedBatch(staged, batchDir: batchDir)
+                    if batchResult.removedCount > 0 {
+                        freed += batchResult.freedBytes
+                        entryRemovedAny = true
                     }
                 }
                 if entryRemovedAny {
@@ -2374,7 +2372,8 @@ final class CleanService: @unchecked Sendable {
 
         func owns(_ path: String) -> Bool {
             let lowerPath = path.lowercased()
-            return (cacheRoots + supportRoots + claimCacheParents).contains { root in
+            let sparkleRoots = claimCacheParents.map { "\($0)/org.sparkle-project.Sparkle" }
+            return (cacheRoots + supportRoots + sparkleRoots).contains { root in
                 let lowerRoot = root.lowercased()
                 return lowerPath == lowerRoot || lowerPath.hasPrefix(lowerRoot + "/")
             }
@@ -2716,7 +2715,8 @@ final class CleanService: @unchecked Sendable {
         }
         if lowerPath.hasPrefix("\(lowerHome)/library/developer/xcode/deriveddata")
             || lowerPath.hasPrefix("\(lowerHome)/library/caches/com.apple.dt.xcode")
-            || lowerPath.hasPrefix("\(lowerHome)/library/developer/coresimulator/caches") {
+            || lowerPath.hasPrefix("\(lowerHome)/library/developer/coresimulator/caches")
+            || lowerPath.hasPrefix("/library/developer/coresimulator/caches") {
             return snapshot.isAnyRunning(bundleIDs: ["com.apple.dt.Xcode"], names: ["Xcode", "xcodebuild", "Simulator"])
         }
         if lowerPath.hasPrefix("\(lowerHome)/.docker/buildx/cache") {
@@ -3267,15 +3267,13 @@ final class CleanService: @unchecked Sendable {
             let label = (containerName as NSString).lastPathComponent
             let batchDir = fm.temporaryDirectory.appendingPathComponent("\(label)-tmp-\(UUID().uuidString)", isDirectory: true)
             let createdBatch = (try? fm.createDirectory(at: batchDir, withIntermediateDirectories: true)) != nil
-            var movedIntoBatch = 0
+            var staged: [(src: String, dst: String, size: Int64)] = []
 
             for item in candidates {
                 if createdBatch {
                     let dest = batchDir.appendingPathComponent(item.name).path
                     if rename(item.path, dest) == 0 {
-                        freedBytes += item.size
-                        removedCount += 1
-                        movedIntoBatch += 1
+                        staged.append((item.path, dest, item.size))
                         continue
                     }
                 }
@@ -3286,11 +3284,9 @@ final class CleanService: @unchecked Sendable {
                 }
             }
             if createdBatch {
-                if movedIntoBatch > 0 {
-                    _ = ShellRunner.removeItem(atPath: batchDir.path, moveToTrash: true)
-                } else {
-                    try? fm.removeItem(at: batchDir)
-                }
+                let batchResult = trashStagedBatch(staged, batchDir: batchDir)
+                freedBytes += batchResult.freedBytes
+                removedCount += batchResult.removedCount
             }
         } else {
             for item in candidates {
@@ -3302,6 +3298,47 @@ final class CleanService: @unchecked Sendable {
             }
         }
         return (freedBytes, removedCount)
+    }
+
+    static func isPathOwnedByRunningProcess(path: String, home: String, runningProcessNames: Set<String>) -> Bool {
+        let lowerNames = Set(runningProcessNames.map { $0.lowercased() })
+        let snapshot = RunningAppSnapshot(
+            bundleIDs: [],
+            localizedNames: lowerNames,
+            executableNames: lowerNames,
+            processNames: lowerNames
+        )
+        let listed = browserSpecs(home: home)
+        return isPathOwnerRunning(
+            path: path,
+            home: home,
+            browsers: listed + unlistedBrowserSpecs(home: home, listed: listed),
+            snapshot: snapshot
+        )
+    }
+
+    static func trashStagedBatch(
+        _ staged: [(src: String, dst: String, size: Int64)],
+        batchDir: URL,
+        trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    ) -> (freedBytes: Int64, removedCount: Int) {
+        let fm = FileManager.default
+        guard !staged.isEmpty else {
+            try? fm.removeItem(at: batchDir)
+            return (0, 0)
+        }
+        do {
+            try trash(batchDir)
+            return (staged.reduce(0) { $0 + $1.size }, staged.count)
+        } catch {
+            for item in staged {
+                _ = rename(item.dst, item.src)
+            }
+            if ((try? fm.contentsOfDirectory(atPath: batchDir.path))?.isEmpty ?? false) {
+                try? fm.removeItem(at: batchDir)
+            }
+            return (0, 0)
+        }
     }
 
     private static func scanAntigravityBrainCaches(

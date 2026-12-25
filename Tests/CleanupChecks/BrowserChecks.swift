@@ -173,4 +173,43 @@ extension CleanupChecks {
             && preferences == ["user_pref(\"a\", 1);\nuser_pref(\"browser.sessionstore.resume_session_once\", true);\n", "user_pref(\"a\", 1);"],
               "\(read("~/opened")) \(preferences)")
     }
+
+    static func openSiblingBrowserChannel() async {
+        // Closed Brave Stable must not shadow open Brave-Browser-Beta via vendor claimCacheParents (BraveSoftware).
+        let mac = FixtureMac(home: home)
+        mac.browser("BraveSoftware/Brave-Browser")
+        mac.browser("BraveSoftware/Brave-Browser-Beta")
+        let betaLock = "\(home)/Library/Application Support/BraveSoftware/Brave-Browser-Beta/SingletonLock"
+        try! FileManager.default.createSymbolicLink(atPath: betaLock, withDestinationPath: "some-mac.local-\(getpid())")
+
+        let found = await scan(mac)
+        let service = CleanService()
+        let asked = await service.openBrowsers(in: found)
+        check("browsers: open sibling channel is identified as itself, not stable",
+              asked.map(\.name) == ["Brave-Browser-Beta"], "\(asked)")
+
+        let result = await service.executeClean(categories: found, moveToTrash: false, quitting: [], now: mac.now) { _, _ in }
+        check("browsers: open Brave-Browser-Beta cache survives Skip while closed Brave Stable cleans",
+              result.openBrowsers == ["Brave-Browser-Beta"]
+              && exists("\(home)/Library/Caches/BraveSoftware/Brave-Browser-Beta/Default/Cache/Cache_Data/f_0")
+              && !exists("\(home)/Library/Caches/BraveSoftware/Brave-Browser/Default"),
+              "\(result)")
+
+        // Reverse: open Brave Stable must not claim closed Brave-Browser-Beta's cache.
+        try? FileManager.default.removeItem(atPath: betaLock)
+        mac.browser("BraveSoftware/Brave-Browser")
+        mac.browser("BraveSoftware/Brave-Browser-Beta")
+        let stableLock = "\(home)/Library/Application Support/BraveSoftware/Brave-Browser/SingletonLock"
+        try! FileManager.default.createSymbolicLink(atPath: stableLock, withDestinationPath: "some-mac.local-\(getpid())")
+        let found2 = await scan(mac)
+        let betaOnly = found2.map { cat -> CleanCategory in
+            var c = cat
+            c.items = c.items.filter { $0.path.contains("/Brave-Browser-Beta/") }
+            return c
+        }
+        let asked2 = await service.openBrowsers(in: betaOnly)
+        check("browsers: open Brave Stable does not claim closed Brave-Browser-Beta cache",
+              asked2.isEmpty, "\(asked2)")
+        try? FileManager.default.removeItem(atPath: stableLock)
+    }
 }

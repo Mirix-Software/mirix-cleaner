@@ -28,10 +28,12 @@ enum CleanupChecks {
         await browserCaches()
         await browserSparkleCaches()
         await openBrowsers()
+        await openSiblingBrowserChannel()
         await openFirefox()
         await homebrewPasswordManagerArchive()
         await systemCoreSimulatorCache()
         await containerTempFiles()
+        await batchedTrashRollback()
         await claudeTmpSubfolders()
         await claudeSessionCompanionDirs()
         await antigravityBrainCaches()
@@ -311,6 +313,17 @@ enum CleanupChecks {
         let devItems = found.first { $0.id == "developer_tools" }?.items.filter { $0.path.hasPrefix(fakeSysSim) } ?? []
         check("cleanup: system CoreSimulator cache is listed",
               devItems.map(\.name) == ["System CoreSimulator Cache · dyld"], "\(devItems.map(\.name))")
+        check("cleanup: system CoreSimulator cache owner check detects running Simulator",
+              CleanService.isPathOwnedByRunningProcess(
+                  path: "/Library/Developer/CoreSimulator/Caches/dyld",
+                  home: home,
+                  runningProcessNames: ["Simulator"]
+              )
+              && !CleanService.isPathOwnedByRunningProcess(
+                  path: "/Library/Developer/CoreSimulator/Caches/dyld",
+                  home: home,
+                  runningProcessNames: []
+              ))
     }
 
     private static func containerTempFiles() async {
@@ -346,6 +359,31 @@ enum CleanupChecks {
                   && exists("\(home)/Library/Containers/com.bitwarden.desktop/Data/tmp/old.dat"),
                   "\(result)")
         }
+    }
+
+    private static func batchedTrashRollback() async {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("mirix-batch-rollback-\(UUID().uuidString)", isDirectory: true)
+        let origDir = root.appendingPathComponent("orig", isDirectory: true)
+        let batchDir = root.appendingPathComponent("batch", isDirectory: true)
+        try! fm.createDirectory(at: origDir, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let src = origDir.appendingPathComponent("keep.dat").path
+        let dst = batchDir.appendingPathComponent("keep.dat").path
+        try! Data(count: 4_096).write(to: URL(fileURLWithPath: dst))
+
+        struct FakeTrashError: Error {}
+        let failed = CleanService.trashStagedBatch(
+            [(src: src, dst: dst, size: 4_096)],
+            batchDir: batchDir,
+            trash: { _ in throw FakeTrashError() }
+        )
+        check("cleanup: failed batched trash rolls back staged files and reports zero freed",
+              failed.freedBytes == 0 && failed.removedCount == 0
+              && exists(src) && !exists(batchDir.path),
+              "result=\(failed) srcExists=\(exists(src)) batchExists=\(exists(batchDir.path))")
     }
 
     private static func claudeTmpSubfolders() async {
