@@ -14,6 +14,7 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
+  <a href="#questions">Questions</a> ·
   <a href="#build-from-source">Build from source</a> ·
   <a href="LICENSE">GPL-3.0</a>
 </p>
@@ -53,6 +54,19 @@ Requires macOS 14.0 or newer on Apple Silicon.
 - **Status** monitors CPU, GPU, memory, disk space, network throughput, Wi-Fi details, fan speeds, battery wattage, and connected Bluetooth accessory levels in real time. Includes a grouped process table, a process inspector modal, and native fan presets.
 - **Menu Bar and Quick Tools** adds an animated menu bar status icon with a live hardware popover, Keep Screen On, Clean Screen blackout mode, Hide Desktop, and a floating Network and Speed Test panel.
 
+## What it finds
+
+| Where | What you can remove |
+| --- | --- |
+| **Browsers** | Caches of pages and code. Cookies, history and sign-ins stay |
+| **Apps** | Caches, logs, crash reports and data of apps that are no longer on the Mac |
+| **Development** | Caches of Xcode, Homebrew, npm, pnpm, pip, Go and Rust. Builds of projects, such as `node_modules`, `.next`, `target`, `DerivedData`, `Pods` and `.venv` |
+| **AI agents** | Caches and old sessions of Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot CLI, Qwen Code, Kimi Code, Factory Droid, Pi, Continue, Cline, Roo Code and Kilo Code |
+| **Installers** | Disk images, `.pkg` and `.iso` files, firmware for iPhone and iPad |
+| **Trash** | What is already inside |
+
+You see the list first and choose what to remove. Nothing is deleted until you press the button.
+
 ## Install
 
 Download `Mirix-Cleaner-<version>-arm64.dmg` or `.zip` from [Releases](https://github.com/Mirix-Software/mirix-cleaner/releases/latest) and drag **Mirix Cleaner.app** into `/Applications`.
@@ -69,6 +83,32 @@ xattr -cr "/Applications/Mirix Cleaner.app"
 ```
 
 </details>
+
+## Questions
+
+### How do I delete old Claude Code, Codex and Cursor sessions on a Mac?
+
+Open Clean and click the moon. It lists sessions older than 7, 14, 30, 60 or 90 days by their names and sizes. Check the ones you do not need and remove them.
+
+### Can I delete `node_modules` and `DerivedData`?
+
+Yes. `npm install` and the next build in Xcode bring them back. Mirix Cleaner lists such a folder only when it can tell that the project rebuilds it, and skips the ones committed to git.
+
+### Can it delete something important?
+
+It deletes only what you have checked. Caches can go to the Trash instead of being erased, there is a switch in Settings. An open browser is quit only after a question.
+
+### Is it a free alternative to CleanMyMac?
+
+It clears caches, removes apps with their leftovers, maps the disk and watches the Mac. There is no paid version and no subscription, and all of the code is here. It does not look for malware.
+
+### Does it work on Intel Macs?
+
+No. It needs Apple Silicon, that is M1 or newer, and macOS 14 or newer.
+
+### Does it send data about me?
+
+No. It goes online for updates on GitHub, for your public IP address on the Status screen, and for the speed test when you start it.
 
 ## Build from source
 
