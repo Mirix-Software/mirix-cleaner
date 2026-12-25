@@ -1,11 +1,35 @@
 import SwiftUI
 
 struct MainWindowView: View {
+    /// Coordinates of the screen below the navigation bar.
+    static let screenSpace = "screen"
+    /// Between the navigation bar and the screen below it
+    static let navigationBarGap: CGFloat = 6
+    private static let headerHeight: CGFloat = 64
+
     @Bindable var state: AppState
     @Namespace private var navPillNS
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var newYearScene = NewYearScene()
+    @State private var snowShelters: [CGRect] = []
 
     private var palette: PlanetPalette {
         AppTheme.palette(for: state.selectedTab)
+    }
+
+    private var snowPace: SnowfallView.Pace {
+        guard state.isMainWindowVisible else { return .paused }
+        guard !reduceMotion else { return .still }
+        return state.isMainWindowFocused ? .calm : .drowsy
+    }
+
+    /// A screen with one planet in the middle has room for snow, unlike the lists.
+    private var showsPlanetScreen: Bool {
+        switch (state.selectedTab, state.cleanPhase, state.optimizePhase) {
+        case (.clean, .reviewing, _), (.optimize, _, .reviewing): false
+        case (.clean, _, _), (.optimize, _, _): true
+        default: false
+        }
     }
 
     var body: some View {
@@ -20,11 +44,19 @@ struct MainWindowView: View {
             .movesInactiveWindow()
             .animation(.easeInOut(duration: 0.45), value: state.selectedTab)
 
+            if state.showsNewYearLook {
+                SnowfallView(scene: newYearScene, pace: snowPace, meltingLine: showsPlanetScreen ? nil : Self.headerHeight, shelters: snowShelters)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+
             // Main Layout: Floating Top Pill + Active Tab Content
             VStack(spacing: 0) {
                 topNavigationBar
                     .padding(.top, 18)
-                    .padding(.bottom, 6)
+                    .padding(.bottom, Self.navigationBarGap)
 
                 ZStack {
                     switch state.selectedTab {
@@ -41,6 +73,7 @@ struct MainWindowView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .coordinateSpace(.named(Self.screenSpace))
                 .id(state.selectedTab)
                 .transition(.opacity)
                 .animation(.easeInOut(duration: 0.22), value: state.selectedTab)
@@ -124,9 +157,17 @@ struct MainWindowView: View {
         .animation(.easeInOut(duration: 0.18), value: state.inspectedProcess != nil)
         .animation(.easeInOut(duration: 0.20), value: state.showingAboutModal)
         .animation(.easeInOut(duration: 0.20), value: state.showingSettingsModal)
-        .actsAsWindowFrame(headerHeight: 64)
+        .animation(.easeInOut(duration: 0.4), value: state.showsNewYearLook)
+        .environment(\.newYearLook, state.showsNewYearLook)
+        .environment(\.newYearScene, newYearScene)
+        .onPreferenceChange(SnowShelterKey.self) { snowShelters = $0 }
+        .actsAsWindowFrame(headerHeight: Self.headerHeight)
         .onAppear {
+            state.refreshNewYearSeason()
             state.startOnLaunch()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
+            state.refreshNewYearSeason()
         }
     }
 
@@ -184,6 +225,13 @@ struct MainWindowView: View {
                             .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
                     )
             )
+            .overlay(alignment: .top) {
+                if state.showsNewYearLook {
+                    SnowCap.bar
+                        .transition(.opacity)
+                }
+            }
+            .sheltersFromSnow()
 
             // Layer 2: Trailing update indicator pill
             HStack {

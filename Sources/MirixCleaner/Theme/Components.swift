@@ -130,8 +130,11 @@ struct PrimaryPillButton: View {
     var minWidth: CGFloat = 216
     var height: CGFloat = 46
     var isDisabled: Bool = false
+    /// Snow lies on the main button of a screen with a planet
+    var wearsSnow: Bool = false
     let action: () -> Void
 
+    @Environment(\.newYearLook) private var newYearLook
     @State private var isHovering = false
 
     var body: some View {
@@ -146,6 +149,9 @@ struct PrimaryPillButton: View {
                         .fill(Color.white.opacity(isDisabled ? 0.45 : (isHovering ? 0.94 : 1.0)))
                         .shadow(color: Color.white.opacity(isHovering ? 0.22 : 0.12), radius: isHovering ? 18 : 12, x: 0, y: 2)
                 )
+                .overlay(alignment: .top) {
+                    if wearsSnow, newYearLook { SnowCap.button }
+                }
                 .scaleEffect(isHovering && !isDisabled ? 1.015 : 1.0)
                 .animation(.spring(response: 0.22, dampingFraction: 0.78), value: isHovering)
         }
