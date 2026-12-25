@@ -138,7 +138,9 @@ struct SnowGlobe {
     private static func current(at point: CGPoint, time: Double) -> CGVector {
         var flow = CGVector.zero
         for (length, angle, pace) in [(430.0, 0.4, 0.9), (270, 2.3, -1.3), (180, 4.1, 1.7)] {
-            let wave = cos((point.x * cos(angle) + point.y * sin(angle)) * 2 * .pi / length + time * pace)
+            // In two steps, because older compilers give up on the whole formula
+            let along: Double = point.x * cos(angle) + point.y * sin(angle)
+            let wave: Double = cos(along * 2 * .pi / length + time * pace)
             flow.dx += wave * sin(angle)
             flow.dy -= wave * cos(angle)
         }
