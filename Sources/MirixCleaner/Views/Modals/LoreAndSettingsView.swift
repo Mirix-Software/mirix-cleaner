@@ -316,7 +316,7 @@ struct SettingsModalView: View {
         VStack(alignment: .leading, spacing: 0) {
             sectionTitle("Display")
 
-            settingRow(title: "Menu bar animation", subtitle: "Animated comet-star icon accelerates smoothly with CPU load") {
+            settingRow(title: "Menu bar animation", subtitle: "The spark in the icon twinkles faster under CPU load") {
                 HStack(spacing: 8) {
                     Button {
                         state.menuBarAnimationPaused.toggle()
