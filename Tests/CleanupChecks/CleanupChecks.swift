@@ -169,14 +169,14 @@ enum CleanupChecks {
 
     private static func notesAboutContent() async {
         let mac = FixtureMac(home: home)
-        mac.file("~/Library/Containers/com.zorblax.notes/Data/Documents/Diary.note")
+        mac.file("~/Library/Containers/com.zorblax.quill/Data/Documents/Diary.note")
         mac.file("~/Library/Containers/com.zorblax.timer/Data/Library/state")
         mac.file("~/Library/Application Support/Zorbrowser/Default/Login Data")
         mac.file("~/Library/Application Support/Snarkfox/Profiles/a.default/key4.db")
         let rows = await scan(mac).first { $0.id == "app_leftovers" }?.items ?? []
         // The start of the line is visible in a window of any width.
         func marked(_ note: String) -> Set<String> { Set(rows.filter { $0.detail.hasPrefix(note) }.map(\.name)) }
-        check("cleanup: documents in a container are mentioned", marked("has documents") == ["Container · com.zorblax.notes"], "\(rows.map(\.detail))")
+        check("cleanup: documents in a container are mentioned", marked("has documents") == ["Container · com.zorblax.quill"], "\(rows.map(\.detail))")
         check("cleanup: passwords are mentioned", rows.count == 4 && marked("may hold passwords") == ["Zorbrowser", "Snarkfox"], "\(rows.map(\.detail))")
     }
 
