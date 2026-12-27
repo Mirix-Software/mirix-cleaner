@@ -122,6 +122,7 @@ enum NewYearChecks {
         check("new year: no snow under a text", planet.visibility(at: CGPoint(x: 500, y: 40)) == 0 && planet.visibility(at: CGPoint(x: 331, y: 18)) == 0)
         check("new year: snow falls on around a shelter", planet.visibility(at: CGPoint(x: 500, y: 300)) == 1 && planet.visibility(at: CGPoint(x: 100, y: 40)) == 1)
         let list = SnowMelting(line: 64, shelters: [bar])
+        check("new year: shelters below the melting line do not change it", SnowMelting(line: 64, shelters: [bar, CGRect(x: 416, y: 540, width: 268, height: 110)]) == list)
         check("new year: snow falls above a list", list.visibility(at: CGPoint(x: 100, y: 10)) == 1)
         check("new year: no snow in a list", stride(from: 64.0, to: 864, by: 10).allSatisfy { list.visibility(at: CGPoint(x: 100, y: $0)) == 0 })
         for (name, melting, from, to) in [("a list", list, CGPoint(x: 100, y: 0), CGPoint(x: 100, y: 90)), ("a text", planet, CGPoint(x: 500, y: 300), CGPoint(x: 500, y: 60))] {
@@ -194,6 +195,10 @@ enum NewYearChecks {
         _ = pile.sweep(from: CGPoint(x: 180, y: -4), to: CGPoint(x: 220, y: -4), seconds: frame, on: cap)
         _ = pile.sweep(from: CGPoint(x: 80, y: -4), to: CGPoint(x: 90, y: -4), seconds: frame, on: wide)
         check("new year: a hole stays in a pill that got wider", pile.depth(at: 400, width: 800) == 0 && pile.depth(at: 85, width: 800) == 0 && pile.depth(at: 200, width: 800) == 1)
+
+        var nanTime = SnowPile(seed: 1)
+        check("new year: nan step time still yields finite grains", nanTime.sweep(from: CGPoint(x: 100, y: -4), to: CGPoint(x: 160, y: -4), seconds: .nan, on: cap)
+            && nanTime.grains.allSatisfy { $0.x.isFinite && $0.y.isFinite && $0.speed.x.isFinite && $0.speed.y.isFinite })
     }
 
     /// The mouse goes through a drift and leaves what is below it.
@@ -272,6 +277,7 @@ enum NewYearChecks {
         // A hole on one side does not change the other one
         let hole = stages.picture { $0 < full.width / 2 ? 0 : 1 }.map(pixels) ?? [], whole = pixels(full)
         check("new year: only the swept place changes", hole.indices.allSatisfy { $0 % full.width < full.width / 2 ? hole[$0].w == 0 : hole[$0] == whole[$0] })
+        check("new year: nan depth clears snow without crashing", stages.picture { _ in .nan }.map(pixels)?.allSatisfy { $0.w == 0 } == true)
         check("new year: a picture without snow has no stages", SnowStages(of: SnowStages.canvas(nil, 40, 20)!.makeImage()!, scale: 2) { _ in 10 } == nil)
     }
 
@@ -438,6 +444,22 @@ enum NewYearChecks {
         check("new year: only a strip of snow is drawn above a list", glass.bounds.size == CGSize(width: 1300, height: 64), "\(glass.bounds)")
         snow.melting = SnowMelting()
         check("new year: all of the window has snow again", glass.bounds.size == snow.bounds.size)
+        // A superseded soft melt must not clip glass.bounds early while the newer fade runs
+        let bar = CGRect(x: 331, y: 18, width: 438, height: 49)
+        snow.melting = SnowMelting(line: 64)
+        await wait()
+        snow.melting = SnowMelting(line: 64, shelters: [bar])
+        await wait()
+        check("new year: a superseded soft melt does not snap glass height early", glass.bounds.height == snow.bounds.height, "\(glass.bounds)")
+        for _ in 0..<100 where glass.bounds.height != 64 { await wait() }
+        check("new year: the latest soft melt still clips when it finishes", glass.bounds.size == CGSize(width: 1300, height: 64), "\(glass.bounds)")
+        // A resize during a soft melt cancels the in-flight animation and settles bounds immediately
+        snow.melting = SnowMelting()
+        await wait()
+        snow.melting = SnowMelting(line: 64)
+        window.setContentSize(CGSize(width: 1200, height: 700))
+        snow.layoutSubtreeIfNeeded()
+        check("new year: resize clears in-flight melt animation and applies line", glass.mask?.animation(forKey: "melt") == nil && glass.bounds.size == CGSize(width: 1200, height: 64), "\(glass.bounds)")
         window.contentView = nil
     }
 
@@ -494,6 +516,12 @@ enum NewYearChecks {
         check("new year: with less motion the snow lies still", drift.pile.isFull && drift.pile.grains.isEmpty && scene.rate == 0
             && !mouse(CGPoint(x: 300, y: size.height - 30), CGPoint(x: 500, y: size.height - 30), at: 121) && drift.pile.isFull)
         check("new year: snow lets every press through", bar.hitTest(CGPoint(x: 400, y: 15)) == nil && drift.hitTest(CGPoint(x: 400, y: size.height - 10)) == nil && snow.hitTest(CGPoint(x: 5, y: 5)) == nil)
+        check("new year: drift cache lives on scene and clears when paused", scene.lastDrift != nil)
+        snow.pace = .paused
+        check("new year: paused scene releases drift cache", scene.lastDrift == nil)
+        bar.frame = CGRect(x: 330, y: 2, width: 30, height: bar.art.above + bar.art.below)
+        bar.layoutSubtreeIfNeeded()
+        check("new year: tiny cap clears stale layer contents", bar.layer?.sublayers?.first?.contents == nil)
         window.contentView = nil
     }
 
@@ -542,6 +570,16 @@ enum NewYearChecks {
             check("new year: nobody listens to a window without snow", snow.watch == nil && watch == nil)
         }
         check("new year: the snow goes with its window", view == nil)
+
+        // Deferred NSWindow starts with windowNumber <= 0 and must not trap
+        let deferred = NSWindow(contentRect: NSRect(origin: CGPoint(x: -20_000, y: -20_000), size: size), styleMask: [], backing: .buffered, defer: true)
+        deferred.isReleasedWhenClosed = false
+        let deferredSnow = SnowfallNSView(scene: NewYearScene())
+        deferredSnow.pace = .calm
+        deferred.contentView = deferredSnow
+        deferredSnow.advance(0.05)
+        check("new year: deferred window handles advance safely", deferred.windowNumber <= 0 && deferredSnow.watch != nil)
+        deferred.contentView = nil
     }
 
     /// The planet of a window outside of every screen.

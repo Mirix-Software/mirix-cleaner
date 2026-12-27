@@ -138,7 +138,8 @@ struct SnowPile {
     mutating func sweep(from: CGPoint, to: CGPoint, seconds: Float, on edge: SnowEdge) -> Bool {
         let start = SIMD2(Float(from.x), Float(from.y)), way = SIMD2(Float(to.x), Float(to.y)) - start
         guard edge.width >= 1, edge.width.isFinite, (start + way).x.isFinite, (start + way).y.isFinite else { return false }
-        let speed = (way / max(seconds, 1.0 / 240) * Self.push)
+        let dt = seconds.isFinite ? max(seconds, 1.0 / 240) : 1.0 / 240
+        let speed = (way / dt * Self.push)
             .clamped(lowerBound: SIMD2(repeating: -Self.fastestPush), upperBound: SIMD2(repeating: Self.fastestPush))
         // Nothing of the way matters that is far away from the pile
         let steps = min(max((hypot(way.x, way.y) / 3).rounded(.up), 1), 2000)

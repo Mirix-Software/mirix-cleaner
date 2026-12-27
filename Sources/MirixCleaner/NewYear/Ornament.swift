@@ -8,9 +8,12 @@ final class NewYearScene {
     private let ornaments = NSHashTable<Ornament>.weakObjects()
     private let lyingSnow = NSHashTable<LyingSnowNSView>.weakObjects()
     weak var snow: SnowfallNSView?
+    /// The last drift with its stages. It is large, and the screens with a drift come and go.
+    var lastDrift: (share: Double, width: CGFloat, scale: CGFloat, stages: SnowStages)?
 
     var pace = SnowfallView.Pace.paused {
         didSet {
+            if pace == .paused { lastDrift = nil }
             for snow in lyingSnow.allObjects { snow.timeStopped() }
         }
     }

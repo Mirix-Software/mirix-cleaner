@@ -103,7 +103,10 @@ struct SnowStages {
 
     /// The picture of a pile that is so deep in each of the columns. Nothing comes out while it would look the same.
     mutating func picture(_ depth: (Int) -> Float) -> CGImage? {
-        let depths = (0..<width).map { min(max(depth($0), 0), 1) }
+        let depths = (0..<width).map { x -> Float in
+            let d = depth(x)
+            return d.isFinite ? min(max(d, 0), 1) : 0
+        }
         let isSeen = zip(depths, drawn).contains { now, last in
             abs(now - last) * tallest >= Self.unseen || (now != last && (now == 0 || now == 1))
         }

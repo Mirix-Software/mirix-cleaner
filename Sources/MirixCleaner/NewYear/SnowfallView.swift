@@ -102,6 +102,8 @@ final class SnowfallNSView: NSView {
     private var motion = WindowMotion()
     /// The window is followed until then
     private var movesUntil: CFTimeInterval = 0
+    /// Which soft melt is current, so an aborted one does not clip the next
+    private var meltGeneration = 0
     /// Where the mouse was last in this window
     private var pointer: (place: NSPoint, time: TimeInterval)?
     fileprivate(set) var watch: WindowWatch?
@@ -173,10 +175,14 @@ final class SnowfallNSView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         guard trackingAreas.isEmpty else { return }
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .enabledDuringMouseDrag, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
 
     /// The mouse may come back at another side, it did not go through the window then.
+    override func mouseEntered(with event: NSEvent) {
+        pointer = nil
+    }
+
     override func mouseExited(with event: NSEvent) {
         pointer = nil
     }
@@ -257,25 +263,32 @@ final class SnowfallNSView: NSView {
     /// Draws the mask again. The old one goes over into it, so no flake disappears at once.
     private func melt(softly: Bool) {
         guard bounds.width > 0, bounds.height > 0 else { return }
-        let old = mask.contents
+        meltGeneration += 1
+        let generation = meltGeneration
+        let old = mask.presentation()?.contents ?? mask.contents
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Above a list only a strip of the window has snow, and macOS draws no more than that
-        CATransaction.setCompletionBlock { [weak self] in
-            guard let self, let line = melting.line else { return }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            glass.bounds.size.height = min(line, bounds.height)
-            CATransaction.commit()
-        }
-        glass.bounds.size = bounds.size
-        mask.bounds.size = bounds.size
-        mask.contents = melting.picture(size: bounds.size)
         if softly, old != nil {
+            // Above a list only a strip of the window has snow, and macOS draws no more than that
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self, generation == meltGeneration, let line = melting.line else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                glass.bounds.size.height = min(line, bounds.height)
+                CATransaction.commit()
+            }
+            glass.bounds.size = bounds.size
+            mask.bounds.size = bounds.size
+            mask.contents = melting.picture(size: bounds.size)
             let change = CABasicAnimation(keyPath: "contents")
             change.fromValue = old
             change.duration = 0.3
             mask.add(change, forKey: "melt")
+        } else {
+            mask.removeAnimation(forKey: "melt")
+            glass.bounds.size = CGSize(width: bounds.width, height: melting.line.map { min($0, bounds.height) } ?? bounds.height)
+            mask.bounds.size = bounds.size
+            mask.contents = melting.picture(size: bounds.size)
         }
         CATransaction.commit()
     }
@@ -300,14 +313,18 @@ final class SnowfallNSView: NSView {
         guard let window else { return }
         let now = CACurrentMediaTime()
         // A hand may hold the window still for a while and then go on
-        if movesUntil > now, NSEvent.pressedMouseButtons & 1 != 0 { movesUntil = now + 0.3 }
+        if movesUntil > now, window.isVisible, NSEvent.pressedMouseButtons & 1 != 0 { movesUntil = now + 0.3 }
         scene?.step(seconds, change: motion.change(to: Self.currentFrame(of: window), after: seconds), at: now)
         updateRate()
     }
 
     private func pointerMoved(to place: NSPoint, at time: TimeInterval) {
-        guard pace == .calm, !isCovered else { return }
-        if let pointer, scene?.sweep(from: pointer.place, to: place, seconds: time - pointer.time, at: CACurrentMediaTime()) == true {
+        guard pace == .calm, !isCovered, window?.attachedSheet == nil else {
+            pointer = nil
+            return
+        }
+        if let pointer, time >= pointer.time, time - pointer.time < 0.25,
+           scene?.sweep(from: pointer.place, to: place, seconds: time - pointer.time, at: CACurrentMediaTime()) == true {
             updateRate()
         }
         pointer = (place, time)
@@ -315,7 +332,7 @@ final class SnowfallNSView: NSView {
 
     /// AppKit learns where a dragged window is only when the person lets it go, so until then macOS itself is asked.
     private static func currentFrame(of window: NSWindow) -> CGRect {
-        guard NSEvent.pressedMouseButtons & 1 != 0,
+        guard window.windowNumber > 0, window.isVisible, NSEvent.pressedMouseButtons & 1 != 0,
               let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(window.windowNumber)) as? [[String: Any]],
               let bounds = list.first?[kCGWindowBounds as String] as? NSDictionary,
               let frame = CGRect(dictionaryRepresentation: bounds),
@@ -337,16 +354,14 @@ final class WindowWatch {
         onPointer: @escaping @MainActor (_ place: NSPoint, _ time: TimeInterval) -> Void
     ) {
         window.acceptsMouseMovedEvents = true
-        let number = window.windowNumber
         // Every event goes on to where it was going
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
-            if event.windowNumber == number {
-                let place = event.locationInWindow, time = event.timestamp, isDrag = event.type == .leftMouseDragged
-                MainActor.assumeIsolated {
-                    onPointer(place, time)
-                    // macOS moves a dragged window on its own and may say so only at the end
-                    if isDrag { onMove() }
-                }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak window] event in
+            let eventWindow = event.windowNumber, place = event.locationInWindow, time = event.timestamp, isDrag = event.type == .leftMouseDragged
+            MainActor.assumeIsolated {
+                guard let window, window.windowNumber > 0, eventWindow == window.windowNumber else { return }
+                onPointer(place, time)
+                // macOS moves a dragged window on its own and may say so only at the end
+                if isDrag { onMove() }
             }
             return event
         }
@@ -368,6 +383,12 @@ struct SnowMelting: Equatable {
     /// Snow falls only above this line
     var line: CGFloat?
     var shelters: [CGRect] = []
+
+    init(line: CGFloat? = nil, shelters: [CGRect] = []) {
+        self.line = line
+        // Anything starting at or below the melting line cannot change visibility anywhere
+        self.shelters = line.map { line in shelters.filter { $0.minY < line } } ?? shelters
+    }
 
     /// Snow gets thinner on the last points before a line or a shelter
     static let fade: CGFloat = 28

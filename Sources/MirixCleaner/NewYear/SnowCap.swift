@@ -57,7 +57,9 @@ struct SnowCapShape: Shape, Equatable {
 
     /// The snow without its shadow
     func picture(width: Double, above: Double, below: Double, scale: CGFloat) -> CGImage? {
-        guard let context = SnowStages.canvas(nil, Int((width * scale).rounded()), Int(((above + below) * scale).rounded())),
+        let outline = path(in: CGRect(x: 0, y: 0, width: width, height: 1))
+        guard !outline.isEmpty,
+              let context = SnowStages.canvas(nil, Int((width * scale).rounded()), Int(((above + below) * scale).rounded())),
               let gradient = CGGradient(
                 colorsSpace: SnowStages.space,
                 colors: [CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), CGColor(srgbRed: 0.784, green: 0.855, blue: 0.953, alpha: 1)] as CFArray,
@@ -67,7 +69,7 @@ struct SnowCapShape: Shape, Equatable {
         context.translateBy(x: 0, y: CGFloat(context.height))
         context.scaleBy(x: scale, y: -scale)
         context.translateBy(x: 0, y: above)
-        context.addPath(path(in: CGRect(x: 0, y: 0, width: width, height: 1)).cgPath)
+        context.addPath(outline.cgPath)
         context.clip()
         context.drawLinearGradient(
             gradient,

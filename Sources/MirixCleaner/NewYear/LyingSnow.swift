@@ -22,11 +22,8 @@ enum SnowArt: Equatable {
         }
     }
 
-    /// The last drift with its stages. It is large, and the screens with a drift come and go.
-    @MainActor private static var lastDrift: (share: Double, width: CGFloat, scale: CGFloat, stages: SnowStages)?
-
     @MainActor
-    fileprivate func stages(width: CGFloat, scale: CGFloat) -> SnowStages? {
+    fileprivate func stages(width: CGFloat, scale: CGFloat, in scene: NewYearScene?) -> SnowStages? {
         switch self {
         case .cap(let shape):
             return shape.picture(width: width, above: above, below: below, scale: scale).flatMap { picture in
@@ -35,11 +32,11 @@ enum SnowArt: Equatable {
                 }
             }
         case .drift(let share):
-            if let last = Self.lastDrift, last.share == share, last.width == width, last.scale == scale { return last.stages }
+            if let last = scene?.lastDrift, last.share == share, last.width == width, last.scale == scale { return last.stages }
             let renderer = ImageRenderer(content: DriftArt(share: share).frame(width: width, height: SnowDrift.height))
             renderer.scale = scale
             guard let stages = renderer.cgImage.flatMap({ SnowStages(of: $0, scale: scale) { _ in above * scale } }) else { return nil }
-            Self.lastDrift = (share, width, scale, stages)
+            scene?.lastDrift = (share, width, scale, stages)
             return stages
         }
     }
@@ -151,7 +148,7 @@ final class LyingSnowNSView: NSView {
         // While somebody pulls at the window the old picture gets wider with it
         guard !inLiveResize || stages == nil else { return }
         made = (art, bounds.size, scale)
-        stages = art.stages(width: bounds.width, scale: scale)
+        stages = art.stages(width: bounds.width, scale: scale, in: scene)
         edge = art.edge(width: bounds.width, scale: scale, heights: stages?.heights ?? [])
         picture.contentsScale = scale
         show()
@@ -207,7 +204,11 @@ final class LyingSnowNSView: NSView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let width = Float(stages?.width ?? 1), edge = edge, pile = pile
-        if let snow = stages?.picture({ pile.depth(at: (Float($0) + 0.5) / width * edge.width, width: edge.width) }) { picture.contents = snow }
+        if stages == nil {
+            picture.contents = nil
+        } else if let snow = stages?.picture({ pile.depth(at: (Float($0) + 0.5) / width * edge.width, width: edge.width) }) {
+            picture.contents = snow
+        }
         while grainLayers.count < pile.grains.count {
             let grain = CALayer()
             grain.contents = Self.grain
