@@ -32,6 +32,11 @@ struct MainWindowView: View {
         }
     }
 
+    /// These lie over the whole window, unlike the panel of the network.
+    private var showsModal: Bool {
+        state.showingAICleanup || state.inspectedProcess != nil || state.showingAboutModal || state.showingSettingsModal || state.showingUpdateModal
+    }
+
     var body: some View {
         ZStack {
             // Smooth morphing planetary atmospheric background
@@ -45,7 +50,13 @@ struct MainWindowView: View {
             .animation(.easeInOut(duration: 0.45), value: state.selectedTab)
 
             if state.showsNewYearLook {
-                SnowfallView(scene: newYearScene, pace: snowPace, meltingLine: showsPlanetScreen ? nil : Self.headerHeight, shelters: snowShelters)
+                SnowfallView(
+                    scene: newYearScene,
+                    pace: snowPace,
+                    meltingLine: showsPlanetScreen ? nil : Self.headerHeight,
+                    shelters: snowShelters,
+                    isCovered: showsModal
+                )
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)

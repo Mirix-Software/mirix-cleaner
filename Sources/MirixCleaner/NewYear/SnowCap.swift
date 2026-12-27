@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Snow on the upper edge of a pill. The ends lie on its round corners and the edge below hangs down in soft drops.
-struct SnowCapShape: Shape {
+struct SnowCapShape: Shape, Equatable {
     /// Radius of the corners below the snow
     let corner: Double
     let height: Double
@@ -18,12 +18,8 @@ struct SnowCapShape: Shape {
         guard length > step else { return Path() }
         var random = SeededRandom(seed: seed)
 
-        func edge(_ x: Double) -> Double {
-            let toEnd = min(x, width - x)
-            return toEnd < corner ? corner - max(0, corner * corner - (corner - toEnd) * (corner - toEnd)).squareRoot() : 0
-        }
         func point(_ x: Double, _ below: Double) -> CGPoint {
-            CGPoint(x: x, y: edge(x) + below)
+            CGPoint(x: x, y: edge(x, width: width) + below)
         }
 
         let humps = max(6, Int((length / (step * 1.35)).rounded())), drops = max(6, Int((length / step).rounded()))
@@ -52,6 +48,35 @@ struct SnowCapShape: Shape {
             + [point(start + tip * 1.1, 1 + droop * 0.3)]
         return Path(smoothThrough: outline, roundness: 0.92).offsetBy(dx: rect.minX, dy: rect.minY)
     }
+
+    /// How far below the top of the pill its edge is
+    func edge(_ x: Double, width: Double) -> Double {
+        let toEnd = min(x, width - x)
+        return toEnd < corner ? corner - max(0, corner * corner - (corner - toEnd) * (corner - toEnd)).squareRoot() : 0
+    }
+
+    /// The snow without its shadow
+    func picture(width: Double, above: Double, below: Double, scale: CGFloat) -> CGImage? {
+        guard let context = SnowStages.canvas(nil, Int((width * scale).rounded()), Int(((above + below) * scale).rounded())),
+              let gradient = CGGradient(
+                colorsSpace: SnowStages.space,
+                colors: [CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1), CGColor(srgbRed: 0.784, green: 0.855, blue: 0.953, alpha: 1)] as CFArray,
+                locations: [0.1, 1]
+              ) else { return nil }
+        // From here y goes down, and 0 is the top of the pill
+        context.translateBy(x: 0, y: CGFloat(context.height))
+        context.scaleBy(x: scale, y: -scale)
+        context.translateBy(x: 0, y: above)
+        context.addPath(path(in: CGRect(x: 0, y: 0, width: width, height: 1)).cgPath)
+        context.clip()
+        context.drawLinearGradient(
+            gradient,
+            start: CGPoint(x: 0, y: -height),
+            end: CGPoint(x: 0, y: droop),
+            options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+        )
+        return context.makeImage()
+    }
 }
 
 struct SnowCap: View {
@@ -61,16 +86,22 @@ struct SnowCap: View {
     static let bar = SnowCap(shape: SnowCapShape(corner: 20, height: 9.5, droop: 5, inset: 10, step: 21, seed: 88))
     /// For the main button of a screen
     static let button = SnowCap(shape: SnowCapShape(corner: 23, height: 12, droop: 7, inset: 8, step: 22, seed: 57))
+    /// The snow hides a bit of the pill it lies on
+    static let overlap = 0.4
+
+    static func shadow(scale: CGFloat) -> SnowStages.Shadow {
+        SnowStages.Shadow(color: CGColor(srgbRed: 0.039, green: 0.063, blue: 0.188, alpha: 0.38), below: 1.6 * scale, blur: 3.6 * scale)
+    }
 
     var body: some View {
-        shape
-            .fill(LinearGradient(
-                stops: [.init(color: .white, location: 0.1), .init(color: Color(hex: 0xC8DAF3), location: 1)],
-                startPoint: UnitPoint(x: 0.5, y: -shape.height),
-                endPoint: UnitPoint(x: 0.5, y: shape.droop)
-            ))
-            .shadow(color: Color(hex: 0x0A1030, opacity: 0.38), radius: 1.8, y: 1.6)
+        let art = SnowArt.cap(shape)
+        Color.clear
             .frame(height: 1)
+            .overlay(alignment: .top) {
+                LyingSnow(art: art)
+                    .frame(height: art.above + art.below)
+                    .offset(y: -art.above)
+            }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -78,25 +109,33 @@ struct SnowCap: View {
 
 /// Snow on the lower edge of a screen. A low window has less of it, so it does not reach the content.
 struct SnowDrift: View {
-    private static let highest = 61.0
-    private static let ridge: [(x: Double, height: Double)] = [
-        (60, 46), (210, 58), (380, 38), (560, 26), (740, 32), (900, 52), (1060, highest)
-    ]
+    /// Of the highest hill together with the light above it
+    static let height = DriftArt.highest + 32
 
     var body: some View {
         GeometryReader { geometry in
-            drift(depth: min(1, geometry.size.height / 801))
-                .frame(height: Self.highest + 17)
+            LyingSnow(art: .drift(share: min(1, geometry.size.height / 801)))
+                .frame(height: Self.height)
                 .frame(maxHeight: .infinity, alignment: .bottom)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
+}
 
-    private func drift(depth: Double) -> some View {
+/// The whole drift, before anybody went through it.
+struct DriftArt: View {
+    let share: Double
+
+    static let highest = 61.0
+    private static let ridge: [(x: Double, height: Double)] = [
+        (60, 46), (210, 58), (380, 38), (560, 26), (740, 32), (900, 52), (1060, highest)
+    ]
+
+    var body: some View {
         Canvas { context, size in
             let stretch = size.width / 1101
-            let points = Self.ridge.map { CGPoint(x: $0.x * stretch, y: size.height - $0.height * depth) }
+            let points = Self.ridge.map { CGPoint(x: $0.x * stretch, y: size.height - $0.height * share) }
 
             func hill(_ lower: Double) -> Path {
                 let line = points.map { CGPoint(x: $0.x, y: $0.y + lower) }
@@ -114,14 +153,14 @@ struct SnowDrift: View {
             let snow = hill(0)
             context.fill(snow, with: .linearGradient(
                 Gradient(colors: [Color(hex: 0xFBFDFF), Color(hex: 0xDBE7FA)]),
-                startPoint: CGPoint(x: 0, y: size.height - Self.highest * depth),
+                startPoint: CGPoint(x: 0, y: size.height - Self.highest * share),
                 endPoint: CGPoint(x: 0, y: size.height - 6)
             ))
             context.clip(to: snow)
             context.drawLayer { shade in
                 shade.addFilter(.blur(radius: 11))
                 for (x, width, height, opacity) in [(330.0, 210.0, 17.0, 0.6), (700, 240, 13, 0.42), (985, 150, 20, 0.52), (60, 130, 14, 0.5)] {
-                    let hollow = CGRect(x: (x - width) * stretch, y: size.height - 4 - height * depth, width: 2 * width * stretch, height: 2 * height * depth)
+                    let hollow = CGRect(x: (x - width) * stretch, y: size.height - 4 - height * share, width: 2 * width * stretch, height: 2 * height * share)
                     shade.fill(Path(ellipseIn: hollow), with: .color(Color(hex: 0x7F9AD0, opacity: opacity)))
                 }
             }
