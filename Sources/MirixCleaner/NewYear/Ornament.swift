@@ -1,13 +1,29 @@
 import Observation
 import SwiftUI
 
-/// Everything that moves in the New Year look of a window. The snow has the clock, the ornaments swing by it.
+/// Everything that moves in the New Year look of a window. The snowfall has the clock, the ornaments swing and the lying
+/// snow grows by it.
 @MainActor
 final class NewYearScene {
     private let ornaments = NSHashTable<Ornament>.weakObjects()
+    private let lyingSnow = NSHashTable<LyingSnowNSView>.weakObjects()
     weak var snow: SnowfallNSView?
+    /// The last drift with its stages. It is large, and the screens with a drift come and go.
+    var lastDrift: (share: Double, width: CGFloat, scale: CGFloat, stages: SnowStages)?
+
+    var pace = SnowfallView.Pace.paused {
+        didSet {
+            if pace == .paused { lastDrift = nil }
+            for snow in lyingSnow.allObjects { snow.timeStopped() }
+        }
+    }
 
     var isSwinging: Bool { ornaments.allObjects.contains { !$0.isStill } }
+
+    /// Frames a second it needs now, none while nothing moves
+    var rate: Int {
+        lyingSnow.allObjects.reduce(isSwinging ? 60 : 0) { max($0, $1.rate) }
+    }
 
     func add(_ ornament: Ornament) {
         ornament.scene = self
@@ -18,9 +34,24 @@ final class NewYearScene {
         ornaments.remove(ornament)
     }
 
+    func add(_ snow: LyingSnowNSView) {
+        lyingSnow.add(snow)
+    }
+
+    func remove(_ snow: LyingSnowNSView) {
+        lyingSnow.remove(snow)
+    }
+
     /// `change` is how the velocity of the window has changed since the last frame.
-    func step(_ seconds: Double, change: CGVector) {
+    func step(_ seconds: Double, change: CGVector, at now: CFTimeInterval) {
         for ornament in ornaments.allObjects { ornament.step(seconds, change: change) }
+        for snow in lyingSnow.allObjects { snow.step(seconds, at: now) }
+    }
+
+    /// The mouse went from one place of the window to another. Returns whether it took some snow with it.
+    func sweep(from: NSPoint, to: NSPoint, seconds: Double, at now: CFTimeInterval) -> Bool {
+        guard pace == .calm else { return false }
+        return lyingSnow.allObjects.reduce(false) { $1.sweep(from: from, to: to, seconds: seconds, at: now) || $0 }
     }
 }
 
