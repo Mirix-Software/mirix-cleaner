@@ -8,6 +8,7 @@ enum StatusTableChecks {
         lazyBadgePill()
         await prewarmedSmallIcons()
         await tableReuseDeferralAndTeardown()
+        await popoverLifecycleAndScrollDismissal()
         wideColumnAlignment()
     }
 
@@ -141,6 +142,116 @@ enum StatusTableChecks {
 
         try? await Task.sleep(for: .milliseconds(20))
         check("status: ProcessNSTableView deallocates cleanly after dismantle", weakTable == nil)
+    }
+
+    private static func findEllipsisButton(in view: NSView) -> NSButton? {
+        if let btn = view as? NSButton { return btn }
+        for sub in view.subviews {
+            if let found = findEllipsisButton(in: sub) { return found }
+        }
+        return nil
+    }
+
+    private static func popoverLifecycleAndScrollDismissal() async {
+        let state = AppState()
+        state.selectedTab = .status
+        state.liveProcesses = makeProcesses(count: 80, pidOffset: 40_000)
+        state.groupedProcessCount = 80
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1101, height: 800),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+
+        let host = NSHostingView(rootView: StatusView(state: state).frame(width: 1101, height: 800))
+        window.contentView = host
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+
+        guard let sv = findScrollView(in: host),
+              let tv = sv.documentView as? ProcessNSTableView,
+              let coord = tv.delegate as? ProcessTableView.Coordinator,
+              let cell0 = tv.view(atColumn: 0, row: 0, makeIfNecessary: true),
+              let cell1 = tv.view(atColumn: 0, row: 1, makeIfNecessary: true),
+              let btn0 = findEllipsisButton(in: cell0),
+              let btn1 = findEllipsisButton(in: cell1) else {
+            check("status: popover check finds table and row ellipsis buttons", false)
+            window.orderOut(nil)
+            window.contentView = nil
+            return
+        }
+
+        let pid0 = coord.displayedProcesses[0].pid ?? 0
+        let pid1 = coord.displayedProcesses[1].pid ?? 0
+
+        final class WeakRef { weak var value: AnyObject? }
+        let firstHostingRef = WeakRef()
+        let firstPopoverRef = WeakRef()
+        var firstPopoverPointer: ObjectIdentifier?
+
+        // 1. Open row 0 popover, queue a reordered background refresh, then switch directly to row 1.
+        autoreleasepool {
+            btn0.performClick(nil)
+            let firstPopover = coord.popover
+            firstPopoverRef.value = firstPopover
+            firstHostingRef.value = firstPopover?.contentViewController
+            firstPopoverPointer = firstPopover.map(ObjectIdentifier.init)
+            check("status: ellipsis click opens row 0 popover", firstPopover?.isShown == true && coord.openMenuPID == pid0, "pid=\(String(describing: coord.openMenuPID))")
+
+            state.liveProcesses = makeProcesses(count: 65, pidOffset: 50_000)
+            host.layoutSubtreeIfNeeded()
+            check("status: background refresh stays deferred while popover is open", tv.numberOfRows == 80, "\(tv.numberOfRows)")
+
+            btn1.performClick(nil)
+            let secondPopover = coord.popover
+            // Simulate a stale close notification arriving from the first popover after switching rows.
+            if let firstPopover {
+                coord.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: firstPopover))
+            }
+            let isFresh = secondPopover != nil && secondPopover.map(ObjectIdentifier.init) != firstPopoverPointer
+            check(
+                "status: switching row popovers uses a fresh popover and ignores stale close callbacks",
+                isFresh && secondPopover?.isShown == true && coord.openMenuPID == pid1 && tv.numberOfRows == 80,
+                "fresh=\(isFresh) shown=\(secondPopover?.isShown == true) pid=\(String(describing: coord.openMenuPID)) rows=\(tv.numberOfRows)"
+            )
+            check("status: closed first popover detaches its hosting controller", firstPopover?.contentViewController == nil)
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        check("status: closed first popover releases its hosting controller", firstHostingRef.value == nil && firstPopoverRef.value == nil)
+
+        // 2. handleLiveScrollEnded must not flush pending updates while a popover is still open.
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: sv)
+        check("status: live scroll end does not flush pending refresh underneath an open popover", tv.numberOfRows == 80 && coord.popover?.isShown == true, "rows=\(tv.numberOfRows)")
+
+        // 3. Starting a live scroll dismisses the open popover immediately; ending live scroll flushes pending refresh.
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: sv)
+        check("status: live scroll start dismisses open popover immediately", coord.popover == nil && coord.openMenuPID == nil)
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: sv)
+        check("status: deferred refresh flushes after scroll dismisses popover", tv.numberOfRows == 65, "\(tv.numberOfRows)")
+
+        // 4. Discrete clip-view scroll (without live scroll notifications) also dismisses open popovers and flushes pending updates.
+        host.layoutSubtreeIfNeeded()
+        tv.layoutSubtreeIfNeeded()
+        if let freshCell0 = tv.view(atColumn: 0, row: 0, makeIfNecessary: true),
+           let freshBtn0 = findEllipsisButton(in: freshCell0) {
+            freshBtn0.performClick(nil)
+            state.liveProcesses = makeProcesses(count: 72, pidOffset: 60_000)
+            host.layoutSubtreeIfNeeded()
+            check("status: popover opened before discrete scroll defers refresh", coord.popover?.isShown == true && tv.numberOfRows == 65, "shown=\(coord.popover?.isShown == true) rows=\(tv.numberOfRows)")
+            sv.contentView.scroll(to: NSPoint(x: 0, y: 12))
+            sv.reflectScrolledClipView(sv.contentView)
+            check("status: discrete scroll dismisses open popover and flushes deferred refresh", coord.popover == nil && coord.openMenuPID == nil && tv.numberOfRows == 72, "pop=\(coord.popover != nil) pid=\(String(describing: coord.openMenuPID)) rows=\(tv.numberOfRows)")
+        } else {
+            check("status: discrete scroll dismisses open popover and flushes deferred refresh", false, "row 0 button missing")
+        }
+
+        window.orderOut(nil)
+        window.contentView = nil
     }
 
     private static func wideColumnAlignment() {

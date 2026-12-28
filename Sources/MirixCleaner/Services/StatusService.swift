@@ -1156,11 +1156,13 @@ final class StatusService: @unchecked Sendable {
     static func smallIconCGImageForProcess(pid: Int, name: String) -> CGImage? {
         if pid > 0, let validPid = pid_t(exactly: pid) {
             if let running = NSRunningApplication(processIdentifier: validPid) {
-                let candidatePath = running.bundleURL?.path ?? executablePath(pid: validPid)
-                if let candidatePath,
-                   let bundlePath = outerAppBundlePath(from: candidatePath),
-                   let cg = cachedFileIconCGImage(atPath: bundlePath) {
-                    return cg
+                if running.activationPolicy != .regular {
+                    let candidatePath = running.bundleURL?.path ?? executablePath(pid: validPid)
+                    if let candidatePath,
+                       let bundlePath = outerAppBundlePath(from: candidatePath),
+                       let cg = cachedFileIconCGImage(atPath: bundlePath) {
+                        return cg
+                    }
                 }
                 let appKey = "app:\(running.bundleIdentifier ?? name)"
                 if let hit = cachedSmallCGImage(forKey: appKey) { return hit }

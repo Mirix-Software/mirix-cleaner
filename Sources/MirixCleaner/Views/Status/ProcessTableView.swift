@@ -98,8 +98,9 @@ struct ProcessTableView: NSViewRepresentable {
         private var pendingUpdate: (processes: [ProcessMetric], pinnedNames: Set<String>)?
         private(set) var isLiveScrolling = false
         private var hoveredRow: Int = -1
-        private var openMenuPID: Int?
-        private var popover: NSPopover?
+        private(set) var openMenuPID: Int?
+        private(set) var popover: NSPopover?
+        private var popoverAnchorClipOriginY: CGFloat?
         private var scrollObservers: [NSObjectProtocol] = []
 
         init(parent: ProcessTableView) {
@@ -109,6 +110,7 @@ struct ProcessTableView: NSViewRepresentable {
         func attach(scrollView: NSScrollView, tableView: ProcessNSTableView) {
             self.scrollView = scrollView
             self.tableView = tableView
+            scrollView.contentView.postsBoundsChangedNotifications = true
             let nc = NotificationCenter.default
             scrollObservers = [
                 nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
@@ -120,6 +122,11 @@ struct ProcessTableView: NSViewRepresentable {
                     MainActor.assumeIsolated {
                         self?.handleLiveScrollEnded()
                     }
+                },
+                nc.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.handleClipBoundsChanged()
+                    }
                 }
             ]
         }
@@ -129,10 +136,7 @@ struct ProcessTableView: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(token)
             }
             scrollObservers.removeAll()
-            popover?.performClose(nil)
-            popover?.delegate = nil
-            popover = nil
-            openMenuPID = nil
+            dismissPopoverImmediately()
             pendingUpdate = nil
             tableView?.onHoverRow = nil
             tableView?.dataSource = nil
@@ -151,6 +155,7 @@ struct ProcessTableView: NSViewRepresentable {
 
         func handleLiveScrollStarted() {
             isLiveScrolling = true
+            dismissPopoverImmediately()
             if hoveredRow >= 0 {
                 let previous = hoveredRow
                 hoveredRow = -1
@@ -160,11 +165,38 @@ struct ProcessTableView: NSViewRepresentable {
 
         func handleLiveScrollEnded() {
             isLiveScrolling = false
-            if let pending = pendingUpdate {
-                pendingUpdate = nil
-                commit(processes: pending.processes, pinnedNames: pending.pinnedNames)
-            }
+            flushPendingUpdateIfReady()
             refreshHoverFromCurrentMouse()
+        }
+
+        private func handleClipBoundsChanged() {
+            guard popover?.isShown == true,
+                  let clipView = scrollView?.contentView,
+                  let anchorOriginY = popoverAnchorClipOriginY,
+                  abs(clipView.bounds.origin.y - anchorOriginY) > 0.5 else {
+                return
+            }
+            dismissPopoverImmediately()
+            flushPendingUpdateIfReady()
+        }
+
+        private func dismissPopoverImmediately() {
+            guard let existing = popover else { return }
+            let previousPID = openMenuPID
+            existing.delegate = nil
+            existing.animates = false
+            existing.close()
+            existing.contentViewController = nil
+            popover = nil
+            popoverAnchorClipOriginY = nil
+            openMenuPID = nil
+            refreshOpenMenuButtons(previousPID: previousPID, currentPID: nil)
+        }
+
+        private func flushPendingUpdateIfReady() {
+            guard !isLiveScrolling, popover?.isShown != true, let pending = pendingUpdate else { return }
+            pendingUpdate = nil
+            commit(processes: pending.processes, pinnedNames: pending.pinnedNames)
         }
 
         func applyIncoming(
@@ -298,10 +330,11 @@ struct ProcessTableView: NSViewRepresentable {
         @objc func handleRowClick(_ sender: NSTableView) {
             let row = sender.clickedRow
             guard row >= 0, row < displayedProcesses.count else { return }
+            let proc = displayedProcesses[row]
             if popover?.isShown == true {
                 popover?.performClose(nil)
             }
-            parent.onInspect(displayedProcesses[row])
+            parent.onInspect(proc)
         }
 
         private func toggleMenu(for proc: ProcessMetric, relativeTo button: NSView) {
@@ -309,26 +342,28 @@ struct ProcessTableView: NSViewRepresentable {
             let name = proc.name ?? "Unknown"
             let previousPID = openMenuPID
 
-            if popover?.isShown == true {
-                popover?.performClose(nil)
-                if previousPID == pid {
+            if let existing = popover {
+                if existing.isShown && previousPID == pid {
+                    existing.performClose(nil)
                     return
                 }
+                dismissPopoverImmediately()
+            }
+
+            guard button.window != nil, !button.bounds.isEmpty else {
+                flushPendingUpdateIfReady()
+                return
             }
 
             let isPinned = displayedPinnedNames.contains(name)
-            let pop = popover ?? {
-                let created = NSPopover()
-                created.behavior = .transient
-                created.animates = true
-                created.appearance = NSAppearance(named: .darkAqua)
-                created.delegate = self
-                self.popover = created
-                return created
-            }()
+            let pop = NSPopover()
+            pop.behavior = .transient
+            pop.animates = true
+            pop.appearance = NSAppearance(named: .darkAqua)
+            pop.delegate = self
+            self.popover = pop
 
             let menuView = ProcessActionPopoverView(
-                proc: proc,
                 pid: pid,
                 name: name,
                 isPinned: isPinned,
@@ -344,18 +379,25 @@ struct ProcessTableView: NSViewRepresentable {
             pop.contentViewController = hosting
 
             openMenuPID = pid
+            popoverAnchorClipOriginY = scrollView?.contentView.bounds.origin.y
             refreshOpenMenuButtons(previousPID: previousPID, currentPID: pid)
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
+            if !pop.isShown {
+                dismissPopoverImmediately()
+                flushPendingUpdateIfReady()
+            }
         }
 
         func popoverDidClose(_ notification: Notification) {
+            guard (notification.object as? NSPopover) === self.popover else { return }
             let previousPID = openMenuPID
+            popover?.delegate = nil
+            popover?.contentViewController = nil
+            popover = nil
+            popoverAnchorClipOriginY = nil
             openMenuPID = nil
             refreshOpenMenuButtons(previousPID: previousPID, currentPID: nil)
-            if !isLiveScrolling, let pending = pendingUpdate {
-                pendingUpdate = nil
-                commit(processes: pending.processes, pinnedNames: pending.pinnedNames)
-            }
+            flushPendingUpdateIfReady()
         }
 
         private func refreshOpenMenuButtons(previousPID: Int?, currentPID: Int?) {
@@ -703,7 +745,6 @@ private final class ProcessRowCellView: NSTableCellView {
 // MARK: - SwiftUI Popover Content (Exact Visual Parity)
 
 private struct ProcessActionPopoverView: View {
-    let proc: ProcessMetric
     let pid: Int
     let name: String
     let isPinned: Bool
