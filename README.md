@@ -16,7 +16,8 @@
   <a href="#install">Install</a> ·
   <a href="#questions">Questions</a> ·
   <a href="#build-from-source">Build from source</a> ·
-  <a href="LICENSE">GPL-3.0</a>
+  <a href="LICENSE">GPL-3.0</a> ·
+  <a href="README.ru.md">Русский</a>
 </p>
 
 Mirix Cleaner is a free, open-source macOS app built in SwiftUI and native Apple frameworks. It scans caches, removes apps with their leftovers, maps disk usage, and monitors hardware telemetry without bundling any external CLI tools.
