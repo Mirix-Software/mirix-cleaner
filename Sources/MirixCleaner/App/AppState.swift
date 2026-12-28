@@ -253,18 +253,31 @@ final class AppState {
     }
     var groupedProcessCount: Int = 0
     var processSortColumn: ProcessSortColumn = .memory {
-        didSet { recomputeSortedLiveProcesses() }
+        didSet {
+            processListInteractionRevision &+= 1
+            recomputeSortedLiveProcesses()
+        }
     }
     var processSortDescending: Bool = true {
-        didSet { recomputeSortedLiveProcesses() }
+        didSet {
+            processListInteractionRevision &+= 1
+            recomputeSortedLiveProcesses()
+        }
     }
     var processSearchText: String = "" {
-        didSet { recomputeSortedLiveProcesses() }
+        didSet {
+            processListInteractionRevision &+= 1
+            recomputeSortedLiveProcesses()
+        }
     }
     var isProcessSearchVisible: Bool = false
     var pinnedProcessNames: Set<String> = [] {
-        didSet { recomputeSortedLiveProcesses() }
+        didSet {
+            processListInteractionRevision &+= 1
+            recomputeSortedLiveProcesses()
+        }
     }
+    private(set) var processListInteractionRevision: Int = 0
     private(set) var sortedLiveProcesses: [ProcessMetric] = []
     var inspectedProcess: ProcessDetailSnapshot? = nil {
         didSet {
@@ -276,8 +289,10 @@ final class AppState {
     private var processInspectorGeneration: UInt64 = 0
     var menuBarSortByCPU: Bool = false
     @ObservationIgnored private var processIcons: [String: NSImage] = [:]
+    @ObservationIgnored private var smallIconWrappers: [ObjectIdentifier: NSImage] = [:]
     @ObservationIgnored private var lastProcessPollTime: TimeInterval = 0
     @ObservationIgnored private var isProcessPollInFlight: Bool = false
+    @ObservationIgnored private var lastMicrophoneSampleTime: TimeInterval = 0
     private var fastTelemetryTimer: Timer? = nil
     @ObservationIgnored private var activeFastTelemetryInterval: TimeInterval? = nil
     @ObservationIgnored private let fastTelemetryQueue = DispatchQueue(label: "com.mirix.fast-telemetry", qos: .utility)
@@ -325,6 +340,7 @@ final class AppState {
         let network: (rxBytes: UInt64, txBytes: UInt64, ipv4: String, vpnActive: Bool)
         let wifi: WiFiDetails?
         let accessories: [BatteryAccessory]?
+        let microphoneInUse: Bool?
         let sampleStartTime: TimeInterval
         let sampleTime: TimeInterval
     }
@@ -1717,6 +1733,7 @@ final class AppState {
         let shouldSampleBattery = lastSmartBatterySampleTime == 0 || (now - lastSmartBatterySampleTime) >= 1.0
         let shouldSampleWiFi = lastCoreWLANSampleTime == 0 || (now - lastCoreWLANSampleTime) >= 5.0
         let shouldSampleAccessories = lastAccessorySampleTime == 0 || (now - lastAccessorySampleTime) >= 2.0
+        let shouldSampleMic = lastMicrophoneSampleTime == 0 || (now - lastMicrophoneSampleTime) >= 2.0
 
         let currentProxy = statusSnapshot?.proxy
         let gate = fastTelemetryGate
@@ -1761,6 +1778,10 @@ final class AppState {
                 ? StatusService.readAccessoryBatteries()
                 : nil
 
+            let micInUse: Bool? = shouldSampleMic
+                ? StatusService.isMicrophoneInUse()
+                : nil
+
             let batch = FastTelemetryBatch(
                 smc: smc,
                 smartBattery: smartBat,
@@ -1770,6 +1791,7 @@ final class AppState {
                 network: net,
                 wifi: wifi,
                 accessories: accessories,
+                microphoneInUse: micInUse,
                 sampleStartTime: sampleStartTime,
                 sampleTime: ProcessInfo.processInfo.systemUptime
             )
@@ -1986,6 +2008,14 @@ final class AppState {
                 reconcileBluetoothFallbackTimer()
             }
         }
+
+        // 8. CoreAudio microphone active state (sampled off MainActor to prevent audio-HAL stalls)
+        if let micInUse = batch.microphoneInUse {
+            lastMicrophoneSampleTime = now
+            if isMicrophoneInUse != micInUse {
+                isMicrophoneInUse = micInUse
+            }
+        }
     }
 
     func setFanPreset(_ preset: FanPreset) async {
@@ -2050,7 +2080,6 @@ final class AppState {
         if wasLiveEmpty && !(snapshot.topProcesses?.isEmpty ?? true) {
             recomputeSortedLiveProcesses()
         }
-        isMicrophoneInUse = StatusService.isMicrophoneInUse()
 
         let cpuVal = snapshot.cpu?.usage ?? 0
         appendSample(cpuVal, to: &cpuHistory, capacity: 60)
@@ -2065,19 +2094,30 @@ final class AppState {
             isProcessPollInFlight = true
             Task { [weak self] in
                 let res = await StatusService.fetchRichTopProcesses(limit: 300)
+                let prewarmed = await Task.detached(priority: .utility) {
+                    StatusService.prewarmSmallProcessIcons(for: res.processes)
+                }.value
                 guard let self else { return }
                 self.isProcessPollInFlight = false
                 guard !self.isShutDown, self.streamingMode == .full, self.needsLiveTelemetry else { return }
-                let liveKeys = Set(res.processes.map { "\($0.pid ?? 0)|\($0.name ?? "")" })
-                self.processIcons = self.processIcons.filter { liveKeys.contains($0.key) }
-                for p in res.processes.prefix(35) {
-                    let pid = p.pid ?? 0
-                    let name = p.name ?? ""
-                    let key = "\(pid)|\(name)"
-                    if pid > 0 && self.processIcons[key] == nil {
-                        self.processIcons[key] = StatusService.iconForProcess(pid: pid, name: name)
-                    }
+                var nextIcons: [String: NSImage] = [:]
+                nextIcons.reserveCapacity(prewarmed.count)
+                let iconSize = NSSize(width: StatusService.processRowIconPointSize, height: StatusService.processRowIconPointSize)
+                if self.smallIconWrappers.count > 256 {
+                    self.smallIconWrappers.removeAll(keepingCapacity: true)
                 }
+                for (key, cg) in prewarmed {
+                    let cgID = ObjectIdentifier(cg)
+                    let img: NSImage
+                    if let existing = self.smallIconWrappers[cgID] {
+                        img = existing
+                    } else {
+                        img = NSImage(cgImage: cg, size: iconSize)
+                        self.smallIconWrappers[cgID] = img
+                    }
+                    nextIcons[key] = img
+                }
+                self.processIcons = nextIcons
                 self.groupedProcessCount = res.totalGrouped
                 self.liveProcesses = res.processes
             }
@@ -2141,7 +2181,7 @@ final class AppState {
         let name = proc.name ?? ""
         let key = "\(pid)|\(name)"
         if pid > 0, let cached = processIcons[key] { return cached }
-        let resolved = StatusService.iconForProcess(pid: pid, name: name)
+        let resolved = StatusService.smallIconForProcess(pid: pid, name: name)
         if pid > 0 {
             processIcons[key] = resolved
         }

@@ -1086,6 +1086,163 @@ final class StatusService: @unchecked Sendable {
         return NSWorkspace.shared.icon(for: .applicationBundle)
     }()
 
+    private static let smallIconCacheLock = NSLock()
+    private static var smallIconCGImageCache: [String: CGImage] = [:]
+    private static var smallIconDaemonNames: Set<String> = []
+    private static let smallIconCacheLimit = 256
+    static let processRowIconPointSize: CGFloat = 19
+
+    /// Pre-rasterizes an NSImage into a 38x38 px (@2x) CGImage so scrolling never resamples
+    /// 1024x1024 multi-representation workspace icons on every frame.
+    private static func rasterizedSmallCGImage(_ source: NSImage, pointSize: CGFloat = processRowIconPointSize, scale: CGFloat = 2) -> CGImage? {
+        let pixels = max(1, Int((pointSize * scale).rounded()))
+        var proposedRect = NSRect(x: 0, y: 0, width: pointSize, height: pointSize)
+        guard let cgImage = source.cgImage(forProposedRect: &proposedRect, context: nil, hints: [
+            .ctm: AffineTransform(scale: scale)
+        ]) ?? source.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil),
+              let ctx = CGContext(
+                data: nil,
+                width: pixels,
+                height: pixels,
+                bitsPerComponent: 8,
+                bytesPerRow: pixels * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+        return ctx.makeImage()
+    }
+
+    private static let smallDaemonGearCGImage: CGImage? = {
+        let settingsPath = "/System/Applications/System Settings.app"
+        let raw: NSImage
+        if FileManager.default.fileExists(atPath: settingsPath) {
+            raw = NSWorkspace.shared.icon(forFile: settingsPath)
+        } else {
+            raw = NSWorkspace.shared.icon(for: .applicationBundle)
+        }
+        return rasterizedSmallCGImage(raw)
+    }()
+
+    private static func cachedSmallCGImage(forKey key: String) -> CGImage? {
+        smallIconCacheLock.lock()
+        defer { smallIconCacheLock.unlock() }
+        return smallIconCGImageCache[key]
+    }
+
+    private static func storeSmallCGImage(_ cg: CGImage, forKey key: String) {
+        smallIconCacheLock.lock()
+        defer { smallIconCacheLock.unlock() }
+        if smallIconCGImageCache.count >= smallIconCacheLimit {
+            smallIconCGImageCache.removeAll(keepingCapacity: true)
+        }
+        smallIconCGImageCache[key] = cg
+    }
+
+    private static func cachedFileIconCGImage(atPath path: String) -> CGImage? {
+        let key = "file:\(path)"
+        if let hit = cachedSmallCGImage(forKey: key) { return hit }
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        guard let cg = rasterizedSmallCGImage(NSWorkspace.shared.icon(forFile: path)) else { return nil }
+        storeSmallCGImage(cg, forKey: key)
+        return cg
+    }
+
+    /// Thread-safe, cache-backed 19x19pt (@2x) CGImage lookup for a process row.
+    /// Avoids repeated disk stats and large icon decoding during scrolling.
+    static func smallIconCGImageForProcess(pid: Int, name: String) -> CGImage? {
+        if pid > 0, let validPid = pid_t(exactly: pid) {
+            if let running = NSRunningApplication(processIdentifier: validPid) {
+                if running.activationPolicy != .regular {
+                    let candidatePath = running.bundleURL?.path ?? executablePath(pid: validPid)
+                    if let candidatePath,
+                       let bundlePath = outerAppBundlePath(from: candidatePath),
+                       let cg = cachedFileIconCGImage(atPath: bundlePath) {
+                        return cg
+                    }
+                }
+                let appKey = "app:\(running.bundleIdentifier ?? name)"
+                if let hit = cachedSmallCGImage(forKey: appKey) { return hit }
+                if let icon = running.icon, let cg = rasterizedSmallCGImage(icon) {
+                    storeSmallCGImage(cg, forKey: appKey)
+                    return cg
+                }
+            } else if let execPath = executablePath(pid: validPid),
+                      let bundlePath = outerAppBundlePath(from: execPath),
+                      let cg = cachedFileIconCGImage(atPath: bundlePath) {
+                return cg
+            }
+        }
+        let low = name.lowercased()
+        if low == "finder", let cg = cachedFileIconCGImage(atPath: "/System/Library/CoreServices/Finder.app") {
+            return cg
+        }
+        if (low.hasPrefix("mds") || low == "spotlight"),
+           let cg = cachedFileIconCGImage(atPath: "/System/Library/CoreServices/Spotlight.app") {
+            return cg
+        }
+        if low == "systemuiserver" {
+            let key = "ut:appbundle"
+            if let hit = cachedSmallCGImage(forKey: key) { return hit }
+            if let cg = rasterizedSmallCGImage(NSWorkspace.shared.icon(for: .applicationBundle)) {
+                storeSmallCGImage(cg, forKey: key)
+                return cg
+            }
+        }
+        let nameKey = "name:\(low)"
+        if let hit = cachedSmallCGImage(forKey: nameKey) { return hit }
+        smallIconCacheLock.lock()
+        let isKnownDaemon = smallIconDaemonNames.contains(low)
+        smallIconCacheLock.unlock()
+        if !isKnownDaemon {
+            let candidates = [
+                "/Applications/\(name).app",
+                "/System/Applications/\(name).app",
+                "/System/Library/CoreServices/\(name).app"
+            ]
+            for c in candidates {
+                if let cg = cachedFileIconCGImage(atPath: c) {
+                    storeSmallCGImage(cg, forKey: nameKey)
+                    return cg
+                }
+            }
+            smallIconCacheLock.lock()
+            if smallIconDaemonNames.count >= smallIconCacheLimit * 2 {
+                smallIconDaemonNames.removeAll(keepingCapacity: true)
+            }
+            smallIconDaemonNames.insert(low)
+            smallIconCacheLock.unlock()
+        }
+        return smallDaemonGearCGImage
+    }
+
+    /// Pre-warms 19x19pt (@2x) CGImage icons for all processes off the main actor.
+    static func prewarmSmallProcessIcons(for processes: [ProcessMetric]) -> [String: CGImage] {
+        var result: [String: CGImage] = [:]
+        result.reserveCapacity(processes.count)
+        for p in processes {
+            let pid = p.pid ?? 0
+            let name = p.name ?? ""
+            let key = "\(pid)|\(name)"
+            guard pid > 0, result[key] == nil else { continue }
+            if let cg = smallIconCGImageForProcess(pid: pid, name: name) {
+                result[key] = cg
+            }
+        }
+        return result
+    }
+
+    @MainActor
+    static func smallIconForProcess(pid: Int, name: String) -> NSImage {
+        if let cg = smallIconCGImageForProcess(pid: pid, name: name) {
+            return NSImage(cgImage: cg, size: NSSize(width: processRowIconPointSize, height: processRowIconPointSize))
+        }
+        return iconForProcess(pid: pid, name: name)
+    }
+
     @MainActor
     static func iconForProcess(pid: Int, name: String) -> NSImage {
         if pid > 0, let validPid = pid_t(exactly: pid) {

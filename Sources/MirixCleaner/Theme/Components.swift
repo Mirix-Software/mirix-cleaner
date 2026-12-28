@@ -676,12 +676,24 @@ struct MetricDetailPopoverView: View {
 
 struct ClickableBadgePill: View {
     let text: String
-    let rows: [MetricPopoverRow]
+    let rows: () -> [MetricPopoverRow]
     var compact: Bool = false
     var action: MetricPopoverAction? = nil
 
     @State private var showPopover = false
     @State private var isHovering = false
+
+    init(
+        text: String,
+        rows: @escaping @autoclosure () -> [MetricPopoverRow],
+        compact: Bool = false,
+        action: MetricPopoverAction? = nil
+    ) {
+        self.text = text
+        self.rows = rows
+        self.compact = compact
+        self.action = action
+    }
 
     var body: some View {
         Button {
@@ -704,7 +716,7 @@ struct ClickableBadgePill: View {
         .handCursor()
         .onHover { isHovering = $0 }
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-            MetricDetailPopoverView(rows: rows, action: action)
+            MetricDetailPopoverView(rows: rows(), action: action)
         }
     }
 }

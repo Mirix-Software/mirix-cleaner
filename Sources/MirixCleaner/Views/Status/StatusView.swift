@@ -3,10 +3,6 @@ import AppKit
 
 struct StatusView: View {
     @Bindable var state: AppState
-    @State private var hoveredProcessPID: Int? = nil
-    @State private var openMenuPID: Int? = nil
-    @State private var showLowLagPopover: Bool = false
-    @FocusState private var searchFieldFocused: Bool
 
     private var palette: PlanetPalette { AppTheme.palette(for: .status) }
 
@@ -17,41 +13,66 @@ struct StatusView: View {
             let usable = contentWidth - rowSpacing * 3
             let wideCol = usable * 0.312
             let narrowCol = usable * 0.2293
-            let isCompactWide = wideCol < 275
-            let isCompactNarrow = narrowCol < 210
 
             VStack(spacing: 12) {
-                // Row 1: HEALTH + CPU + GPU + MEMORY
-                HStack(spacing: rowSpacing) {
-                    healthCard
-                        .frame(width: wideCol, height: 170)
-                    cpuCard
-                        .frame(width: narrowCol, height: 170)
-                    gpuCard
-                        .frame(width: narrowCol, height: 170)
-                    memoryCard(isCompactWidth: isCompactNarrow)
-                        .frame(width: narrowCol, height: 170)
-                }
-
-                // Row 2: BATTERY + FREE SPACE + NETWORK + FAN
-                HStack(spacing: rowSpacing) {
-                    batteryCard(isCompactWidth: isCompactWide)
-                        .frame(width: wideCol, height: 170)
-                    diskCard(isCompactWidth: isCompactNarrow)
-                        .frame(width: narrowCol, height: 170)
-                    networkCard
-                        .frame(width: narrowCol, height: 170)
-                    fanCard
-                        .frame(width: narrowCol, height: 170)
-                }
+                // Top 8 live telemetry cards isolated from the processes table so 1s metric ticks
+                // never invalidate or diff the scrollable process list.
+                StatusTelemetryGrid(
+                    state: state,
+                    palette: palette,
+                    wideCol: wideCol,
+                    narrowCol: narrowCol,
+                    rowSpacing: rowSpacing
+                )
 
                 // Bottom Sortable Processes Table
-                processesCard
+                StatusProcessesCard(state: state, palette: palette)
                     .frame(maxHeight: .infinity)
             }
             .padding(.horizontal, 24)
             .padding(.top, 10)
             .padding(.bottom, 18)
+        }
+    }
+}
+
+private struct StatusTelemetryGrid: View {
+    @Bindable var state: AppState
+    let palette: PlanetPalette
+    let wideCol: CGFloat
+    let narrowCol: CGFloat
+    let rowSpacing: CGFloat
+
+    @State private var showLowLagPopover: Bool = false
+
+    var body: some View {
+        let isCompactWide = wideCol < 275
+        let isCompactNarrow = narrowCol < 210
+
+        VStack(spacing: 12) {
+            // Row 1: HEALTH + CPU + GPU + MEMORY
+            HStack(spacing: rowSpacing) {
+                healthCard
+                    .frame(width: wideCol, height: 170)
+                cpuCard
+                    .frame(width: narrowCol, height: 170)
+                gpuCard
+                    .frame(width: narrowCol, height: 170)
+                memoryCard(isCompactWidth: isCompactNarrow)
+                    .frame(width: narrowCol, height: 170)
+            }
+
+            // Row 2: BATTERY + FREE SPACE + NETWORK + FAN
+            HStack(spacing: rowSpacing) {
+                batteryCard(isCompactWidth: isCompactWide)
+                    .frame(width: wideCol, height: 170)
+                diskCard(isCompactWidth: isCompactNarrow)
+                    .frame(width: narrowCol, height: 170)
+                networkCard
+                    .frame(width: narrowCol, height: 170)
+                fanCard
+                    .frame(width: narrowCol, height: 170)
+            }
         }
     }
 
@@ -730,14 +751,20 @@ struct StatusView: View {
         .background(Capsule().fill(bg))
         .handCursor(!state.isApplyingFan)
     }
+}
 
-    // MARK: - Live Sortable Processes Table
+// MARK: - Live Sortable Processes Table
 
-    private var processesCard: some View {
+private struct StatusProcessesCard: View {
+    @Bindable var state: AppState
+    let palette: PlanetPalette
+    @FocusState private var searchFieldFocused: Bool
+
+    var body: some View {
         let procs = state.sortedLiveProcesses
-        let totalProcs = state.groupedProcessCount > 0 ? state.groupedProcessCount : (state.statusSnapshot?.procs ?? procs.count)
+        let totalProcs = state.groupedProcessCount > 0 ? state.groupedProcessCount : procs.count
 
-        return BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 0) {
+        BentoCard(fill: palette.cardFill, border: palette.cardBorder, cornerRadius: 15, padding: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     if state.isProcessSearchVisible {
@@ -816,14 +843,16 @@ struct StatusView: View {
                     }
                     Spacer()
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(procs) { proc in
-                                processRow(proc)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
+                    ProcessTableView(
+                        processes: procs,
+                        pinnedNames: state.pinnedProcessNames,
+                        interactionRevision: state.processListInteractionRevision,
+                        iconProvider: { proc in state.iconForProcessRow(proc) },
+                        onInspect: { proc in state.openProcessInspector(for: proc) },
+                        onTogglePin: { name in state.togglePinProcess(name) },
+                        onRevealInFinder: { pid in state.revealProcessInFinder(pid: pid) },
+                        onTerminate: { pid, force in state.terminateProcess(pid: pid, force: force) }
+                    )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
@@ -843,200 +872,6 @@ struct StatusView: View {
                 .tracking(0.5)
                 .foregroundStyle(Color.white.opacity(active ? 0.96 : 0.52))
                 .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .handCursor()
-    }
-
-    private func processRow(_ proc: ProcessMetric) -> some View {
-        let pid = proc.pid ?? 0
-        let name = proc.name ?? "Unknown"
-        let cpu = proc.cpu ?? 0
-        let pwr = proc.powerImpact
-        let memBytes = proc.memoryBytes ?? 0
-        let isPinned = state.pinnedProcessNames.contains(name)
-        let isHot = cpu >= 100.0
-        let isHighPwr = (pwr ?? 0) >= 20.0
-        let isWarm = !isHot && (cpu >= 30.0 || isHighPwr)
-        let isHover = hoveredProcessPID == pid
-        let edgeColor: Color = isHot ? Color(hex: 0xD95C57) : (isWarm ? Color(hex: 0xDFAA52) : Color.white.opacity(cpu >= 0.5 ? 0.14 : 0.06))
-        let barColor: Color = isHot ? Color(hex: 0xD95C57) : (isWarm ? Color(hex: 0xCFA263) : Color.white.opacity(0.45))
-        let cpuTextColor: Color = isHot ? Color(hex: 0xE56A64) : (isWarm ? Color(hex: 0xE8A84C) : Color.white.opacity(0.74))
-
-        return HStack(spacing: 12) {
-            HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(edgeColor)
-                    .frame(width: 2.5, height: 15)
-
-                Image(nsImage: state.iconForProcessRow(proc))
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 19, height: 19)
-                    .clipShape(RoundedRectangle(cornerRadius: 4.5))
-
-                HStack(spacing: 6) {
-                    Text(name)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.white.opacity(0.92))
-                        .lineLimit(1)
-
-                    if let sec = proc.secondaryName, !sec.isEmpty {
-                        Text(sec)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Color.white.opacity(0.42))
-                            .lineLimit(1)
-                    }
-
-                    if isHot {
-                        Image(systemName: "flame")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(Color(hex: 0xE56A64))
-                    }
-
-                    if isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(AppTheme.amber.opacity(0.85))
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Text(ByteFormatter.formatMemoryShort(memBytes))
-                .font(.system(size: 12.5))
-                .monospacedDigit()
-                .foregroundStyle(Color.white.opacity(0.76))
-                .frame(width: 78, alignment: .trailing)
-
-            HStack(spacing: 8) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.08))
-                        if cpu >= 0.1 {
-                            Capsule()
-                                .fill(barColor)
-                                .frame(width: geo.size.width * min(1.0, max(0.06, cpu / 100.0)))
-                        }
-                    }
-                }
-                .frame(width: 48, height: 5)
-
-                Text(String(format: "%.1f", cpu))
-                    .font(.system(size: 12.5, weight: isHot || isWarm ? .medium : .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(cpuTextColor)
-                    .frame(width: 44, alignment: .trailing)
-            }
-            .frame(width: 112, alignment: .trailing)
-
-            Group {
-                if let p = pwr {
-                    Text(String(format: "%.1f", p))
-                        .foregroundStyle(isHighPwr ? Color(hex: 0xE8A84C) : Color.white.opacity(0.68))
-                } else {
-                    Text("--")
-                        .foregroundStyle(Color.white.opacity(0.38))
-                }
-            }
-            .font(.system(size: 12.5, weight: isHighPwr ? .medium : .regular))
-            .monospacedDigit()
-            .frame(width: 60, alignment: .trailing)
-
-            Text(verbatim: "\(pid)")
-                .font(.system(size: 12.5))
-                .monospacedDigit()
-                .foregroundStyle(Color.white.opacity(0.56))
-                .frame(width: 64, alignment: .trailing)
-
-            Button {
-                openMenuPID = (openMenuPID == pid) ? nil : pid
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.white.opacity(isHover || openMenuPID == pid ? 0.85 : 0.44))
-                    .frame(width: 24, height: 20)
-            }
-            .buttonStyle(.plain)
-            .handCursor()
-            .popover(isPresented: Binding(
-                get: { openMenuPID == pid },
-                set: { if !$0 { openMenuPID = nil } }
-            ), arrowEdge: .bottom) {
-                processActionPopover(proc: proc, pid: pid, name: name, isPinned: isPinned)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6.5)
-        .background(Color.white.opacity(isHover ? 0.045 : 0.0))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            state.openProcessInspector(for: proc)
-        }
-        .keepsWindowStill()
-        .onHover { hovering in
-            hoveredProcessPID = hovering ? pid : (hoveredProcessPID == pid ? nil : hoveredProcessPID)
-        }
-    }
-
-    private func processActionPopover(proc: ProcessMetric, pid: Int, name: String, isPinned: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            popoverMenuItem(icon: isPinned ? "pin.slash" : "pin", title: isPinned ? "Unpin Row" : "Pin Row") {
-                openMenuPID = nil
-                state.togglePinProcess(name)
-            }
-            popoverMenuItem(icon: "lightbulb", title: "Why is this running?") {
-                openMenuPID = nil
-                state.openProcessInspector(for: proc)
-            }
-            popoverMenuItem(icon: "folder", title: "Reveal in Finder") {
-                openMenuPID = nil
-                state.revealProcessInFinder(pid: pid)
-            }
-
-            Divider().overlay(Color.white.opacity(0.08)).padding(.vertical, 4)
-
-            popoverMenuItem(icon: "doc.on.doc", title: "Copy Process Name") {
-                openMenuPID = nil
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(name, forType: .string)
-            }
-            popoverMenuItem(icon: "doc.on.doc", title: "Copy PID") {
-                openMenuPID = nil
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("\(pid)", forType: .string)
-            }
-
-            Divider().overlay(Color.white.opacity(0.08)).padding(.vertical, 4)
-
-            popoverMenuItem(icon: "rectangle.portrait.and.arrow.right", title: "Terminate") {
-                openMenuPID = nil
-                state.terminateProcess(pid: pid, force: false)
-            }
-            popoverMenuItem(icon: "xmark.circle", title: "Force Quit", isDestructive: true) {
-                openMenuPID = nil
-                state.terminateProcess(pid: pid, force: true)
-            }
-        }
-        .padding(8)
-        .frame(width: 196)
-        .background(Color(hex: 0x262218))
-    }
-
-    private func popoverMenuItem(icon: String, title: String, isDestructive: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 12))
-                    .frame(width: 16)
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                Spacer()
-            }
-            .foregroundStyle(isDestructive ? Color(hex: 0xF38B82) : Color.white.opacity(0.88))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .handCursor()
