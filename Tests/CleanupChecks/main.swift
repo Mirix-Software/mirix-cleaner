@@ -21,6 +21,7 @@ SessionChecks.run()
 Task {
     await WindowChecks.run()
     await NewYearChecks.run()
+    await StatusTableChecks.run()
     await CleanupChecks.run()
     print("\(passed) passed, \(failures.count) failed")
     exit(failures.isEmpty ? 0 : 1)
